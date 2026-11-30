@@ -93,7 +93,7 @@ Specify the release version and substitute your machine's file: `gtunnel-macos-a
 `gtunnel-macos-intel`, `gtunnel-linux-amd64` or `gtunnel-linux-arm64`.
 
 ```text
-VERSION="v0.3.52"
+VERSION="v0.3.53"
 F="gtunnel-macos-arm64-${VERSION}.tar.gz"
 curl -fsSLO "https://github.com/gcheliz/gtunnel/releases/download/${VERSION}/$F"
 curl -fsSLO "https://github.com/gcheliz/gtunnel/releases/download/${VERSION}/$F.sha256"
@@ -105,7 +105,7 @@ so they run on any glibc.
 
 ```console
 $ gtunnel --version
-gtunnel 0.3.52
+gtunnel 0.3.53
 
 ```
 
@@ -466,7 +466,7 @@ the check itself. On a Homebrew install:
 
 ```console,ignore
 $ gtunnel list
-gtunnel v9.9.9 is available (current: v0.3.52). Run `brew upgrade gtunnel`.
+gtunnel v9.9.9 is available (current: v0.3.53). Run `brew upgrade gtunnel`.
 ```
 
 ## The TUI
@@ -708,6 +708,7 @@ in-repo Skill tells the agent how to use them.
 
 `gtunnel mcp` is a newline-delimited JSON-RPC 2.0 stdio server in the same binary: 14 tools and
 2 live resources, no external runtime.
+Its `initialize` result (and `server/discover`) carries `instructions` for any client, skill or not: confirm before a delete, move, rename or public expose, prefer `gtunnel_run_tunnel` with a short TTL, and read `isError` and `health` before reporting success. `serverInfo` has the title `gtunnel` and, from revision `2025-11-25`, its icon.
 
 <p align="center">
   <img src="demo-mcp.gif" alt="Real MCP calls to gtunnel mcp: the tools, gtunnel_run_tunnel opening db on bastion:5432 for 30 minutes, gtunnel list showing the run and its stop time, gtunnel_stop_tunnel closing it" width="720">
