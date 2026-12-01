@@ -817,7 +817,7 @@ To verify tool definitions and JSON schemas non-interactively:
 
 ```console
 $ gtunnel mcp --validate
-Validated 14 tools and 2 resources successfully.
+Validated 14 tools, 2 resources and 1 resource template successfully.
 
 ```
 

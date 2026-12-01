@@ -80,12 +80,14 @@ pub fn modern_version(params: Option<&Value>) -> Result<Option<&'static str>, Js
 /// for a method whose result is not a `CacheableResult`.
 ///
 /// The tool and resource lists and the discover document are fixed for a
-/// binary, so an hour is safe; `resources/read` serves live tunnel and account
+/// binary (the template list included), so an hour is safe; `resources/read` serves live tunnel and account
 /// state, so it must never be reused. Every one is `private` (see
 /// [`stamp_cacheable`]) because that state belongs to one user.
 pub fn cache_ttl_ms(method: &str) -> Option<u64> {
     match method {
-        "server/discover" | "tools/list" | "resources/list" => Some(3_600_000),
+        "server/discover" | "tools/list" | "resources/list" | "resources/templates/list" => {
+            Some(3_600_000)
+        }
         "resources/read" => Some(0),
         _ => None,
     }
@@ -426,6 +428,18 @@ pub struct ResourceDefinition {
     pub description: Option<String>,
     #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
+}
+
+/// An RFC 6570 URI template a client can fill in to read a resource that is
+/// one of many, so a tunnel is addressable without listing every one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceTemplate {
+    pub uri_template: String,
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub mime_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

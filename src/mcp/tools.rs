@@ -1,8 +1,8 @@
 use serde_json::{json, Value};
 
 use super::protocol::{
-    JsonRpcError, ResourceContent, ResourceDefinition, ResourceReadResult, ToolAnnotations,
-    ToolCallResult, ToolDefinition, INTERNAL_ERROR, INVALID_PARAMS,
+    JsonRpcError, ResourceContent, ResourceDefinition, ResourceReadResult, ResourceTemplate,
+    ToolAnnotations, ToolCallResult, ToolDefinition, INTERNAL_ERROR, INVALID_PARAMS,
 };
 use crate::commands::access::{
     add_tunnel, declared_health, delete_tunnel, health_word, list_rows_json, probe_local,
@@ -818,39 +818,14 @@ pub async fn execute_tool(
             };
 
             let label = daemon::platform_label(&t.account_name, &t.name);
-            let status = daemon::status(&label).await;
             let runtime = daemon::runtime_info(&label).await;
-
-            let probe_latency_ms = if status == TunnelStatus::Running {
-                if let TunnelSpec::Access { local_port, .. } = &t.spec {
-                    // No log to read means a silent close is taken as an answer
-                    probe_local(*local_port, &t.log_path().unwrap_or_default(), t.is_socks()).await
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let health = declared_health(
-                status == TunnelStatus::Running,
-                (status != TunnelStatus::Running)
-                    .then(|| stopped_failure(&t))
-                    .flatten(),
-                probe_latency_ms,
-                matches!(t.spec, TunnelSpec::Access { .. }),
-                &t.log_path().unwrap_or_default(),
-            );
+            let (status, health, probe_latency_ms) = health_snapshot(&t).await;
             let payload = json!({
                 "name": t.name,
                 "account": t.account_name,
                 "run": false,
                 "health": health,
-                "status": match status {
-                    TunnelStatus::Running => "running",
-                    TunnelStatus::Stopped => "stopped",
-                    TunnelStatus::Error => "error",
-                },
+                "status": status_word(status),
                 "pid": runtime.pid,
                 "restarts": runtime.restarts,
                 "probe_latency_ms": probe_latency_ms,
@@ -1083,7 +1058,91 @@ fn accounts_payload(config: &crate::config::Config) -> Value {
     })
 }
 
-pub fn read_resource(uri: &str) -> Result<ResourceReadResult, JsonRpcError> {
+pub fn all_resource_templates() -> Vec<ResourceTemplate> {
+    vec![ResourceTemplate {
+        uri_template: HEALTH_URI_TEMPLATE.to_string(),
+        name: "tunnel-health".to_string(),
+        title: "Tunnel health".to_string(),
+        description: "Status, health word and probe latency of one saved tunnel, as gtunnel_get_status reports them. Subscribable once the client declares it."
+            .to_string(),
+        mime_type: "application/json".to_string(),
+    }]
+}
+
+const HEALTH_URI_TEMPLATE: &str = "gtunnel://tunnels/{account}/{name}/health";
+
+/// Splits `gtunnel://tunnels/<account>/<name>/health`. Anything else, an
+/// empty segment included, is `None`: a lenient match would let a typo read
+/// as a tunnel that does not exist rather than as a URI that names nothing.
+fn parse_health_uri(uri: &str) -> Option<(String, String)> {
+    let rest = uri.strip_prefix("gtunnel://tunnels/")?;
+    let mut parts = rest.split('/');
+    let (account, name, tail) = (parts.next()?, parts.next()?, parts.next()?);
+    if tail != "health" || parts.next().is_some() || account.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some((account.to_string(), name.to_string()))
+}
+
+fn status_word(status: TunnelStatus) -> &'static str {
+    match status {
+        TunnelStatus::Running => "running",
+        TunnelStatus::Stopped => "stopped",
+        TunnelStatus::Error => "error",
+    }
+}
+
+/// The three facts a health reading rests on, shared by `gtunnel_get_status`
+/// and the health resource so the two can never disagree about a tunnel.
+async fn health_snapshot(
+    t: &crate::state::PersistentTunnel,
+) -> (TunnelStatus, &'static str, Option<u128>) {
+    let label = daemon::platform_label(&t.account_name, &t.name);
+    let status = daemon::status(&label).await;
+    let probe_latency_ms = if status == TunnelStatus::Running {
+        if let TunnelSpec::Access { local_port, .. } = &t.spec {
+            // No log to read means a silent close is taken as an answer
+            probe_local(*local_port, &t.log_path().unwrap_or_default(), t.is_socks()).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let health = declared_health(
+        status == TunnelStatus::Running,
+        (status != TunnelStatus::Running)
+            .then(|| stopped_failure(t))
+            .flatten(),
+        probe_latency_ms,
+        matches!(t.spec, TunnelSpec::Access { .. }),
+        &t.log_path().unwrap_or_default(),
+    );
+    (status, health, probe_latency_ms)
+}
+
+/// One saved tunnel's health. A live run is not addressable here: a run has
+/// no stable identity across restarts of the thing that started it.
+pub(crate) async fn tunnel_health(account: &str, name: &str) -> Result<Value, JsonRpcError> {
+    let state =
+        TunnelState::load().map_err(|e| JsonRpcError::new(INTERNAL_ERROR, format!("{e:#}")))?;
+    let t = state.find_for_account(name, account).ok_or_else(|| {
+        JsonRpcError::new(
+            INVALID_PARAMS,
+            format!("Resource 'gtunnel://tunnels/{account}/{name}/health' not found"),
+        )
+    })?;
+    let (status, health, probe_latency_ms) = health_snapshot(t).await;
+    Ok(json!({
+        "account": t.account_name,
+        "name": t.name,
+        "status": status_word(status),
+        "health": health,
+        "probe_latency_ms": probe_latency_ms,
+    }))
+}
+
+pub async fn read_resource(uri: &str) -> Result<ResourceReadResult, JsonRpcError> {
     match uri {
         "gtunnel://tunnels" => {
             let state = TunnelState::load()
@@ -1109,10 +1168,20 @@ pub fn read_resource(uri: &str) -> Result<ResourceReadResult, JsonRpcError> {
                 }],
             })
         }
-        _ => Err(JsonRpcError::new(
-            INVALID_PARAMS,
-            format!("Resource '{uri}' not found"),
-        )),
+        _ => {
+            let (account, name) = parse_health_uri(uri).ok_or_else(|| {
+                JsonRpcError::new(INVALID_PARAMS, format!("Resource '{uri}' not found"))
+            })?;
+            let text = serde_json::to_string_pretty(&tunnel_health(&account, &name).await?)
+                .unwrap_or_default();
+            Ok(ResourceReadResult {
+                contents: vec![ResourceContent {
+                    uri: uri.to_string(),
+                    mime_type: Some("application/json".to_string()),
+                    text,
+                }],
+            })
+        }
     }
 }
 
@@ -1168,6 +1237,40 @@ async fn resume_auth_expired(account: Option<&str>) -> anyhow::Result<String> {
         Ok(text)
     } else {
         anyhow::bail!("{text}")
+    }
+}
+
+#[cfg(test)]
+mod health_uri_tests {
+    use super::*;
+
+    #[test]
+    fn a_health_uri_names_its_account_and_tunnel() {
+        assert_eq!(
+            parse_health_uri("gtunnel://tunnels/demo/db/health"),
+            Some(("demo".to_string(), "db".to_string()))
+        );
+        for bad in [
+            "gtunnel://tunnels/demo/health",
+            "gtunnel://tunnels/demo/db/health/",
+            "gtunnel://tunnels/demo/db/health/extra",
+            "gtunnel://tunnels//db/health",
+            "gtunnel://tunnels/demo//health",
+            "http://tunnels/demo/db/health",
+        ] {
+            assert_eq!(parse_health_uri(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_template_is_one_health_entry_whose_cells_are_counted() {
+        let t = all_resource_templates();
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t[0].uri_template,
+            "gtunnel://tunnels/{account}/{name}/health"
+        );
+        assert_eq!(t[0].uri_template.chars().count(), 41);
     }
 }
 

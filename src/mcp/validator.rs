@@ -1,13 +1,16 @@
 use anyhow::{bail, Result};
 use serde_json::Value;
 
-use super::protocol::{JsonRpcError, ResourceDefinition, ToolDefinition, INVALID_PARAMS};
-use super::tools::{all_resources, all_tools};
+use super::protocol::{
+    JsonRpcError, ResourceDefinition, ResourceTemplate, ToolDefinition, INVALID_PARAMS,
+};
+use super::tools::{all_resource_templates, all_resources, all_tools};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationSummary {
     pub tools_count: usize,
     pub resources_count: usize,
+    pub templates_count: usize,
 }
 
 pub struct ToolValidator;
@@ -149,14 +152,15 @@ impl ToolValidator {
 
 /// Runs self-validation checks across all registered tools and resources.
 pub fn validate_registered_tools() -> Result<ValidationSummary, Vec<String>> {
-    validate_all(&all_tools(), &all_resources())
+    validate_all(&all_tools(), &all_resources(), &all_resource_templates())
 }
 
-/// Checks every tool and resource given and collects every fault, so one bad
-/// definition does not hide the next.
+/// Checks every tool, resource and resource template given and collects every
+/// fault, so one bad definition does not hide the next.
 pub fn validate_all(
     tools: &[ToolDefinition],
     resources: &[ResourceDefinition],
+    templates: &[ResourceTemplate],
 ) -> Result<ValidationSummary, Vec<String>> {
     let mut errors = Vec::new();
 
@@ -178,6 +182,12 @@ pub fn validate_all(
         }
     }
 
+    for template in templates {
+        if template.uri_template.is_empty() || template.name.is_empty() {
+            errors.push("Resource template needs a uriTemplate and a name".to_string());
+        }
+    }
+
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -185,6 +195,7 @@ pub fn validate_all(
     Ok(ValidationSummary {
         tools_count: tools.len(),
         resources_count: resources.len(),
+        templates_count: templates.len(),
     })
 }
 
@@ -194,8 +205,15 @@ pub fn run_validate() -> Result<()> {
     match validate_registered_tools() {
         Ok(summary) => {
             println!(
-                "Validated {} tools and {} resources successfully.",
-                summary.tools_count, summary.resources_count
+                "Validated {} tools, {} resources and {} resource template{} successfully.",
+                summary.tools_count,
+                summary.resources_count,
+                summary.templates_count,
+                if summary.templates_count == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             );
             Ok(())
         }
@@ -389,19 +407,20 @@ mod tests {
             description: None,
             mime_type: None,
         };
-        let errors = validate_all(&[nameless, untitled, valid()], &[resource])
+        let errors = validate_all(&[nameless, untitled, valid()], &[resource], &[])
             .expect_err("two bad tools and a bad resource");
         assert_eq!(errors.len(), 4, "{errors:?}");
     }
 
     #[test]
     fn validate_all_counts_what_it_accepted() {
-        let summary = validate_all(&[valid(), valid()], &[]).unwrap();
+        let summary = validate_all(&[valid(), valid()], &[], &[]).unwrap();
         assert_eq!(
             summary,
             ValidationSummary {
                 tools_count: 2,
-                resources_count: 0
+                resources_count: 0,
+                templates_count: 0,
             }
         );
     }

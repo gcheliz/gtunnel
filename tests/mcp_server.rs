@@ -106,11 +106,13 @@ impl Harness {
 }
 
 #[test]
-fn mcp_validate_flag_exits_successfully() {
+fn validate_counts_the_template() {
     let h = Harness::new();
     let (stdout, stderr, success) = h.run_text(&["mcp", "--validate"]);
     assert!(success, "stderr: {stderr}");
-    assert!(stdout.contains("Validated 14 tools and 2 resources successfully."));
+    assert!(
+        stdout.contains("Validated 14 tools, 2 resources and 1 resource template successfully.")
+    );
 }
 
 #[test]
@@ -1633,6 +1635,11 @@ fn modern_cacheable_requests() -> Vec<(&'static str, &'static str, String)> {
             "ReadResourceResult",
             plain("resources/read", r#""uri":"gtunnel://tunnels","#),
         ),
+        (
+            "resources/templates/list",
+            "ListResourceTemplatesResult",
+            plain("resources/templates/list", ""),
+        ),
     ]
 }
 
@@ -1685,29 +1692,41 @@ fn a_legacy_session_gets_no_cache_fields_on_the_same_methods() {
     }
 }
 
-fn schema_for(def: &str) -> serde_json::Value {
-    let fixture: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/mcp-schema-2026-07-28.json"
-        ))
-        .expect("the vendored schema is present"),
-    )
-    .expect("the vendored schema is JSON");
+// One vendored subset per revision (see each file's `$comment`). 2025-06-18
+// is draft-07 and keeps its definitions under `definitions`, the later two
+// are 2020-12 and use `$defs`
+fn schema_for_revision(revision: &str, def: &str) -> serde_json::Value {
+    let path = format!(
+        "{}/tests/fixtures/mcp-schema-{revision}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let fixture: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("the vendored schema is present"))
+            .expect("the vendored schema is JSON");
+    let key = if fixture.get("$defs").is_some() {
+        "$defs"
+    } else {
+        "definitions"
+    };
     serde_json::json!({
         "$schema": fixture["$schema"],
-        "$defs": fixture["$defs"],
-        "$ref": format!("#/$defs/{def}"),
+        key: fixture[key],
+        "$ref": format!("#/{key}/{def}"),
     })
 }
 
-fn assert_valid(def: &str, result: &serde_json::Value) {
-    let validator = jsonschema::validator_for(&schema_for(def)).expect("a valid schema");
+fn assert_valid_in(revision: &str, def: &str, value: &serde_json::Value) {
+    let validator =
+        jsonschema::validator_for(&schema_for_revision(revision, def)).expect("a valid schema");
     let errors: Vec<String> = validator
-        .iter_errors(result)
+        .iter_errors(value)
         .map(|e| format!("{} at {}", e, e.instance_path()))
         .collect();
-    assert!(errors.is_empty(), "{def}: {errors:#?}\n{result}");
+    assert!(errors.is_empty(), "{revision} {def}: {errors:#?}\n{value}");
+}
+
+fn assert_valid(def: &str, result: &serde_json::Value) {
+    assert_valid_in("2026-07-28", def, result);
 }
 
 #[test]
@@ -1720,4 +1739,100 @@ fn every_modern_cacheable_result_validates_against_the_2026_07_28_schema() {
         r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"gtunnel://accounts",{MODERN_META}}}}}"#
     );
     assert_valid("ReadResourceResult", &one_frame(&h, &accounts)["result"]);
+}
+
+const HEALTH_URI: &str = "gtunnel://tunnels/demo/db/health";
+
+fn legacy_session(requests: &[&str]) -> String {
+    let mut input = String::from(
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+    );
+    input.push('\n');
+    for r in requests {
+        input.push_str(r);
+        input.push('\n');
+    }
+    input
+}
+
+#[test]
+fn templates_list_returns_the_health_template() {
+    let h = Harness::new();
+    let req = r#"{"jsonrpc":"2.0","id":1,"method":"resources/templates/list"}"#;
+    let r = one_frame(&h, req);
+    let result = &r["result"];
+    assert_eq!(
+        result["resourceTemplates"][0]["uriTemplate"], "gtunnel://tunnels/{account}/{name}/health",
+        "{r}"
+    );
+    assert_eq!(
+        result["resourceTemplates"][0]["mimeType"],
+        "application/json"
+    );
+    assert_valid_in("2025-11-25", "ListResourceTemplatesResult", result);
+    assert_valid_in("2025-06-18", "ListResourceTemplatesResult", result);
+}
+
+#[test]
+fn reading_a_saved_tunnels_health_returns_its_status() {
+    let h = Harness::new();
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"{HEALTH_URI}"}}}}"#
+    );
+    let r = one_frame(&h, &req);
+    let contents = r["result"]["contents"].as_array().expect("contents");
+    assert_eq!(contents.len(), 1, "{r}");
+    assert_eq!(contents[0]["mimeType"], "application/json");
+    assert_eq!(contents[0]["uri"], HEALTH_URI);
+    let body: serde_json::Value =
+        serde_json::from_str(contents[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["status"], "stopped", "{body}");
+    assert_eq!(body["name"], "db", "{body}");
+    assert_eq!(body["account"], "demo", "{body}");
+    assert_eq!(body["health"], "stopped", "{body}");
+    assert!(body.get("probe_latency_ms").is_some(), "{body}");
+}
+
+#[test]
+fn reading_the_health_of_an_unknown_tunnel_is_invalid_params() {
+    let h = Harness::new();
+    for uri in [
+        "gtunnel://tunnels/demo/ghost/health",
+        "gtunnel://tunnels/nobody/db/health",
+    ] {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
+        );
+        let r = one_frame(&h, &req);
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(uri), "{r}");
+    }
+}
+
+#[test]
+fn modern_templates_list_is_cacheable() {
+    let h = Harness::new();
+    let modern = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"resources/templates/list","params":{{{MODERN_META}}}}}"#
+    );
+    let r = &one_frame(&h, &modern)["result"];
+    assert_eq!(r["resultType"], "complete", "{r}");
+    assert!(r["ttlMs"].is_u64(), "{r}");
+    assert_eq!(r["cacheScope"], "private", "{r}");
+    assert_eq!(
+        r["resourceTemplates"][0]["uriTemplate"],
+        "gtunnel://tunnels/{account}/{name}/health"
+    );
+
+    let legacy =
+        legacy_session(&[r#"{"jsonrpc":"2.0","id":1,"method":"resources/templates/list"}"#]);
+    let (stdout, stderr, ok) = h.run_mcp_pipe(&legacy);
+    assert!(ok, "stderr: {stderr}");
+    let all = frames(&stdout);
+    let r = &all[1]["result"];
+    assert!(r["resourceTemplates"].is_array(), "{r}");
+    assert!(
+        r.get("ttlMs").is_none() && r.get("cacheScope").is_none(),
+        "{r}"
+    );
 }

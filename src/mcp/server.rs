@@ -8,7 +8,7 @@ use super::protocol::{
     INSTRUCTIONS, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, MODERN_PROTOCOL_VERSIONS,
     PARSE_ERROR,
 };
-use super::tools::{all_resources, all_tools, execute_tool, read_resource};
+use super::tools::{all_resource_templates, all_resources, all_tools, execute_tool, read_resource};
 use super::validator::ToolValidator;
 
 /// The line-to-request step on its own, so a property can drive it without
@@ -184,6 +184,10 @@ async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<
                 json!({ "resources": resources }),
             ))
         }
+        "resources/templates/list" => Some(JsonRpcResponse::success(
+            id,
+            json!({ "resourceTemplates": all_resource_templates() }),
+        )),
         "resources/read" => {
             let params = match req.params.as_ref() {
                 Some(p) if p.is_object() => p,
@@ -208,7 +212,7 @@ async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<
                 }
             };
 
-            match read_resource(uri) {
+            match read_resource(uri).await {
                 Ok(res) => Some(JsonRpcResponse::success(id, json!(res))),
                 Err(err) => Some(JsonRpcResponse::error(id, err)),
             }
