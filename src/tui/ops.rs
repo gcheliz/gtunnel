@@ -1286,4 +1286,157 @@ mod tests {
             assert_eq!(got[0].name, "a");
         }
     }
+
+    const SCRATCH_CONFIG: &str = r#"selected_account = "demo"
+
+[[accounts]]
+name = "demo"
+gcloud_configuration = "work"
+project = "example-dev-1a2b"
+default_zone = "europe-west1-b"
+"#;
+
+    const SCRATCH_TUNNELS: &str = r#"[[tunnels]]
+name = "db"
+account_name = "demo"
+auto_start = false
+
+[tunnels.spec]
+mode = "access"
+remote_port = 5432
+local_port = 15432
+
+[tunnels.spec.target]
+kind = "instance"
+instance = "bastion"
+zone = "europe-west1-b"
+"#;
+
+    /// A config dir holding `config` and, when given, `tunnels`
+    fn scratch(config: &str, tunnels: Option<&str>) -> crate::config::testing::TempConfigDir {
+        let dir = crate::config::testing::TempConfigDir::new();
+        std::fs::write(dir.path().join("config.toml"), config).unwrap();
+        if let Some(tunnels) = tunnels {
+            std::fs::write(dir.path().join("tunnels.toml"), tunnels).unwrap();
+        }
+        dir
+    }
+
+    fn exec(op: Op) -> OpResult {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(execute("demo", op))
+    }
+
+    // ClearLog marks no row pending (`pending_row`), so its result names none
+    #[test]
+    fn clearing_a_log_succeeds_and_says_so() {
+        let _dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let r = exec(Op::ClearLog("db".into()));
+        assert!(r.ok, "{}", r.message);
+        assert_eq!(r.message, "db log cleared");
+        assert!(r.reload && !r.from_create && !r.from_account);
+        assert_eq!(r.name, None);
+    }
+
+    #[test]
+    fn toggling_an_unknown_tunnel_fails_and_rereads_the_records() {
+        let _dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let r = exec(Op::ToggleAutoStart("nope".into()));
+        assert!(!r.ok);
+        assert!(
+            r.message.contains("No tunnel named 'nope'"),
+            "{}",
+            r.message
+        );
+        assert!(r.reload && !r.from_create && !r.from_account);
+        assert_eq!(r.name.as_deref(), Some("nope"));
+    }
+
+    #[test]
+    fn importing_a_run_that_does_not_exist_fails_and_rereads_the_records() {
+        let _dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let r = exec(Op::Import("nope".into()));
+        assert!(!r.ok);
+        assert!(r.message.contains("No run named 'nope'"), "{}", r.message);
+        assert!(r.reload && !r.from_create && !r.from_account);
+        assert_eq!(r.name, None);
+    }
+
+    #[test]
+    fn an_edit_with_a_bad_port_pair_fails_and_leaves_the_record() {
+        let dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let r = exec(Op::Edit(EditTunnel {
+            account: "demo".into(),
+            name: "db".into(),
+            value: "5432".into(),
+        }));
+        assert!(!r.ok);
+        assert!(
+            r.message
+                .contains("Write the new ports as <remote>:<local>"),
+            "{}",
+            r.message
+        );
+        assert!(r.reload && !r.from_create && !r.from_account);
+        assert_eq!(r.name.as_deref(), Some("db"));
+        let after = std::fs::read_to_string(dir.path().join("tunnels.toml")).unwrap();
+        assert_eq!(after, SCRATCH_TUNNELS);
+    }
+
+    #[test]
+    fn a_public_create_without_a_relay_fails_and_marks_from_create() {
+        let _dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let r = exec(Op::Create(NewTunnel {
+            account: "demo".into(),
+            name: "web".into(),
+            mode: TunnelMode::Public,
+            local_target: "localhost:8080".into(),
+            ..NewTunnel::default()
+        }));
+        assert!(!r.ok);
+        assert!(
+            r.message.contains("No relay for account 'demo'"),
+            "{}",
+            r.message
+        );
+        assert!(r.from_create && !r.from_account);
+        assert_eq!(r.zone_needed, None);
+        assert_eq!(r.name, None);
+    }
+
+    #[test]
+    fn selecting_an_unknown_account_fails_and_marks_from_account() {
+        let _dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let r = exec(Op::AccountSelect("nope".into()));
+        assert!(!r.ok);
+        assert!(r.from_account && !r.from_create);
+        assert_eq!(r.name, None);
+        assert!(!r.reload);
+    }
+
+    #[test]
+    fn removing_the_selected_account_that_holds_tunnels_is_refused() {
+        let dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let r = exec(Op::AccountRemove("demo".into()));
+        assert!(!r.ok, "{}", r.message);
+        assert!(r.from_account);
+        let config = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(config.contains("name = \"demo\""), "{config}");
+    }
+
+    #[test]
+    fn editing_an_accounts_zone_reports_updated() {
+        let _dir = scratch(SCRATCH_CONFIG, None);
+        let r = exec(Op::AccountEdit(AccountEdit {
+            name: "demo".into(),
+            zone: Some("europe-west1-c".into()),
+            project: None,
+        }));
+        assert!(r.ok, "{}", r.message);
+        assert!(r.message.starts_with("demo updated"), "{}", r.message);
+        assert!(r.from_account);
+    }
 }
