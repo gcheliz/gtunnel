@@ -1,0 +1,18 @@
+# CI runs `cargo nextest run --profile ci`; `cargo test` still works and is the
+# local default. nextest does not run doctests, so CI runs `cargo test --doc` too.
+
+[test-groups]
+# Each PTY test drives a real terminal and waits on the screen with a bound;
+# more than two at once starve each other on a 3-4 core runner.
+pty = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary(tui_pty)'
+test-group = 'pty'
+
+[profile.ci]
+fail-fast = false
+# A pass on retry still fails the run: the retry shows a flake, it never hides one.
+retries = { backoff = "exponential", count = 2, delay = "1s" }
+flaky-result = "fail"
+slow-timeout = { period = "60s", terminate-after = 3 }
