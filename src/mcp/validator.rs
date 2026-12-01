@@ -347,6 +347,37 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_with_nothing_required_takes_no_arguments() {
+        let tool = tool_with(json!({"type": "object", "properties": {"k": {"type": "string"}}}));
+        assert!(ToolValidator::validate_call_params(&tool, None).is_ok());
+        assert!(ToolValidator::validate_call_params(&tool, Some(&json!(null))).is_ok());
+    }
+
+    #[test]
+    fn an_object_missing_a_required_parameter_names_it() {
+        let tool = tool_with(json!({
+            "type": "object",
+            "properties": {"k": {"type": "string"}},
+            "required": ["k"],
+        }));
+        for args in [json!({}), json!({"k": null})] {
+            let err =
+                ToolValidator::validate_call_params(&tool, Some(&args)).expect_err("k is required");
+            assert!(err.message.contains("'k'"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn undeclared_arguments_and_unknown_types_are_not_checked() {
+        let tool = tool_with(json!({
+            "type": "object",
+            "properties": {"n": {"type": "number"}, "free": {}},
+        }));
+        let args = json!({"n": "not a number", "free": 1, "extra": true});
+        assert!(ToolValidator::validate_call_params(&tool, Some(&args)).is_ok());
+    }
+
+    #[test]
     fn validate_all_collects_every_fault_not_just_the_first() {
         let mut nameless = valid();
         nameless.name.clear();
