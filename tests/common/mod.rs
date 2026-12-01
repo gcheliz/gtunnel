@@ -199,22 +199,39 @@ impl Harness {
         self.root().join("config").join(file)
     }
 
-    pub fn command(&self, args: &[&str], envs: &[(&str, &str)]) -> Command {
+    /// Every variable a run of this harness gets, the `with_env` ones last so
+    /// they win. The one list `command` and a pseudo-terminal spawn share.
+    pub fn env_pairs(&self) -> Vec<(String, String)> {
         let system = if self.inherit_path {
             std::env::var("PATH").unwrap_or_default()
         } else {
             "/usr/bin:/bin:/usr/sbin:/sbin".to_string()
         };
-        let path = format!("{}:{system}", self.root().join("bin").display());
+        let root = self.root();
+        let mut pairs = vec![
+            (
+                "PATH".to_string(),
+                format!("{}:{system}", root.join("bin").display()),
+            ),
+            ("HOME".to_string(), root.display().to_string()),
+            (
+                "GTUNNEL_CONFIG_DIR".to_string(),
+                root.join("config").display().to_string(),
+            ),
+            ("GTUNNEL_NO_NOTIFY".to_string(), "1".to_string()),
+            (
+                "STUB_DIR".to_string(),
+                root.join("stub").display().to_string(),
+            ),
+        ];
+        pairs.extend(self.envs.iter().cloned());
+        pairs
+    }
+
+    pub fn command(&self, args: &[&str], envs: &[(&str, &str)]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gtunnel"));
-        cmd.args(args)
-            .env("PATH", path)
-            .env("HOME", self.root())
-            .env("GTUNNEL_CONFIG_DIR", self.root().join("config"))
-            .env("GTUNNEL_NO_NOTIFY", "1")
-            .env("STUB_DIR", self.root().join("stub"))
-            .stdin(Stdio::null());
-        for (k, v) in self.envs.iter() {
+        cmd.args(args).stdin(Stdio::null());
+        for (k, v) in self.env_pairs() {
             cmd.env(k, v);
         }
         for (k, v) in envs {

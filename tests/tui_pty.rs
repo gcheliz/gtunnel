@@ -6,6 +6,9 @@
 //! a terminal left on the alternate screen after `q`. These tests exist for
 //! exactly those, and for nothing about layout.
 
+mod common;
+
+use common::{Harness, CONFIG, LOGGED_IN_STUB, TUNNELS};
 use portable_pty::{native_pty_system, CommandBuilder, ExitStatus, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -33,13 +36,15 @@ fn nz(n: u16) -> std::num::NonZeroU16 {
 
 struct Screen {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// Shared with the reader thread, which answers the terminal's queries
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     parser: Arc<Mutex<vt100::Parser>>,
     /// Every byte the child wrote, so the terminal-restore sequences can be
     /// checked even after the parser has acted on them.
     raw: Arc<Mutex<Vec<u8>>>,
-    _home: tempfile::TempDir,
+    /// The demo's own root; a harness-backed screen's root is the harness's
+    _home: Option<tempfile::TempDir>,
 }
 
 impl Screen {
@@ -56,13 +61,13 @@ impl Screen {
             ("PATH", bin.display().to_string()),
             ("TERM", "xterm-256color".to_string()),
         ];
-        Screen::spawn(&["demo"], &envs, home)
+        Screen::spawn(&["demo"], &envs, Some(home))
     }
 
     /// `gtunnel <args>` in a fresh pseudo-terminal with exactly `envs`, and
     /// the coverage profile path when the test process has one, so an
     /// instrumented child that quits through `main` is counted.
-    fn spawn(args: &[&str], envs: &[(&str, String)], home: tempfile::TempDir) -> Screen {
+    fn spawn(args: &[&str], envs: &[(&str, String)], home: Option<tempfile::TempDir>) -> Screen {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -86,8 +91,10 @@ impl Screen {
         let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(30), nz(100), 0)));
         let raw = Arc::new(Mutex::new(Vec::new()));
         let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(pair.master.take_writer().expect("pty writer")));
         {
-            let (parser, raw) = (parser.clone(), raw.clone());
+            let (parser, raw, writer) = (parser.clone(), raw.clone(), writer.clone());
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 // Ends on EOF or on the EIO a closed pty gives on Linux
@@ -95,12 +102,25 @@ impl Screen {
                     if n == 0 {
                         break;
                     }
-                    relock(&raw).extend_from_slice(&buf[..n]);
+                    let asked = {
+                        let mut raw = relock(&raw);
+                        // A query split across two reads is still one query
+                        let from = raw.len().saturating_sub(3);
+                        raw.extend_from_slice(&buf[..n]);
+                        raw[from..].windows(4).filter(|w| w == b"\x1b[6n").count()
+                    };
                     relock(&parser).process(&buf[..n]);
+                    // A terminal answers a cursor position query, and ratatui's
+                    // `clear` waits for that answer; without one the app gives up
+                    for _ in 0..asked {
+                        let (row, col) = relock(&parser).screen().cursor_position();
+                        let mut w = relock(&writer);
+                        let _ = write!(w, "\x1b[{};{}R", row + 1, col + 1);
+                        let _ = w.flush();
+                    }
                 }
             });
         }
-        let writer = pair.master.take_writer().expect("pty writer");
         Screen {
             master: pair.master,
             writer,
@@ -111,9 +131,22 @@ impl Screen {
         }
     }
 
+    /// The real TUI, `gtunnel` with no subcommand, run the way the harness
+    /// runs any command, with discovery off so no stranger tunnel on the
+    /// machine that runs the test reaches the list.
+    fn tui(h: &Harness) -> Screen {
+        let mut owned = h.env_pairs();
+        owned.push(("GTUNNEL_NO_DISCOVERY".into(), "1".into()));
+        owned.push(("TERM".into(), "xterm-256color".into()));
+        let envs: Vec<(&str, String)> =
+            owned.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        Screen::spawn(&[], &envs, None)
+    }
+
     fn press(&mut self, keys: &str) {
-        self.writer.write_all(keys.as_bytes()).expect("write keys");
-        self.writer.flush().expect("flush keys");
+        let mut w = relock(&self.writer);
+        w.write_all(keys.as_bytes()).expect("write keys");
+        w.flush().expect("flush keys");
     }
 
     fn contents(&self) -> String {
@@ -198,8 +231,11 @@ impl Drop for Screen {
         // `main` and writes its coverage profile; the kill is the last resort,
         // so a failed assertion still leaves no TUI behind the test
         if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.writer.write_all(b"q");
-            let _ = self.writer.flush();
+            {
+                let mut w = relock(&self.writer);
+                let _ = w.write_all(b"q");
+                let _ = w.flush();
+            }
             let start = Instant::now();
             while matches!(self.child.try_wait(), Ok(None))
                 && start.elapsed() < Duration::from_secs(2)
@@ -505,4 +541,166 @@ fn dropping_a_screen_leaves_no_gtunnel_behind() {
         poll_gone(pid, BOUND),
         "gtunnel demo {pid} outlived its Screen"
     );
+}
+
+/// A launchd that knows no job, so every saved tunnel reads stopped
+const EMPTY_LAUNCHD: &str = r#"#!/bin/sh
+if [ "$1" = "print" ]; then
+  echo "Could not find service" >&2
+  exit 113
+fi
+exit 0
+"#;
+
+/// A systemd that runs no unit
+const INACTIVE_SYSTEMD: &str = r#"#!/bin/sh
+if [ "$1" = "show" ] || [ "$2" = "show" ]; then
+  echo "ActiveState=inactive"
+  echo "MainPID=0"
+  echo "NRestarts=0"
+fi
+exit 0
+"#;
+
+/// The real TUI's harness: logged in, `db` saved, no service manager running
+/// anything. `launchctl` and `systemctl` are the caller's, so a test can make
+/// one refuse.
+fn tui_harness(launchctl: &str, systemctl: &str) -> Harness {
+    Harness::build(
+        &[
+            ("gcloud", LOGGED_IN_STUB),
+            ("launchctl", launchctl),
+            ("systemctl", systemctl),
+        ],
+        CONFIG,
+        Some(TUNNELS),
+    )
+}
+
+fn write_db_log(h: &Harness, text: &str) -> std::path::PathBuf {
+    let logs = h.config_path("logs");
+    std::fs::create_dir_all(&logs).expect("logs dir");
+    let path = logs.join("demo-db.log");
+    std::fs::write(&path, format!("{text}\n")).expect("write the log");
+    path
+}
+
+#[test]
+fn the_real_tui_lists_the_saved_tunnel_and_quits_zero() {
+    let h = tui_harness(EMPTY_LAUNCHD, INACTIVE_SYSTEMD);
+    let mut s = Screen::tui(&h);
+    s.wait_for("TUNNELS (1)");
+    s.wait_for("db");
+    s.press("q");
+    let status = s.wait_exit();
+    assert!(status.success(), "exit status {status:?}");
+    wait_raw(&s, b"\x1b[?1049l", "leave-alternate-screen");
+}
+
+#[test]
+fn the_selected_tunnels_log_reaches_the_pane() {
+    let h = tui_harness(EMPTY_LAUNCHD, INACTIVE_SYSTEMD);
+    write_db_log(&h, "marker-line-7f3a");
+    let s = Screen::tui(&h);
+    s.wait_for("marker-line-7f3a");
+}
+
+#[test]
+fn clearing_a_log_reports_in_the_status_line_and_empties_the_file() {
+    let h = tui_harness(EMPTY_LAUNCHD, INACTIVE_SYSTEMD);
+    let log = write_db_log(&h, "marker-line-7f3a");
+    let mut s = Screen::tui(&h);
+    s.wait_for("marker-line-7f3a");
+    s.press("L");
+    // A plain status is the Logs title's for its first seconds, upper-cased
+    s.wait_for("DB LOG CLEARED");
+    let after = std::fs::read_to_string(&log).expect("the log is still there");
+    assert!(after.contains("log cleared"), "{after}");
+    assert!(!after.contains("marker-line-7f3a"), "{after}");
+}
+
+#[test]
+fn a_start_the_service_manager_refuses_lands_in_the_status_line() {
+    let launchctl = r#"#!/bin/sh
+case "$1" in
+  print) echo "Could not find service" >&2; exit 113 ;;
+  kickstart) echo "boom-kickstart" >&2; exit 1 ;;
+esac
+exit 0
+"#;
+    let systemctl = r#"#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    start) echo "boom-kickstart" >&2; exit 1 ;;
+    show) echo "ActiveState=inactive"; echo "MainPID=0"; echo "NRestarts=0"; exit 0 ;;
+  esac
+done
+exit 0
+"#;
+    let h = tui_harness(launchctl, systemctl);
+    let mut s = Screen::tui(&h);
+    s.wait_for("TUNNELS (1)");
+    s.wait_until("db to be the selected row", |screen| {
+        selected_name(screen) == "db"
+    });
+    s.press("s");
+    // The status is drawn in the Logs pane's title, which upper-cases it
+    s.wait_for("BOOM-KICKSTART");
+    s.press("?");
+    s.wait_for("Keys - gtunnel");
+}
+
+/// `a`, the access mode, a name, then Enter: the add dialog's instance step,
+/// the key path the render tests in `src/tui/tests.rs` take to `want_instances`
+fn walk_to_the_instance_step(s: &mut Screen) {
+    s.wait_for("TUNNELS (1)");
+    s.press("a");
+    s.wait_for("New tunnel");
+    s.press("1");
+    s.press("pg");
+    s.press("\r");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_add_dialogs_instance_picker_lists_what_the_api_returns() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/projects/example-dev-1a2b/aggregated/instances"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": {"zones/europe-west1-b": {"instances": [{
+                "name": "bastion",
+                "status": "RUNNING",
+                "zone": "https://www.googleapis.com/compute/v1/projects/example-dev-1a2b/zones/europe-west1-b",
+            }]}}
+        })))
+        .mount(&server)
+        .await;
+    let h = tui_harness(EMPTY_LAUNCHD, INACTIVE_SYSTEMD).with_gcp(&server);
+    let mut s = Screen::tui(&h);
+    walk_to_the_instance_step(&mut s);
+    s.wait_for("bastion");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_list_the_api_refuses_says_so_in_the_dialog() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/projects/example-dev-1a2b/aggregated/instances"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": {"code": 403, "message": "denied-7c1e", "status": "PERMISSION_DENIED"}
+        })))
+        .mount(&server)
+        .await;
+    let h = tui_harness(EMPTY_LAUNCHD, INACTIVE_SYSTEMD).with_gcp(&server);
+    let mut s = Screen::tui(&h);
+    walk_to_the_instance_step(&mut s);
+    // `instances_failed`: the list's failure, and the way on without it
+    // The dialog wraps the text, so its words are waited for one by one
+    s.wait_for("Could not list instances");
+    s.wait_for("denied-7c1e");
+    s.wait_for("Type the instance");
 }
