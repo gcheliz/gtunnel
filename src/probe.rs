@@ -125,12 +125,14 @@ pub fn failed_health(log_path: &Path, marker: Option<&Path>) -> HealthStatus {
     named.map_or(HealthStatus::Unhealthy, HealthStatus::of_stopped)
 }
 
-/// What a failed probe is read against: the tunnel's log and its credential
-/// marker. One value so the metrics probe and the health probe cannot be given
-/// different halves of it.
+/// What a probe is judged by: how long it waits for an answer, and the
+/// tunnel's log and credential marker that a failed one is read against. One
+/// value so the metrics probe and the health probe cannot be given different
+/// parts of it.
 pub struct Trail {
     pub log: std::path::PathBuf,
     pub marker: Option<std::path::PathBuf>,
+    pub timeout: Duration,
 }
 
 impl Trail {
@@ -140,6 +142,7 @@ impl Trail {
         Self {
             log: t.log_path().unwrap_or_default(),
             marker: daemon::auth_marker_path(&label).ok(),
+            timeout: TCP_TIMEOUT,
         }
     }
 }
@@ -858,7 +861,7 @@ async fn measure(
                 return metrics;
             }
             let addr = format!("127.0.0.1:{local_port}");
-            let answer = probe_access_port(t.is_socks(), &addr, TCP_TIMEOUT, &trail.log).await;
+            let answer = probe_access_port(t.is_socks(), &addr, trail.timeout, &trail.log).await;
             metrics.health = Some(classify_probe(answer, &trail.log, trail.marker.as_deref()));
             if let Some(rtt) = answer {
                 metrics.latency = Some(rtt);
