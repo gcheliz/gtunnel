@@ -36,12 +36,13 @@ pub struct RuntimeInfo {
 /// `GTUNNEL_RESTART_*` is set when the service is written is written into it,
 /// the way the log level rides on the command line, so the override a person
 /// exported is the one the supervisor sees.
-const RESTART_VARS: [&str; 5] = [
+const RESTART_VARS: [&str; 6] = [
     "GTUNNEL_RESTART_MAX_RESTARTS",
     "GTUNNEL_RESTART_WINDOW",
     "GTUNNEL_RESTART_MIN_UPTIME",
     "GTUNNEL_RESTART_BASE_BACKOFF",
     "GTUNNEL_RESTART_MAX_BACKOFF",
+    "GTUNNEL_RESTART_NETWORK_CHANGE",
 ];
 
 /// The gcloud, proxy and CA variables a supervised gcloud needs and a service
@@ -1506,6 +1507,18 @@ mod tests {
             env.iter().any(|(k, v)| k == "PYTHONUNBUFFERED" && v == "1"),
             "gcloud is Python and its stdout block-buffers into a redirected \
              file, so a tunnel's lines arrive 4 KiB at a time or at exit\n{env:?}"
+        );
+    }
+
+    #[test]
+    fn turning_off_the_network_change_watch_reaches_the_service() {
+        let get =
+            |name: &str| (name == "GTUNNEL_RESTART_NETWORK_CHANGE").then(|| "off".to_string());
+        let env = daemon_env_with(std::path::Path::new("/opt/homebrew/bin/gcloud"), &get);
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "GTUNNEL_RESTART_NETWORK_CHANGE" && v == "off"),
+            "the supervisor reads it, and a service starts with no shell\n{env:?}"
         );
     }
 
