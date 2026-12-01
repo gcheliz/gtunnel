@@ -41,10 +41,14 @@ impl Harness {
     }
 
     // A gcloud that dies at once, so a started tunnel's job exits inside the
-    // settle window and its status reads as an error
+    // settle window and its status reads as an error. The supervisor sleeps
+    // its first backoff before launchd reports the failure: the default 10 s,
+    // scaled by a random jitter, made a failed start take 0-11 s. A variable,
+    // not `[restart]` in config.toml: `start` writes it into the job's
+    // environment, and the job does not inherit `GTUNNEL_CONFIG_DIR`
     #[cfg(target_os = "macos")]
     fn failing_gcloud() -> Harness {
-        Self::stubbed(FAILING_STUB)
+        Self::stubbed(FAILING_STUB).with_env("GTUNNEL_RESTART_BASE_BACKOFF", "500ms")
     }
 
     fn stubbed(stub: &str) -> Harness {
@@ -303,6 +307,8 @@ fn start_exits_non_zero_when_the_tunnel_failed_to_start() {
     // The lines a failed start always printed, where scripts already read them
     assert!(so.contains("✗ failstart failed to start"), "{both}");
     assert!(so.contains("Logs: gtunnel logs failstart"), "{both}");
+    // The failure must come from launchd's `Error`, not from the deadline
+    assert!(!so.contains("not listening after"), "{both}");
     assert!(!se.contains("failed to start"), "printed twice: {both}");
 }
 
