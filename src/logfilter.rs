@@ -392,6 +392,8 @@ pub struct Correlator {
     clients: u64,
     /// When IAP first refused to take over the old session (close code 4077)
     takeover_at: Option<Instant>,
+    /// Whether gcloud said it was listening on this tunnel's port
+    listened: bool,
 }
 
 pub type SharedCorrelator = Arc<Mutex<Correlator>>;
@@ -414,6 +416,7 @@ impl Correlator {
             auth_exit_window: crate::settings::LOGS_AUTH_EXIT_WINDOW,
             clients: 0,
             takeover_at: None,
+            listened: false,
         }
     }
 
@@ -488,6 +491,13 @@ impl Correlator {
     /// reason for this exit: the user may have logged in again since and the
     /// tunnel died of the network. Only stop-class lines are kept, so a network
     /// line printed after the login one does not hide it.
+    /// The newest line this run logged that stops the tunnel, however long
+    /// ago. For a supervisor that ends gcloud itself on such a line, where the
+    /// distance to gcloud's own exit, which the window measures, means nothing.
+    pub fn stopping_seen(&self) -> Option<crate::failure::Failure> {
+        self.last_stopping.map(|(_, failure)| failure)
+    }
+
     pub fn stopping_failure(&self, now: Instant) -> Option<crate::failure::Failure> {
         self.last_stopping
             .filter(|(at, _)| now.saturating_duration_since(*at) <= self.auth_exit_window)
@@ -561,12 +571,21 @@ impl Correlator {
         out
     }
 
-    fn mark_ready(&self, port: u16) {
-        if let Some((file, want)) = &self.ready
-            && want.is_none_or(|w| w == port)
-        {
+    fn mark_ready(&mut self, port: u16) {
+        let want = self.ready.as_ref().and_then(|(_, want)| *want);
+        if want.is_some_and(|w| w != port) {
+            return;
+        }
+        self.listened = true;
+        if let Some((file, _)) = &self.ready {
             let _ = crate::fsutil::write_atomic(file, &format!("{port}\n"));
         }
+    }
+
+    /// Whether gcloud reached `Listening on port` for this tunnel's port, so
+    /// the next start of a run that ends unasked may skip its connection check.
+    pub fn has_listened(&self) -> bool {
+        self.listened
     }
 
     fn conn(&mut self, ev: ConnEvent, now: Instant, out: &mut Vec<String>) {
@@ -1143,6 +1162,54 @@ mod tests {
             classify("Listening on port [15432]."),
             Line::Ready { port: 15432 }
         );
+    }
+
+    #[test]
+    fn a_correlator_knows_its_gcloud_listened() {
+        let mut c = Correlator::new(LogLevel::Info);
+        assert!(!c.has_listened());
+        c.feed("Listening on port [15001].", Instant::now());
+        assert!(c.has_listened());
+    }
+
+    #[test]
+    fn a_listen_on_another_port_is_not_this_tunnel_listening() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("t.ready");
+        let mut c = Correlator::new(LogLevel::Info).with_ready(file, Some(8443));
+        c.feed("Listening on port [9999].", Instant::now());
+        assert!(!c.has_listened());
+        c.feed("Listening on port [8443].", Instant::now());
+        assert!(c.has_listened());
+    }
+
+    // What gcloud prints for a client connection that IAP refused once the check is off
+    const REFUSED_TRACE: &str = "googlecloudsdk.api_lib.compute.iap_tunnel_websocket.ConnectionCreationError: Error while connecting [4003: 'failed to connect to backend']. (Failed to connect to port 22)";
+    const REAUTH_TRACE: &str = "google.auth.exceptions.RefreshError: Reauthentication failed. cannot prompt during non-interactive execution.";
+
+    #[test]
+    fn a_refused_client_connection_stays_in_the_log_and_reads_as_a_refusal() {
+        assert!(
+            matches!(classify(REFUSED_TRACE), Line::Keep(_)),
+            "the watchdog reads the written log"
+        );
+        assert!(crate::probe::is_refusal(REFUSED_TRACE));
+    }
+
+    #[test]
+    fn an_expired_login_on_a_client_connection_is_a_stopping_failure() {
+        let mut c = Correlator::new(LogLevel::Info);
+        c.feed("Listening on port [15001].", Instant::now());
+        c.feed(
+            "ERROR:root:Error while receiving from client.",
+            Instant::now(),
+        );
+        c.feed(REAUTH_TRACE, Instant::now());
+        assert_eq!(
+            c.stopping_failure(Instant::now()),
+            Some(crate::failure::Failure::LoginExpired)
+        );
+        assert!(matches!(classify(REAUTH_TRACE), Line::Keep(_)));
     }
 
     #[test]
@@ -1744,5 +1811,63 @@ Listening on port [2222].
             bodies(&out),
             vec!["gtunnel: conn 1 open", "gtunnel: conn 1 closed after 4.0s"]
         );
+    }
+
+    /// No byte slice reads a log line today, so these guard a future
+    /// `&line[..n]` that lands inside a multi-byte character and would panic
+    /// the supervisor's log reader. They assert only that the call returns.
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// The prefixes the module's own tests feed it, so the third arm gets
+        /// past the first `strip_prefix` of each branch, which random text
+        /// almost never does.
+        const PREFIXES: &[&str] = &[
+            "debug1: ",
+            "debug1: channel 2: new direct-tcpip ",
+            "debug1: channel 2: free: direct-tcpip: listening port 8443 for ",
+            "debug1: channel 1: free: dynamic-tcpip",
+            "debug1: Local forwarding listening on ",
+            "Listening on port [",
+            "INFO: [7] Connecting with URL [",
+            "INFO: [7] Client closed connection from [('",
+            "INFO: [3] Received WebSocket Close message [4",
+            "ERROR: [3] Error during local connection to ",
+            "WARNING: [3] Error while connecting [4077: '",
+        ];
+
+        fn line() -> impl Strategy<Value = String> {
+            prop_oneof![
+                any::<String>(),
+                "[\\PC\r\x1b]{0,200}",
+                (proptest::sample::select(PREFIXES), any::<String>())
+                    .prop_map(|(prefix, rest)| format!("{prefix}{rest}")),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn classify_keep_and_format_line_take_any_line(l in line()) {
+                let _ = classify(&l);
+                let _ = keep(&l);
+                let _ = format_line(&l);
+            }
+
+            #[test]
+            fn a_correlator_fed_any_lines_never_panics(
+                ls in proptest::collection::vec(line(), 0..20)
+            ) {
+                for level in [LogLevel::Quiet, LogLevel::Info, LogLevel::Debug] {
+                    let mut c = Correlator::new(level);
+                    let mut now = Instant::now();
+                    for l in &ls {
+                        let _ = c.feed(l, now);
+                        now += Duration::from_secs(1);
+                    }
+                    let _ = c.finish();
+                }
+            }
+        }
     }
 }

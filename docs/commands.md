@@ -478,7 +478,7 @@ still added and the command exits 1.
 
 `logs` prints the last 50 lines, or `-n N` (`--lines`); `logs -f` prints them, then follows, printing each line once even while the tunnel writes. `restart` rewrites the service file before starting, so it also picks up
 an edited target. Starting a tunnel empties its log first, so what the pane shows belongs to
-the run in front of you; `L` in the TUI clears the selected tunnel's log without restarting it. `delete` removes the relay route first, then the service, then the record and the log.
+the run in front of you; `L` in the TUI clears the selected tunnel's log without restarting it. `delete` removes the relay route first, then the service, then the record and the log, and the markers under `run/` that a tunnel added next under the same name would otherwise inherit: an expired login, a spent restart budget, and a last run that was listening.
 
 A tunnel's log opens with the tunnel's own name and target, and gtunnel adds a line of its
 own for every start, stop and clear. A healthy jump tunnel prints nothing else, so those lines

@@ -169,7 +169,7 @@ branch.
 |---|---|
 | `cargo fmt --check` | a formatting-only diff must never ride along with a logic change |
 | `cargo clippy --all-targets -- -D warnings` | carries the lint policy declared in `Cargo.toml` |
-| `cargo test` | on ubuntu and macos, because the service back ends differ |
+| `cargo nextest run --profile ci` and `cargo test --doc` | on ubuntu and macos, because the service back ends differ |
 | `cargo deny --locked check` and `cargo shear` | a vulnerable or unlicensed crate reaches users as a binary they trust, or a dependency declared in `Cargo.toml` that nothing uses |
 | `cargo check --locked` on 1.89 | a declared `rust-version` that nothing checks rots on the next bump |
 | `zizmor --offline` | the workflows hold a release token, so an injection there is the most expensive mistake available |
@@ -428,6 +428,7 @@ without being asked to stop (#428). Restarting it is the service manager's job, 
 | A failure that restarting cannot fix | Expired credentials exit with the one status each manager leaves alone ([Service lifecycle](architecture.md#service-lifecycle)) and write `run/<label>.auth` (#193) |
 | A transient failure, such as a dropped network or VPN | A network or timeout exit is retried until the network returns, with a growing wait and no limit (the network amendment below). Any other fast failure is retried within the restart budget of the amendment below; 5 s never reaches systemd's default start limit of 5 starts in 10 s |
 | When the tunnel is ready | `run/<label>.ready`, written once gcloud logs that it is listening; `start` waits for it and `list` reads it on both platforms |
+| How a restart of a tunnel that was listening starts gcloud | Without gcloud's connection check when nobody asked for it ([decision 25](#25-a-restart-of-a-tunnel-that-was-listening-skips-gclouds-connection-check)) |
 
 `Type=notify` was not adopted. It would show readiness only to someone reading raw
 `systemctl --user status`, it does nothing on macOS, and it adds a failure: a gcloud that
@@ -615,3 +616,29 @@ The costs, if it is built. The one shared fate above; a service per relay where 
 tunnel, so `list`, `doctor`, `delete` and the lifecycle ledger all learn that a tunnel can be a
 forward and not a process; and a socket that can outlive its master and must be swept.
 
+## 25. A restart of a tunnel that was listening skips gcloud's connection check
+
+**Status:** Accepted, 2026-12-01
+
+In local-port mode gcloud opens and closes one IAP WebSocket before it binds the port, so a
+closed port or an expired login makes it exit at start, where the supervisor can park the
+tunnel. `--iap-tunnel-disable-connection-check` leaves that handshake out. Without it gcloud
+does not exit on a refused connection: it logs the traceback for that client and keeps
+listening, so the supervisor's exit-time classification never runs. `--listen-on-stdin`, which
+jump, SOCKS and expose tunnels use, has no check at all.
+
+| Rule | Why |
+|---|---|
+| A start the service manager makes on its own, of a direct tunnel whose last run reached `Listening on port` and exited unasked at most 10 minutes earlier, adds the flag | The check repeats what the last run just proved. The marker, `run/<label>.listened`, is single use but a run without the check always listens, so the skip lasts until the first asked start, or until 10 minutes pass with no restart |
+| `start`, `restart` and the watchdog's restarts keep the check | They write `run/<label>.asked`. The watchdog's restart of a refusing tunnel is the path that turns a closed port or an expired login back into an exit the supervisor classifies |
+| A run that skipped the check parks on a credential failure a client meets | It is the same exit and `run/<label>.auth` a failed check produces, so an expired login still ends in `auth expired`, not a listener that refuses everyone |
+| `restart.skip_connection_check = false` turns it off | Default on: a person who wants every start checked can say so |
+
+The deviation from the research proposal is on purpose: it said "supervisor and watchdog
+restarts", and the watchdog's restart is the one that must check.
+
+The costs. The saving is about one WebSocket handshake per restart, and how often it fires is
+unknown until it is counted (`grep -a -c "skipping gcloud's connection check"` over the logs).
+A closed port or a revoked IAM binding found on that one restart surfaces on the first client
+connection instead of at start: the watchdog's probe catches it and its asked restart checks
+again; without the watchdog it stays a refusing listener until a person restarts it.

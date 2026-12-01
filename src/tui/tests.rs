@@ -3580,3 +3580,22 @@ fn a_busy_direct_tunnel_is_measured_without_a_probe_and_owes_none() {
         "the chart gets no sample nobody measured"
     );
 }
+
+#[test]
+fn a_zones_failure_keeps_the_account_and_project_it_was_asked_for() {
+    match zones_msg("demo", "example-dev-1a2b", Err(anyhow::anyhow!("denied"))) {
+        Msg::ZonesFailed(a, p, why) => {
+            assert_eq!((a.as_str(), p.as_str()), ("demo", "example-dev-1a2b"));
+            assert!(why.contains("denied"), "{why}");
+        }
+        _ => panic!("not ZonesFailed"),
+    }
+}
+
+#[test]
+fn a_configurations_failure_is_not_an_empty_list() {
+    assert!(matches!(
+        configurations_msg(Err(anyhow::anyhow!("x"))),
+        Msg::ConfigurationsFailed(_)
+    ));
+}

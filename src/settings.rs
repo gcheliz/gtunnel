@@ -235,6 +235,11 @@ const RESTART_NETWORK_CHANGE_KEY: Key = Key {
     var: "GTUNNEL_RESTART_NETWORK_CHANGE",
     legacy: None,
 };
+const RESTART_SKIP_CONNECTION_CHECK_KEY: Key = Key {
+    name: "restart.skip_connection_check",
+    var: "GTUNNEL_RESTART_SKIP_CONNECTION_CHECK",
+    legacy: None,
+};
 const NOTIFICATION_BACKEND_KEY: Key = Key {
     name: "notifications.backend",
     var: "GTUNNEL_NOTIFICATION_BACKEND",
@@ -354,6 +359,9 @@ pub struct Settings {
     pub notification_osascript: bool,
     pub restart_takeover_failed: bool,
     pub restart_network_change: bool,
+    /// Whether a restart nobody asked for, of a tunnel whose last run was
+    /// listening, passes `--iap-tunnel-disable-connection-check`.
+    pub restart_skip_connection_check: bool,
     pub notification_backend: crate::config::NotifyBackend,
     pub watch_probe_timeout: Duration,
     pub watch_degraded_after: u32,
@@ -691,6 +699,12 @@ pub fn resolve(config: &Config, env: EnvFn) -> Result<Resolved> {
         config.restart.network_change,
         &mut overrides,
     )?;
+    let restart_skip_connection_check = switch_key(
+        env,
+        &RESTART_SKIP_CONNECTION_CHECK_KEY,
+        config.restart.skip_connection_check,
+        &mut overrides,
+    )?;
     let notification_backend = plain_key(
         env,
         &NOTIFICATION_BACKEND_KEY,
@@ -869,6 +883,7 @@ pub fn resolve(config: &Config, env: EnvFn) -> Result<Resolved> {
             notification_osascript,
             restart_takeover_failed,
             restart_network_change,
+            restart_skip_connection_check,
             notification_backend,
             watch_probe_timeout,
             watch_degraded_after,
@@ -1237,6 +1252,19 @@ mod tests {
         );
         let err = resolve_with("", &[("GTUNNEL_RESTART_NETWORK_CHANGE", "soon")]).unwrap_err();
         assert!(format!("{err:#}").contains("GTUNNEL_RESTART_NETWORK_CHANGE"));
+    }
+
+    #[test]
+    fn skip_connection_check_is_on_by_default_and_can_be_switched_off() {
+        assert!(settings_of("", &[]).restart_skip_connection_check);
+        assert!(
+            !settings_of("[restart]\nskip_connection_check = false\n", &[])
+                .restart_skip_connection_check
+        );
+        assert!(
+            !settings_of("", &[("GTUNNEL_RESTART_SKIP_CONNECTION_CHECK", "off")])
+                .restart_skip_connection_check
+        );
     }
 
     #[test]
@@ -1791,6 +1819,29 @@ mod tests {
             let (code, text) = exit_and_text(&err);
             assert_eq!(code, 2, "{value:?}: {text}");
             assert!(text.contains("relay.machine_type"), "{value:?}: {text}");
+        }
+    }
+
+    // A setting comes from a file or a shell profile the reader may not be
+    // looking at, so every refusal has to name its source, whatever the text.
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn a_duration_or_size_of_any_text_is_a_value_or_an_error_naming_its_source(
+                raw in any::<String>(),
+            ) {
+                if let Err(e) = parse_duration("zq.src", &raw) {
+                    let text = format!("{e:#}");
+                    prop_assert!(text.contains("zq.src"), "{text}");
+                }
+                if let Err(e) = parse_size("zq.src", &raw) {
+                    let text = format!("{e:#}");
+                    prop_assert!(text.contains("zq.src"), "{text}");
+                }
+            }
         }
     }
 }

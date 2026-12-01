@@ -16,6 +16,10 @@ cd gtunnel
 cargo test
 ```
 
+CI runs the suite with cargo-nextest 0.9.152 (`cargo nextest run --profile ci`). To run it the same
+way, `cargo install cargo-nextest --locked --version 0.9.152`. `cargo test` remains the zero-install
+local command.
+
 The test suite needs no GCP project, no network and no credentials. If it needs any of
 those to pass on your machine, that is a bug worth reporting.
 
@@ -40,7 +44,7 @@ you push and you will not be surprised:
 |---|---|
 | `cargo fmt --check` | any formatting drift |
 | `cargo clippy --all-targets -- -D warnings` | every clippy warning, including the lints declared in `Cargo.toml` |
-| `cargo test` | the suite, on ubuntu and macos separately |
+| `cargo nextest run --profile ci` and `cargo test --doc` | the suite, on ubuntu and macos separately; a test that passes only on retry fails too |
 | `cargo deny --locked check` and `cargo shear` | a dependency with an advisory, a licence outside `deny.toml`, or a crate from an unknown source, or a dependency declared in `Cargo.toml` that nothing uses |
 | `cargo check --locked --all-targets` on 1.89 | anything that needs a newer compiler than declared |
 | `zizmor --offline .github/workflows` | an unpinned action or a template injection |
@@ -81,6 +85,11 @@ more to run and says less about where it broke.
 | Component | `src/gcp/*` tests | a wiremock `MockServer` behind `GcpClient::new(TokenSource::Static, Endpoints::single(..))` | one API call: its URL, body and error handling |
 | Binary integration | `tests/*.rs` | `Harness`: a stub `gcloud` on `PATH`, a scratch config, and for GCP a wiremock server named by `GTUNNEL_TEST_GCP_ENDPOINT` | a command as a person types it: exit code, output and saved files together |
 | End to end | not yet | a real project | nothing runs here today |
+
+Property tests (`proptest`) cover parsers only: config save and load, log lines, durations
+and the MCP decoder. They live in a `mod props` beside the example tests, keep the default
+256 cases unless a case is expensive, and a `proptest-regressions/` file they write is
+committed with the fix.
 
 ### Using `Harness`
 

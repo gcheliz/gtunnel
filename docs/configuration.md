@@ -258,7 +258,7 @@ that level on the tunnel's start at login.
 
 ## Settings the environment can override
 
-Twenty-one keys of `config.toml` have a variable each, and so do the five `[restart]` keys; every
+Thirty keys of `config.toml` have a variable each, and so do the five `[restart]` keys; every
 one is in the table under [Environment](#environment). Where they disagree the variable wins,
 always: there is no key that opts out, so a value edited in the file that has no effect has one
 cause, and `gtunnel doctor` names it.
@@ -432,6 +432,32 @@ so the `GTUNNEL_RESTART_*` variables set at start or install are written into it
 definition; one exported later arrives on the next `start` or `restart`. Cost: a tunnel that
 needs longer than `min_uptime` to come up and keeps failing is judged fast-failing.
 
+### Restarts that skip the connection check
+
+In local-port mode (`instance` and `dest_group` tunnels) gcloud opens and closes one IAP
+WebSocket before it listens, to fail early on a closed port or an expired login. When gcloud
+reached `Listening on port` and then exited without anyone asking (a crash, gcloud exiting 0,
+the `4077` restart), the supervisor leaves `run/<label>.listened`. The next supervisor takes
+it, once, and if it is at most 10 minutes old and the start was not asked for, it adds
+`--iap-tunnel-disable-connection-check` and logs `skipping gcloud's connection check: the last
+run was listening`. Jump, SOCKS and expose tunnels run gcloud with `--listen-on-stdin`, which
+has no check, so they never get the flag.
+
+| Case | Check |
+|---|---|
+| `start`, `restart`, `add -s`, the watchdog restarting a tunnel that stopped answering | Kept: these write `run/<label>.asked` |
+| A login loading every job, or a stop with SIGTERM | Kept: a stop, a logout included, leaves no marker |
+| A `4077` restart after a wake on a new network (`restart.takeover_failed`) | Skipped: gcloud exited after the wake, seconds after it was listening |
+| `restart.skip_connection_check = false` (`GTUNNEL_RESTART_SKIP_CONNECTION_CHECK`) | Kept on every start |
+| A service-manager restart within 10 minutes of a run that listened | Skipped, and again on each such restart: a run without the check always listens, so only an asked start or 10 minutes without a restart brings the check back |
+
+A run that skipped the check still parks on an expired login: the first client that finds it
+logs the traceback, and the supervisor ends gcloud with the same exit and `run/<label>.auth`
+a failed check would have produced. A closed port (`4003`) or a missing IAM binding (`4033`)
+is not a credential failure, so that run keeps listening and refusing; the watchdog's probe
+sees it, and its restart is asked for, so it checks again. Without the watchdog the tunnel
+refuses until `gtunnel restart <name>`. See [decision 25](decisions.md#25-a-restart-of-a-tunnel-that-was-listening-skips-gclouds-connection-check).
+
 The first command after an upgrade compares each installed service definition with the one
 the new binary writes, and rewrites each that differs, such as one without `--crash-marker`.
 
@@ -467,6 +493,7 @@ precedence are under [Settings the environment can override](#settings-the-envir
 | `GTUNNEL_NOTIFICATIONS` | `GTUNNEL_NO_NOTIFY` | `notifications.enabled` | `false` | Whether desktop notifications are raised, by every command. For tests and diagnostics. See [Notifications](commands.md#notifications) |
 | `GTUNNEL_NOTIFICATION_STYLE` | | `notifications.style` | `plain` | `plain` or `rich`: how a notification looks. `rich` adds a glyph to the title, an urgency and category on Linux, and a subtitle and sound on macOS. See [Notifications](commands.md#notifications) |
 | `GTUNNEL_RESTART_TAKEOVER_FAILED` | | `restart.takeover_failed` | `false` | When true, a gcloud that IAP refused to resume after a network change (close code `4077`) is ended 30 seconds after the first refusal, so a fresh session starts at once instead of after gcloud's own 15 minutes of retries. The restart is not counted in the restart budget. Connections open at the time are lost either way. See [what the log says](troubleshooting.md#what-the-log-says-and-what-it-means) |
+| `GTUNNEL_RESTART_SKIP_CONNECTION_CHECK` | | `restart.skip_connection_check` | `true` | When true, a restart of a direct tunnel that nobody asked for, whose previous run was listening at most 10 minutes earlier, starts gcloud with `--iap-tunnel-disable-connection-check`, saving the IAP WebSocket gcloud opens and closes before it listens. `start`, `restart`, a login and the watchdog's restarts keep the check. Set `false` to check on every start. See [Restarts that skip the connection check](#restarts-that-skip-the-connection-check) |
 | `GTUNNEL_NOTIFICATION_OSASCRIPT` | | `notifications.osascript` | `true` | macOS only. Whether `osascript` is tried after `terminal-notifier`. Off, a Mac without `terminal-notifier` shows nothing. See [decision 23](decisions.md#23-osascript-is-the-last-notifier-and-can-be-switched-off) |
 | `GTUNNEL_NOTIFICATION_BACKEND` | | `notifications.backend` | `auto` | `auto` or `terminal`. `terminal` asks the terminal the TUI is open in to show the notification first, by escape sequence, and falls back to the platform's notifiers when the TUI is closed or the terminal cannot. See [Notifications](commands.md#notifications) |
 | `GTUNNEL_EDITOR` | | `editor`, and `VISUAL` and `EDITOR` | none | The editor `e` opens in the TUI's config page |
@@ -495,8 +522,8 @@ precedence are under [Settings the environment can override](#settings-the-envir
 | `GTUNNEL_RESTART_MAX_BACKOFF` | | `restart.max_backoff` | `5m` | The cap on that doubling wait. Not shorter than the base backoff |
 | `GTUNNEL_RESTART_NETWORK_CHANGE` | | `restart.network_change` | `true` | While a supervisor waits out a network outage, it watches the routing socket; on a default route, address or link change it waits 2 s for the burst to settle, connects to `tunnel.cloudproxy.app:443`, and if that answers starts gcloud again after a random 0-5 s instead of at the end of the wait. `false` keeps the whole wait, for a network whose routes change all the time. Written into the service definition when set at `start` or install. See [What a network outage does](troubleshooting.md#what-a-network-outage-does) |
 | `GTUNNEL_TEST_JITTER` | | nothing | none | Debug builds only, for tests: pins the random draw behind every retry wait and start spread to one value in `0` to `1`, so a test of the real binary can say how long a wait is. A release build does not read it |
+| `GTUNNEL_TEST_IAP_ENDPOINT` | | nothing | none | Debug builds only, for tests: the `host:port` the network gate connects to instead of `tunnel.cloudproxy.app:443`, in the watch pass and in a supervisor's outage wait, so a test of the real binary passes or fails the gate without the network. A release build does not read it |
 | `GTUNNEL_TEST_TAKEOVER_GRACE_MS` | | nothing | none | Debug builds only, for tests: replaces the 30 seconds `restart.takeover_failed` gives gcloud to resume a refused session with this many milliseconds, so a test of the real binary need not wait half a minute. Read only when `restart.takeover_failed` is on. A release build does not read it |
-| `GTUNNEL_TEST_IAP_ENDPOINT` | | nothing | none | Debug builds only, for tests: the `host:port` the network gate connects to instead of `tunnel.cloudproxy.app:443`, so a test of the real binary passes or fails the gate without the network. A release build does not read it |
 | `GTUNNEL_TEST_NETWORK_CHANGE_MS` | | nothing | none | Debug builds only, for tests: a supervisor in its outage wait opens no routing socket and sees one network change this many milliseconds into the wait. Read only when `restart.network_change` is on. A release build does not read it |
 | `GTUNNEL_TEST_GCP_ENDPOINT` | | nothing | none | Debug builds only, for tests: points every Google API at one base URL, such as a wiremock server. A release build does not read it, and CI checks the name is absent from the release binary |
 | `PATH` | | nothing: it is the shell's, shared with every other program | | Where `gcloud` is found at startup |

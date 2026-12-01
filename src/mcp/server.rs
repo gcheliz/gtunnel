@@ -11,6 +11,31 @@ use super::protocol::{
 use super::tools::{all_resources, all_tools, execute_tool, read_resource};
 use super::validator::ToolValidator;
 
+/// The line-to-request step on its own, so a property can drive it without
+/// dispatching a tool. The error carries the id and the error apart, not a
+/// whole `JsonRpcResponse`, which is large enough to trip `result_large_err`.
+fn decode(trimmed: &str) -> Result<JsonRpcRequest, (Option<serde_json::Value>, JsonRpcError)> {
+    // Two steps, because JSON-RPC gives them two codes: text that is not JSON
+    // is a parse error, and JSON that is not a request is an invalid one
+    let value: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err((
+                None,
+                JsonRpcError::new(PARSE_ERROR, format!("Parse error: {e}")),
+            ));
+        }
+    };
+    let id = value.get("id").cloned();
+    match serde_json::from_value(value) {
+        Ok(r) => Ok(r),
+        Err(e) => Err((
+            id,
+            JsonRpcError::new(INVALID_REQUEST, format!("Invalid Request: {e}")),
+        )),
+    }
+}
+
 /// Handles a single incoming JSON-RPC 2.0 message line.
 /// Returns Some(response) if a response is expected, or None for notifications.
 pub async fn handle_message(line: &str) -> Option<JsonRpcResponse> {
@@ -19,26 +44,9 @@ pub async fn handle_message(line: &str) -> Option<JsonRpcResponse> {
         return None;
     }
 
-    // Two steps, because JSON-RPC gives them two codes: text that is not JSON
-    // is a parse error, and JSON that is not a request is an invalid one
-    let value: serde_json::Value = match serde_json::from_str(trimmed) {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(JsonRpcResponse::error(
-                None,
-                JsonRpcError::new(PARSE_ERROR, format!("Parse error: {e}")),
-            ));
-        }
-    };
-    let id = value.get("id").cloned();
-    let req: JsonRpcRequest = match serde_json::from_value(value) {
+    let req = match decode(trimmed) {
         Ok(r) => r,
-        Err(e) => {
-            return Some(JsonRpcResponse::error(
-                id,
-                JsonRpcError::new(INVALID_REQUEST, format!("Invalid Request: {e}")),
-            ));
-        }
+        Err((id, e)) => return Some(JsonRpcResponse::error(id, e)),
     };
 
     // Notifications get no reply in either era, so they skip the era check
@@ -257,4 +265,73 @@ async fn write_line(stdout: &mut tokio::io::Stdout, line: &str) -> std::io::Resu
     stdout.write_all(line.as_bytes()).await?;
     stdout.write_all(b"\n").await?;
     stdout.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_hundred_nested_arrays_are_a_parse_error_not_a_crash() {
+        let line = "[".repeat(200) + &"]".repeat(200);
+        let (id, e) = decode(&line).unwrap_err();
+        assert_eq!(id, None);
+        assert_eq!(e.code, PARSE_ERROR);
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+        use serde_json::{json, Value};
+
+        /// Leaves, then arrays, objects and request-shaped objects up to
+        /// `depth` levels. The request-shaped arm is what reaches `Ok(_)` and
+        /// an `id` of every JSON type, which a plain object arm rarely builds.
+        fn json_value(depth: u32) -> impl Strategy<Value = Value> {
+            let leaf = prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(|n| json!(n)),
+                any::<String>().prop_map(Value::String),
+            ];
+            let key = prop_oneof![
+                Just("id".to_string()),
+                Just("method".to_string()),
+                Just("params".to_string()),
+                "[a-z]{0,6}",
+            ];
+            leaf.prop_recursive(depth, 32, 4, move |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                    prop::collection::btree_map(key.clone(), inner.clone(), 0..4)
+                        .prop_map(|m| Value::Object(m.into_iter().collect())),
+                    (inner.clone(), inner).prop_map(
+                        |(id, params)| json!({"method": "m", "id": id, "params": params})
+                    ),
+                ]
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn any_text_that_is_not_json_is_a_parse_error_with_no_id(s in any::<String>()) {
+                prop_assume!(serde_json::from_str::<Value>(s.trim()).is_err());
+                match decode(s.trim()) {
+                    Err((None, e)) => prop_assert_eq!(e.code, PARSE_ERROR),
+                    Err((id, _)) => prop_assert!(false, "a parse error carried id {id:?}"),
+                    Ok(_) => prop_assert!(false, "text that is not JSON decoded"),
+                }
+            }
+
+            // The id is echoed as sent, whatever its type: JSON-RPC limits it
+            // to a string, a number or null, and the decoder does not police that
+            #[test]
+            fn any_json_is_a_request_or_an_invalid_request_echoing_its_id(v in json_value(4)) {
+                if let Err((id, e)) = decode(&v.to_string()) {
+                    prop_assert_eq!(e.code, INVALID_REQUEST);
+                    prop_assert_eq!(id, v.get("id").cloned());
+                }
+            }
+        }
+    }
 }
