@@ -59,6 +59,8 @@ jobs:
           # tests do. `cargo deny` checks advisories, licences, bans and sources
           # against deny.toml; it reads Cargo.lock and compiles nothing of ours,
           # so its cache keeps the installed binary and no target dir.
+          # `cargo shear` reads the manifest and sources and compiles nothing
+          # either; an unused crate is still supply chain in the binary.
           - name: audit
             check: audit
             os: ubuntu-24.04
@@ -147,7 +149,9 @@ jobs:
         if: matrix.check == 'audit'
         run: |
           cargo install cargo-deny --locked --version 0.21.0
+          cargo install cargo-shear --locked --version 1.14.1
           cargo deny --locked check
+          cargo shear
       - name: Check on the declared MSRV
         if: matrix.check == 'msrv'
         run: cargo check --locked --all-targets
