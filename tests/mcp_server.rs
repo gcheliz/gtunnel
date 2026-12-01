@@ -2444,6 +2444,139 @@ async fn a_modern_request_is_not_sent_an_elicitation_request() {
     assert_eq!(all.len(), 1, "{all:?}");
 }
 
+// Confirming a public expose on 2026-07-28. There is no connection to ask on,
+// so the question is a result and the answer is the retry's `inputResponses`.
+
+mod modern_public {
+    use super::*;
+
+    fn line(caps: serde_json::Value, responses: Option<serde_json::Value>) -> String {
+        let mut params = serde_json::json!({
+            "name": "gtunnel_expose_tunnel",
+            "arguments": {"name": "web", "target": "3000", "public": true},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": caps,
+            },
+        });
+        if let Some(r) = responses {
+            params["inputResponses"] = r;
+        }
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+            .to_string()
+    }
+
+    fn form() -> serde_json::Value {
+        serde_json::json!({"elicitation": {"form": {}}})
+    }
+
+    fn accepted() -> serde_json::Value {
+        serde_json::json!({"confirm_public": {"action": "accept", "content": {"confirm": true}}})
+    }
+
+    async fn relay(working: bool) -> (MockServer, Harness) {
+        let gcp = MockServer::start().await;
+        if working {
+            mount_a_working_relay(&gcp).await;
+        }
+        let h = Harness::build(
+            &[("gcloud", common::LOGGED_IN_STUB), SERVICE_MANAGER],
+            RELAY_CONFIG,
+            Some(TUNNELS),
+        )
+        .with_env("GTUNNEL_NO_DISCOVERY", "1")
+        .with_gcp(&gcp);
+        (gcp, h)
+    }
+
+    fn only_frame(h: &Harness, req: String) -> serde_json::Value {
+        let (stdout, stderr, ok) = h.run_mcp_pipe(&format!("{req}\n"));
+        assert!(ok, "stderr: {stderr}");
+        let mut all = frames(&stdout);
+        assert_eq!(all.len(), 1, "{all:?}");
+        let frame = all.remove(0);
+        assert!(frame.get("method").is_none(), "{frame}");
+        frame
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_modern_public_expose_returns_input_required() {
+        let (gcp, h) = relay(false).await;
+        let before = tunnels_toml(&h);
+        let frame = only_frame(&h, line(form(), None));
+        let result = &frame["result"];
+        assert_eq!(result["resultType"], "input_required", "{frame}");
+        let ask = &result["inputRequests"]["confirm_public"];
+        assert_eq!(ask["method"], "elicitation/create", "{frame}");
+        assert_eq!(
+            ask["params"]["message"],
+            "Expose web publicly at https://web.example.com? Anyone on the internet can reach it."
+        );
+        assert!(ask["params"].get("mode").is_none(), "{frame}");
+        assert!(result.get("requestState").is_none(), "{frame}");
+        // A tools/call is not a CacheableResult
+        assert!(result.get("ttlMs").is_none(), "{frame}");
+        assert_valid_in("2026-07-28", "InputRequiredResult", result);
+        assert_valid_in("2026-07-28", "InputRequest", ask);
+        assert_valid_in("2026-07-28", "ElicitRequest", ask);
+        assert_eq!(tunnels_toml(&h), before, "nothing is saved before the yes");
+        assert_eq!(requests_to(&gcp).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_retry_with_an_accepted_answer_exposes() {
+        let (gcp, h) = relay(true).await;
+        let frame = only_frame(&h, line(form(), Some(accepted())));
+        let result = &frame["result"];
+        assert_eq!(result["resultType"], "complete", "{frame}");
+        assert_ne!(result["isError"], true, "{frame}");
+        assert_valid_in("2026-07-28", "CallToolResult", result);
+        assert!(requests_to(&gcp).await > 0);
+        assert!(tunnels_toml(&h).contains("web"), "{}", tunnels_toml(&h));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_retry_with_a_decline_creates_nothing() {
+        let (gcp, h) = relay(false).await;
+        let before = tunnels_toml(&h);
+        let answer = serde_json::json!({"confirm_public": {"action": "decline"}});
+        let frame = only_frame(&h, line(form(), Some(answer)));
+        let result = &frame["result"];
+        assert_eq!(result["resultType"], "complete", "{frame}");
+        assert_eq!(result["isError"], true, "{frame}");
+        assert_eq!(
+            result["content"][0]["text"],
+            "Not exposed: the person declined. Nothing was created."
+        );
+        assert_eq!(kind(result), "usage", "{frame}");
+        assert_valid_in("2026-07-28", "CallToolResult", result);
+        assert_eq!(tunnels_toml(&h), before);
+        assert_eq!(requests_to(&gcp).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_modern_client_without_the_capability_is_not_asked() {
+        let (gcp, h) = relay(false).await;
+        let frame = only_frame(&h, line(serde_json::json!({}), None));
+        assert_eq!(frame["result"]["resultType"], "complete", "{frame}");
+        assert!(frame["result"].get("inputRequests").is_none(), "{frame}");
+        // The empty GCP stand-in fails the build: the expose ran
+        assert!(requests_to(&gcp).await > 0, "{frame}");
+    }
+
+    // Review Focus 5. Nothing signs the first round, so an answer nobody asked
+    // for is as good as one that was: it comes from the client that holds the
+    // person, which is the only party that could have given it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unasked_answer_on_the_first_call_is_honoured() {
+        let (gcp, h) = relay(true).await;
+        let frame = only_frame(&h, line(form(), Some(accepted())));
+        assert_eq!(frame["result"]["resultType"], "complete", "{frame}");
+        assert!(frame["result"].get("inputRequests").is_none(), "{frame}");
+        assert!(requests_to(&gcp).await > 0);
+    }
+}
+
 // Progress while a tool works. The opt-in is a `progressToken` on the call;
 // without a usable one the single response line is all there is.
 

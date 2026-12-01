@@ -3,9 +3,9 @@ use serde_json::{json, Value};
 use super::confirm;
 use super::progress::Progress;
 use super::protocol::{
-    modern_version, JsonRpcError, ResourceContent, ResourceDefinition, ResourceReadResult,
-    ResourceTemplate, ToolAnnotations, ToolCallResult, ToolDefinition, INTERNAL_ERROR,
-    INVALID_PARAMS,
+    modern_version, stamp_input_required, JsonRpcError, ResourceContent, ResourceDefinition,
+    ResourceReadResult, ResourceTemplate, ToolAnnotations, ToolCallResult, ToolDefinition,
+    INTERNAL_ERROR, INVALID_PARAMS,
 };
 use super::session::{Capability, Session};
 use crate::commands::access::{
@@ -744,6 +744,100 @@ pub async fn execute_tool(
     params: Option<&Value>,
     session: &Session,
     call: Option<&Value>,
+) -> Result<CallOutcome, JsonRpcError> {
+    if name == "gtunnel_expose_tunnel" {
+        return expose(params, session, call).await;
+    }
+    run_tool(name, params, session, call)
+        .await
+        .map(CallOutcome::Done)
+}
+
+/// What a `tools/call` answers with. Almost always a result; the stateless era
+/// can instead answer a question the client retries with its answer.
+pub enum CallOutcome {
+    Done(ToolCallResult),
+    InputRequired(Value),
+}
+
+/// The answer a stateless retry carries for the public-expose question.
+fn modern_answer(call: Option<&Value>) -> Option<&Value> {
+    call?.get("inputResponses")?.get(confirm::KEY)
+}
+
+/// `gtunnel_expose_tunnel`, apart from the other tools because it alone may
+/// answer with a question instead of a result.
+async fn expose(
+    params: Option<&Value>,
+    session: &Session,
+    call: Option<&Value>,
+) -> Result<CallOutcome, JsonRpcError> {
+    let empty_map = serde_json::Map::new();
+    let map = params.and_then(Value::as_object).unwrap_or(&empty_map);
+    let req = expose_request(map)?;
+    let account = map.get("account").and_then(Value::as_str);
+    let start = map.get("start").and_then(Value::as_bool).unwrap_or(false);
+    // Nothing has been written or called yet: the URL is computed, not
+    // reserved, so a refusal leaves no trace to undo
+    let can_ask = session.supports_for(Capability::ElicitationForm, call);
+    let url = if req.private || !can_ask {
+        None
+    } else {
+        confirm::public_url(account, &req)
+    };
+    if let Some(url) = url {
+        let ask = confirm::elicit_params(req.name, &url);
+        if asks_first(session, call) {
+            if let confirm::Answer::No(reason) =
+                confirm::judge(session.request("elicitation/create", ask).await.as_ref())
+            {
+                return Ok(CallOutcome::Done(confirm::refusal(reason)));
+            }
+        } else if matches!(modern_version(call), Ok(Some(_))) {
+            // An answer nobody asked for is honoured: it comes from the client
+            // that holds the person, and nothing signed the first round
+            match modern_answer(call) {
+                None => {
+                    let mut requests = serde_json::Map::new();
+                    requests.insert(
+                        confirm::KEY.into(),
+                        json!({"method": "elicitation/create", "params": ask}),
+                    );
+                    return Ok(CallOutcome::InputRequired(stamp_input_required(requests)));
+                }
+                Some(answer) => {
+                    if let confirm::Answer::No(reason) = confirm::judge(Ok(answer)) {
+                        return Ok(CallOutcome::Done(confirm::refusal(reason)));
+                    }
+                }
+            }
+        }
+    }
+    // `start_tunnel`, not `cmd_start`: the core and the start both stay
+    // off stdout, which belongs to the protocol frames
+    // The fifth step exists only when this tool is the one to start it
+    let progress = Progress::from_request(session, call, if start { 5 } else { 4 });
+    Ok(CallOutcome::Done(
+        match expose_tunnel_with(account, &req, &|m| progress.step(m)).await {
+            Ok(exposed) => {
+                let started = if start {
+                    progress.step("starting");
+                    Some(start_tunnel(account, &exposed.name).await.map(|_| ()))
+                } else {
+                    None
+                };
+                expose_result(&exposed, started)
+            }
+            Err(e) => ToolCallResult::failure(&e),
+        },
+    ))
+}
+
+async fn run_tool(
+    name: &str,
+    params: Option<&Value>,
+    session: &Session,
+    call: Option<&Value>,
 ) -> Result<ToolCallResult, JsonRpcError> {
     let empty_map = serde_json::Map::new();
     let map = params.and_then(Value::as_object).unwrap_or(&empty_map);
@@ -977,41 +1071,6 @@ pub async fn execute_tool(
                 .await
                 {
                     Ok(done) => ToolCallResult::text(done.message_with_warnings()),
-                    Err(e) => ToolCallResult::failure(&e),
-                },
-            )
-        }
-        "gtunnel_expose_tunnel" => {
-            let req = expose_request(map)?;
-            let account = get_str("account");
-            if !req.private && asks_first(session, call) {
-                // Nothing has been written or called yet: the URL is computed,
-                // not reserved, so a refusal leaves no trace to undo
-                if let Some(url) = confirm::public_url(account, &req) {
-                    let reply = session
-                        .request("elicitation/create", confirm::elicit_params(req.name, &url))
-                        .await;
-                    if let confirm::Answer::No(reason) = confirm::judge(reply.as_ref()) {
-                        return Ok(confirm::refusal(reason));
-                    }
-                }
-            }
-            // `start_tunnel`, not `cmd_start`: the core and the start both stay
-            // off stdout, which belongs to the protocol frames
-            // The fifth step exists only when this tool is the one to start it
-            let start = get_bool("start");
-            let progress = Progress::from_request(session, call, if start { 5 } else { 4 });
-            Ok(
-                match expose_tunnel_with(account, &req, &|m| progress.step(m)).await {
-                    Ok(exposed) => {
-                        let started = if start {
-                            progress.step("starting");
-                            Some(start_tunnel(account, &exposed.name).await.map(|_| ()))
-                        } else {
-                            None
-                        };
-                        expose_result(&exposed, started)
-                    }
                     Err(e) => ToolCallResult::failure(&e),
                 },
             )

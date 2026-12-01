@@ -104,11 +104,19 @@ pub fn stamp_cacheable(method: &str, mut result: Value) -> Value {
     result
 }
 
+/// The question a stateless server asks in place of a result. No
+/// `requestState`: the retry re-sends the arguments, so the server holds
+/// nothing between the rounds and has nothing to sign.
+pub fn stamp_input_required(requests: serde_json::Map<String, Value>) -> Value {
+    serde_json::json!({"resultType": "input_required", "inputRequests": requests})
+}
+
 /// Stamps a modern result: `resultType` and the server identity, merged into
-/// any `_meta` the result already has.
+/// any `_meta` the result already has. A `resultType` already present stays,
+/// or every `input_required` would be rewritten to `complete`.
 pub fn stamp_modern(mut result: Value) -> Value {
     if let Some(obj) = result.as_object_mut() {
-        obj.insert("resultType".into(), "complete".into());
+        obj.entry("resultType").or_insert_with(|| "complete".into());
         let meta = obj
             .entry("_meta")
             .or_insert_with(|| Value::Object(Default::default()));
@@ -614,5 +622,22 @@ mod modern_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stamp_modern_keeps_an_existing_result_type() {
+        let kept = stamp_modern(json!({"resultType": "input_required"}));
+        assert_eq!(kept["resultType"], "input_required");
+        assert_eq!(stamp_modern(json!({}))["resultType"], "complete");
+    }
+
+    #[test]
+    fn an_input_required_result_names_its_requests_and_no_state() {
+        let mut requests = serde_json::Map::new();
+        requests.insert("k".into(), json!({"method": "elicitation/create"}));
+        let out = stamp_input_required(requests);
+        assert_eq!(out["resultType"], "input_required");
+        assert_eq!(out["inputRequests"]["k"]["method"], "elicitation/create");
+        assert!(out.get("requestState").is_none());
     }
 }

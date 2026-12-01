@@ -11,7 +11,9 @@ use super::protocol::{
     PARSE_ERROR,
 };
 use super::session::{Negotiated, Session};
-use super::tools::{all_resource_templates, all_resources, all_tools, execute_tool, read_resource};
+use super::tools::{
+    all_resource_templates, all_resources, all_tools, execute_tool, read_resource, CallOutcome,
+};
 use super::validator::ToolValidator;
 
 /// The line-to-request step on its own, so a property can drive it without
@@ -209,7 +211,8 @@ async fn dispatch(
             }
 
             match execute_tool(tool_name, arguments, session, Some(params)).await {
-                Ok(res) => Some(JsonRpcResponse::success(id, json!(res))),
+                Ok(CallOutcome::Done(res)) => Some(JsonRpcResponse::success(id, json!(res))),
+                Ok(CallOutcome::InputRequired(ask)) => Some(JsonRpcResponse::success(id, ask)),
                 Err(err) => Some(JsonRpcResponse::error(id, err)),
             }
         }
