@@ -178,6 +178,10 @@ Every action is pinned to a commit SHA with `persist-credentials: false`, the wo
 token is read-only, and only the release job is granted `contents: write`. The release
 build uses no cache, so a pull request run cannot decide what a release is built from.
 
+Coverage is reported but not required. The `coverage` job lives in its own workflow, not in
+`ci.yml`, because `release.yml` calls `ci.yml` as its gate and a coverage dip must not hold a
+release. Its floor guards against a drop; it is not a target.
+
 ## 11. Release assets are named for the machine, not the target triple
 
 **Status:** Accepted, 0.1.0 (2026-10-24)

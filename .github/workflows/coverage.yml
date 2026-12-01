@@ -1,0 +1,80 @@
+name: Coverage
+
+# Line, region and function coverage for every pull request and every push to
+# main, written to the job summary.
+#
+# A file of its own, not a job in ci.yml: release.yml calls ci.yml as its gate,
+# so a coverage job there would hold the release train on a coverage dip and run
+# once more per train. `coverage` is not a required check either; the main
+# ruleset does not list it, and must not.
+#
+# No upload service: Codecov and the like need a token, and every workflow token
+# here stays read-only.
+#
+# The number is Linux-only, so macOS-only code (the launchd back end) is not
+# counted, and cargo-llvm-cov leaves out tests/, tests.rs and *_tests.rs.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  coverage:
+    name: coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      # Its own key: the instrumented build in target/llvm-cov-target must never
+      # evict or poison the `test` cache
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # cargo-nextest from the prebuilt release, pinned by sha256, as in ci.yml
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          cargo install cargo-llvm-cov --locked --version 0.9.2
+          version=0.9.152
+          target=x86_64-unknown-linux-gnu
+          sha=d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+          tarball="$RUNNER_TEMP/cargo-nextest-$version-$target.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-$target.tar.gz"
+          echo "$sha  $tarball" | shasum -a 256 -c -
+          tar -xzf "$tarball" -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-nextest
+          cargo nextest --version
+      # Redirected, not piped through tee: a pipe would report tee's status and
+      # hide a failed floor. The summary step reads the file.
+      - name: Measure
+        id: cov
+        run: cargo llvm-cov nextest --profile ci --locked --summary-only --fail-under-lines 0 > coverage.txt 2>&1
+      # Runs when the floor fails too: that is the run whose numbers matter
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Coverage'
+            echo '```text'
+            cat coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
