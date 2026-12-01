@@ -628,7 +628,7 @@ jump, SOCKS and expose tunnels use, has no check at all.
 
 | Rule | Why |
 |---|---|
-| A start the service manager makes on its own, of a direct tunnel whose last run reached `Listening on port` and exited unasked at most 10 minutes earlier, adds the flag | The check repeats what the last run just proved. The marker, `run/<label>.listened`, is single use, so one skipped check is followed by a checked start unless that run listens again |
+| A start the service manager makes on its own, of a direct tunnel whose last run reached `Listening on port` and exited unasked at most 10 minutes earlier, adds the flag | The check repeats what the last run just proved. The marker, `run/<label>.listened`, is single use but a run without the check always listens, so the skip lasts until the first asked start, or until 10 minutes pass with no restart |
 | `start`, `restart` and the watchdog's restarts keep the check | They write `run/<label>.asked`. The watchdog's restart of a refusing tunnel is the path that turns a closed port or an expired login back into an exit the supervisor classifies |
 | A run that skipped the check parks on a credential failure a client meets | It is the same exit and `run/<label>.auth` a failed check produces, so an expired login still ends in `auth expired`, not a listener that refuses everyone |
 | `restart.skip_connection_check = false` turns it off | Default on: a person who wants every start checked can say so |
