@@ -318,9 +318,15 @@ pub async fn supervise(
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = crate::fsutil::write_atomic(&file, &format!("{fails}\n"));
+        // An early end that the run after it did not survive was a false
+        // dawn (a captive portal passes the gate, and a noisy routing socket
+        // would end every wait): the wait after it runs in full, so the
+        // backoff still grows. A run that lived `min_uptime` forgets it.
+        let early = crate::daemon::net_early_beside(&spend.marker);
+        let false_dawn =
+            std::fs::remove_file(&early).is_ok() && ran_for() < spend.budget.min_uptime;
         // Watched only for this wait, so a healthy tunnel holds no routing socket
-        let mut changes = crate::settings::current()
-            .restart_network_change
+        let mut changes = (crate::settings::current().restart_network_change && !false_dawn)
             .then(|| {
                 crate::netwatch::route_events()
                     .inspect_err(|e| {
@@ -346,6 +352,7 @@ pub async fn supervise(
         );
         tokio::select! {
             end = waited => if end == crate::netwatch::WaitEnd::NetworkBack {
+                let _ = crate::fsutil::write_atomic(&early, "");
                 let _ = writeln!(
                     std::io::stderr(),
                     "the network changed and IAP is reachable: retrying now"

@@ -835,7 +835,7 @@ anything on them. The verbose line reads `Unknown -> Nothing`.
 
 | Case | Why it is unknown |
 |---|---|
-| The network is down | Each pass first connects to `tunnel.cloudproxy.app:443`, once, waiting 3s. If that fails every tunnel is unknown, because every probe would fail for the same reason. `-v` prints `the network is unreachable: no tunnel is judged this pass` |
+| The network is down | Each pass first connects to `tunnel.cloudproxy.app:443`, once, waiting 3s. If that fails every tunnel is unknown, because every probe would fail for the same reason. `-v` prints `the network is unreachable: no tunnel is judged this pass`. A supervisor waiting out the outage asks the same connect, with the same 3s, when the network changes ([What a network outage does](troubleshooting.md#what-a-network-outage-does)) |
 | The service manager did not answer | `launchctl` or `systemctl` errored or timed out. Answering "not loaded" is still a stop |
 | A tunnel was just started | Running, no ready file yet, and its supervisor spawned gcloud less than `start_deadline` ago |
 

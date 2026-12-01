@@ -41,9 +41,18 @@ impl Supervisor {
     // `gtunnel start` would (the asked marker excuses it from the start
     // spread), with its stderr kept so the test can read what it logged
     fn start_offline(jitter: &str, env: &[(&str, &str)]) -> Self {
+        Self::start_offline_with(jitter, env, |_| {})
+    }
+
+    fn start_offline_with(
+        jitter: &str,
+        env: &[(&str, &str)],
+        prepare: impl FnOnce(&std::path::Path),
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         fs::create_dir_all(dir.path().join("run")).unwrap();
         fs::write(dir.path().join("run/t.asked"), "").unwrap();
+        prepare(dir.path());
         Self::spawn(
             dir,
             "echo 'Could not resolve host: tunnel.cloudproxy.app' >&2; exit 1",
@@ -299,17 +308,22 @@ fn fake_iap() -> (std::net::TcpListener, String) {
 
 const CHANGED: &str = "the network changed and IAP is reachable: retrying now";
 
+// The base backoff is 30 s, so a wait that ends early is far from one that
+// ran its course even on a slow runner
+const BASE_30S: (&str, &str) = ("GTUNNEL_RESTART_BASE_BACKOFF", "30s");
+
 #[test]
 fn a_network_change_ends_the_outage_wait_early() {
     let (_iap, addr) = fake_iap();
     let began = Instant::now();
-    // Pinned to the top of the draw: the network wait is its full 10 s, and
+    // Pinned to the top of the draw: the network wait is its full 30 s, and
     // the spread after the change its full 5 s
     let mut sup = Supervisor::start_offline(
         "1",
         &[
             ("GTUNNEL_TEST_IAP_ENDPOINT", &addr),
             ("GTUNNEL_TEST_NETWORK_CHANGE_MS", "200"),
+            BASE_30S,
         ],
     );
     assert!(
@@ -317,10 +331,10 @@ fn a_network_change_ends_the_outage_wait_early() {
         "the supervisor never ended its wait"
     );
     let took = began.elapsed();
-    // 0.2 s to the change, 2 s to settle, 5 s of spread: well before the 10 s
+    // 0.2 s to the change, 2 s to settle, 5 s of spread: far before the 30 s
     assert!(took >= Duration::from_millis(6_900), "too soon: {took:?}");
     assert!(
-        took < Duration::from_millis(9_500),
+        took < Duration::from_secs(20),
         "the full wait ran: {took:?}"
     );
     assert_eq!(sup.child.wait().unwrap().code(), Some(1));
@@ -331,23 +345,58 @@ fn a_network_change_ends_the_outage_wait_early() {
         "1\n"
     );
     assert!(!sup.dir.join("run/crash").exists());
+    // The next wait must not end early again unless this run lives
+    assert!(sup.dir.join("run/crash.netearly").exists());
+}
+
+/// What the supervisor that follows an early end gets: the same outage, the
+/// change hook armed, and the marker the early end left
+fn after_an_early_end(env: &[(&str, &str)]) -> (Supervisor, Instant) {
+    let began = Instant::now();
+    let sup = Supervisor::start_offline_with("1", env, |dir| {
+        fs::write(dir.join("run/crash.netearly"), "").unwrap();
+    });
+    (sup, began)
+}
+
+#[test]
+fn a_wait_after_an_early_end_runs_in_full() {
+    // A captive portal passes the gate, and a noisy routing socket would
+    // otherwise end every wait early: the backoff would never grow
+    let (_iap, addr) = fake_iap();
+    let (mut sup, began) = after_an_early_end(&[
+        ("GTUNNEL_TEST_IAP_ENDPOINT", &addr),
+        ("GTUNNEL_TEST_NETWORK_CHANGE_MS", "200"),
+        ("GTUNNEL_RESTART_BASE_BACKOFF", "9s"),
+    ]);
+    assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
+    assert!(
+        began.elapsed() >= Duration::from_secs(9),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(!sup.stderr().contains("network changed"));
+    // Used up: the wait after this one may end early again
+    assert!(!sup.dir.join("run/crash.netearly").exists());
 }
 
 #[test]
 fn the_switch_off_keeps_the_full_wait() {
     let (_iap, addr) = fake_iap();
     let began = Instant::now();
+    // A 9 s wait, so an early end (at about 7.2 s) would show in the time too
     let mut sup = Supervisor::start_offline(
-        "0.3",
+        "1",
         &[
             ("GTUNNEL_TEST_IAP_ENDPOINT", &addr),
             ("GTUNNEL_TEST_NETWORK_CHANGE_MS", "200"),
+            ("GTUNNEL_RESTART_BASE_BACKOFF", "9s"),
             ("GTUNNEL_RESTART_NETWORK_CHANGE", "off"),
         ],
     );
     assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
     assert!(
-        began.elapsed() >= Duration::from_secs(3),
+        began.elapsed() >= Duration::from_secs(9),
         "{:?}",
         began.elapsed()
     );
