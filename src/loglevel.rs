@@ -294,4 +294,37 @@ mod tests {
             assert_eq!(level.to_string().parse::<LogLevel>().unwrap(), level);
         }
     }
+
+    // The example tests name three spellings; these generate the padding and
+    // case the flag, the environment and config.toml all promise to accept.
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn a_level_reads_back_from_its_own_name_in_any_case_and_padding(
+                index in 0usize..3,
+                pad in "[ \t]{0,3}",
+                flips in prop::collection::vec(any::<bool>(), 5),
+            ) {
+                let level = [LogLevel::Quiet, LogLevel::Info, LogLevel::Debug][index];
+                let flipped: String = level
+                    .to_string()
+                    .chars()
+                    .zip(flips.iter().cycle())
+                    .map(|(c, up)| if *up { c.to_ascii_uppercase() } else { c })
+                    .collect();
+                let spelled = format!("{pad}{flipped}{pad}");
+                prop_assert_eq!(spelled.parse::<LogLevel>(), Ok(level), "{:?}", spelled);
+            }
+
+            #[test]
+            fn any_other_text_is_refused_not_panicked_on(s in any::<String>()) {
+                let folded = s.trim().to_ascii_lowercase();
+                prop_assume!(!["quiet", "info", "debug"].contains(&folded.as_str()));
+                prop_assert!(s.parse::<LogLevel>().is_err());
+            }
+        }
+    }
 }
