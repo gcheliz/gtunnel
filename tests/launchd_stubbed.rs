@@ -110,14 +110,12 @@ fn a_refused_bootstrap_fails_the_install_with_launchds_words() {
     );
 }
 
-/// An orphan's plist in this config's `agents/`, logging under its `logs/`
-fn write_ghost(h: &Harness) -> std::path::PathBuf {
-    let agents = h.config_path("agents");
-    std::fs::create_dir_all(&agents).unwrap();
-    let log = h.config_path("logs/demo-ghost.log");
-    let plist = agents.join(format!("{GHOST}.plist"));
+/// A plist for the orphan at `path` whose log is `log`: what the ownership
+/// check reads to tell this config's agent file from another's
+fn write_plist(path: &std::path::Path, log: &std::path::Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
-        &plist,
+        path,
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
@@ -133,7 +131,20 @@ fn write_ghost(h: &Harness) -> std::path::PathBuf {
         ),
     )
     .unwrap();
+}
+
+/// An orphan's plist in this config's `agents/`, logging under its `logs/`
+fn write_ghost(h: &Harness) -> std::path::PathBuf {
+    let plist = h.config_path(&format!("agents/{GHOST}.plist"));
+    write_plist(&plist, &h.config_path("logs/demo-ghost.log"));
     plist
+}
+
+/// The orphan's copy in `~/Library/LaunchAgents`, logging to `log`
+fn write_agent(h: &Harness, log: &std::path::Path) -> std::path::PathBuf {
+    let agent = h.root().join(format!("Library/LaunchAgents/{GHOST}.plist"));
+    write_plist(&agent, log);
+    agent
 }
 
 fn doctor_fix(h: &Harness, print: &str) -> std::process::Output {
@@ -162,14 +173,44 @@ async fn doctor_fix_removes_an_orphan_plist_launchd_does_not_know() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn doctor_fix_removes_the_launchagents_copy_that_logs_into_this_config() {
+    let server = MockServer::start().await;
+    let h = harness().with_gcp(&server);
+    let plist = write_ghost(&h);
+    let agent = write_agent(&h, &h.config_path("logs/demo-ghost.log"));
+    let out = doctor_fix(&h, "missing");
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(!plist.exists(), "{all}");
+    assert!(!agent.exists(), "{all}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launchagents_copy_that_logs_elsewhere_is_kept() {
+    let server = MockServer::start().await;
+    let h = harness().with_gcp(&server);
+    let plist = write_ghost(&h);
+    let elsewhere = h.root().join("other-config/logs/demo-ghost.log");
+    let agent = write_agent(&h, &elsewhere);
+    let out = doctor_fix(&h, "missing");
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(!plist.exists(), "{all}");
+    assert!(
+        agent.exists(),
+        "another config's agent file was removed: {all}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_orphan_loaded_from_another_config_is_left_running_with_its_files() {
     let server = MockServer::start().await;
     let h = harness().with_gcp(&server);
     let plist = write_ghost(&h);
+    let agent = write_agent(&h, &h.config_path("logs/demo-ghost.log"));
     let out = doctor_fix(&h, "foreign");
     let all = text(&out.stderr);
     assert!(all.contains("is loaded from /elsewhere/x.plist"), "{all}");
     assert!(plist.exists(), "{all}");
+    assert!(agent.exists(), "{all}");
     assert!(!booted_out_ghost(&h), "{:?}", calls(&h));
 }
 
