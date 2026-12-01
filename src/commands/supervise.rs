@@ -47,6 +47,26 @@ async fn takeover_stalled(conn: &crate::logfilter::SharedCorrelator, grace: Opti
     }
 }
 
+/// Ends when the log names a failure that stops the tunnel; never, unless
+/// `armed`. Armed only on a run that skipped gcloud's connection check: that
+/// gcloud does not exit when a client finds the login expired, it logs the
+/// traceback and keeps listening, so the supervisor ends it the way the check
+/// would have.
+async fn credential_refused(conn: &crate::logfilter::SharedCorrelator, armed: bool) {
+    if !armed {
+        return std::future::pending().await;
+    }
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if lock(conn)
+            .stopping_failure(std::time::Instant::now())
+            .is_some()
+        {
+            return;
+        }
+    }
+}
+
 /// Run a child process, pumping its stdout and stderr through the log filter, then exit with its status.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 pub async fn run(
@@ -74,7 +94,7 @@ pub async fn run(
         .as_deref()
         .is_some_and(|ready| take_asked(&asked_beside(ready)));
     tokio::time::sleep(start_delay(asked, crate::daemon::backoff::draw())).await;
-    let code = supervise(argv, port, ready_file, conns, auth_marker, spend).await?;
+    let code = supervise(argv, port, ready_file, conns, auth_marker, spend, asked).await?;
     std::process::exit(code);
 }
 
@@ -92,6 +112,7 @@ pub async fn supervise(
     conns: Option<Backend>,
     auth_marker: Option<PathBuf>,
     spend: Option<Spend>,
+    asked: bool,
 ) -> Result<i32> {
     // Read once, with the budget: a running supervisor keeps the choice it
     // started with, and a person who turns it on restarts the tunnel
@@ -99,6 +120,24 @@ pub async fn supervise(
     if argv.is_empty() {
         bail!("__supervise requires at least one argument (the program to run)");
     }
+    // Taken whatever happens next, so one marker skips one check at most
+    let listened = ready_file
+        .as_deref()
+        .is_some_and(|ready| take_fresh(&listened_beside(ready), LISTENED_FRESH));
+    let skipped = skips_check(
+        asked,
+        listened,
+        crate::settings::current().restart_skip_connection_check,
+    ) && is_listener_argv(&argv);
+    let argv = if skipped {
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipping gcloud's connection check: the last run was listening"
+        );
+        with_check_skipped(argv)
+    } else {
+        argv
+    };
     let prog = &argv[0];
     let args = &argv[1..];
 
@@ -227,6 +266,11 @@ pub async fn supervise(
                 );
                 crate::proc::stop_group(&mut child, pgid, crate::proc::STOP_GRACE).await?
             }
+            // A client found the login expired: the exit below is the one a
+            // failed connection check would have produced
+            _ = credential_refused(&conn, skipped) => {
+                crate::proc::stop_group(&mut child, pgid, crate::proc::STOP_GRACE).await?
+            }
         };
         // gcloud is a launcher: when it dies on its own, ssh or the IAP proxy
         // may still hold the port and the pipes. launchd only cleans up the
@@ -269,6 +313,17 @@ pub async fn supervise(
     if let Some((dir, port)) = &probes {
         crate::probe::unwatch_probes(dir, *port);
     }
+    let stopping = lock(&conn).stopping_failure(std::time::Instant::now());
+    // Warm for the next start only when nobody stopped it and nothing that a
+    // restart cannot fix was logged: those starts keep the check
+    if let Some(ready) = &ready_file
+        && lock(&conn).has_listened()
+        && !asked_to_stop
+        && stopping.is_none()
+        && is_listener_argv(&argv)
+    {
+        let _ = crate::fsutil::write_atomic(&listened_beside(ready), "");
+    }
     // A restart this supervisor chose, for a stall that is not the tunnel's
     // fault: outside the budget, and a non-zero exit so the service manager
     // starts gcloud again
@@ -276,7 +331,6 @@ pub async fn supervise(
         return Ok(1);
     }
     let busy = lock(&conn).listener_busy(std::time::Instant::now());
-    let stopping = lock(&conn).stopping_failure(std::time::Instant::now());
     let expired = stopping.is_some();
     if let Some(failure) = stopping
         && stops_for_credentials(status.success(), expired, asked_to_stop)
@@ -498,13 +552,56 @@ const ASKED_FRESH: Duration = Duration::from_secs(60);
 /// Whether a person or the watchdog asked for this start. The marker is
 /// removed either way, so it excuses one supervisor and no more.
 fn take_asked(marker: &std::path::Path) -> bool {
-    let fresh = std::fs::metadata(marker)
+    take_fresh(marker, ASKED_FRESH)
+}
+
+/// Whether `marker` exists and is at most `fresh` old. It is removed either
+/// way, so it counts for one supervisor and no more.
+fn take_fresh(marker: &std::path::Path, fresh: Duration) -> bool {
+    let young = std::fs::metadata(marker)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|at| std::time::SystemTime::now().duration_since(at).ok())
-        .is_some_and(|age| age <= ASKED_FRESH);
+        .is_some_and(|age| age <= fresh);
     let _ = std::fs::remove_file(marker);
-    fresh
+    young
+}
+
+/// Left by a supervisor whose gcloud reached `Listening on port` and then
+/// exited without anyone asking, so the next one may skip gcloud's connection
+/// check. Beside the ready file, like [`asked_beside`].
+pub fn listened_beside(ready_file: &std::path::Path) -> PathBuf {
+    ready_file.with_extension("listened")
+}
+
+/// How old a `listened` marker may be. Older, and the network or the login
+/// may have changed while the laptop slept: the check runs again.
+const LISTENED_FRESH: Duration = Duration::from_secs(600);
+
+/// The gcloud flag that leaves out the WebSocket open and close it makes
+/// before binding the local port.
+const SKIP_CHECK_FLAG: &str = "--iap-tunnel-disable-connection-check";
+
+/// Whether this start skips gcloud's connection check: nobody asked for it,
+/// the last run was listening, and the setting is on. A start a person or the
+/// watchdog asked for keeps the check, since a failed check is what parks a
+/// tunnel whose port is closed or whose login has expired.
+fn skips_check(asked: bool, listened: bool, enabled: bool) -> bool {
+    enabled && listened && !asked
+}
+
+/// Whether `argv` starts gcloud's local-port listener, the only mode with a
+/// connection check: `--listen-on-stdin` (jump, socks, expose) has none.
+fn is_listener_argv(argv: &[String]) -> bool {
+    argv.iter().any(|a| a == "start-iap-tunnel") && !argv.iter().any(|a| a == "--listen-on-stdin")
+}
+
+/// `argv` with the connection check turned off, the flag added once.
+fn with_check_skipped(mut argv: Vec<String>) -> Vec<String> {
+    if !argv.iter().any(|a| a == SKIP_CHECK_FLAG) {
+        argv.push(SKIP_CHECK_FLAG.to_string());
+    }
+    argv
 }
 
 /// The wait before the first `gcloud`: none when someone asked for this start,
@@ -612,6 +709,95 @@ mod tests {
         assert!(!take_asked(&marker));
         assert!(!marker.exists(), "a stale marker is swept, not kept");
     }
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_string()).collect()
+    }
+
+    #[test]
+    fn only_a_warm_unasked_start_skips_the_check() {
+        assert!(skips_check(false, true, true));
+        assert!(
+            !skips_check(true, true, true),
+            "a person or the watchdog asked"
+        );
+        assert!(
+            !skips_check(false, false, true),
+            "the last run never listened"
+        );
+        assert!(!skips_check(false, true, false), "switched off");
+    }
+
+    #[test]
+    fn the_flag_goes_only_on_a_local_port_start_iap_tunnel() {
+        let direct = argv(&[
+            "gcloud",
+            "compute",
+            "start-iap-tunnel",
+            "bastion",
+            "22",
+            "--local-host-port=localhost:15001",
+        ]);
+        assert_eq!(
+            with_check_skipped(direct.clone()).last().unwrap(),
+            "--iap-tunnel-disable-connection-check"
+        );
+        assert!(is_listener_argv(&direct));
+        assert!(!is_listener_argv(&argv(&[
+            "gcloud", "compute", "ssh", "bastion", "--", "-N"
+        ])));
+        assert!(!is_listener_argv(&argv(&[
+            "gcloud",
+            "compute",
+            "start-iap-tunnel",
+            "bastion",
+            "22",
+            "--listen-on-stdin"
+        ])));
+    }
+
+    #[test]
+    fn the_flag_is_added_once() {
+        let twice = with_check_skipped(with_check_skipped(argv(&[
+            "gcloud",
+            "compute",
+            "start-iap-tunnel",
+            "b",
+            "22",
+        ])));
+        assert_eq!(
+            twice
+                .iter()
+                .filter(|a| *a == "--iap-tunnel-disable-connection-check")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_listened_marker_older_than_ten_minutes_does_not_skip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ready = crate::daemon::ready_file_in(dir.path(), "com.gtunnel.dev.db");
+        let marker = listened_beside(&ready);
+        assert_eq!(
+            marker,
+            crate::daemon::listened_file_in(dir.path(), "com.gtunnel.dev.db")
+        );
+        std::fs::create_dir_all(marker.parent().unwrap()).expect("mkdir");
+        std::fs::write(&marker, "").expect("write");
+        assert!(take_fresh(&marker, LISTENED_FRESH), "a fresh marker skips");
+        assert!(!marker.exists(), "single use");
+        std::fs::write(&marker, "").expect("write");
+        let old = std::time::SystemTime::now() - secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .expect("open")
+            .set_modified(old)
+            .expect("mtime");
+        assert!(!take_fresh(&marker, LISTENED_FRESH));
+        assert!(!marker.exists(), "a stale marker is swept, not kept");
+    }
+
     use super::*;
 
     #[test]
@@ -708,6 +894,7 @@ mod tests {
                 marker: dir.join("com.gtunnel.dev.db.crash"),
                 budget,
             }),
+            false,
         )
         .await
         .expect("run")
@@ -792,6 +979,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         )
         .await
         .expect("run echo");
@@ -801,9 +989,17 @@ mod tests {
 
     #[tokio::test]
     async fn returns_non_zero_exit_code_on_child_failure() {
-        let code = supervise(vec!["false".to_string()], None, None, None, None, None)
-            .await
-            .expect("run false");
+        let code = supervise(
+            vec!["false".to_string()],
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("run false");
         assert_eq!(code, 1);
     }
 
@@ -828,6 +1024,7 @@ mod tests {
             None,
             None,
             None,
+                false,
         )
         .await
         .expect("run");
@@ -849,7 +1046,7 @@ mod tests {
     // 0 as done, so a child that quit by itself has to be reported as a failure
     #[tokio::test]
     async fn a_clean_exit_nobody_asked_for_exits_nonzero() {
-        let code = supervise(fake_gcloud("exit 0"), None, None, None, None, None)
+        let code = supervise(fake_gcloud("exit 0"), None, None, None, None, None, false)
             .await
             .expect("run");
         assert_ne!(code, 0, "the service manager would call the tunnel done");
@@ -881,6 +1078,7 @@ mod tests {
             None,
             Some(marker.clone()),
             None,
+            false,
         )
         .await
         .expect("run");
@@ -911,6 +1109,7 @@ mod tests {
                 marker: crash.clone(),
                 budget: crate::restart_budget::Budget::default(),
             }),
+            false,
         )
         .await
         .expect("run");
@@ -942,6 +1141,7 @@ mod tests {
             None,
             Some(marker.clone()),
             None,
+            false,
         )
         .await
         .expect("run");
@@ -962,6 +1162,7 @@ mod tests {
             None,
             Some(marker.clone()),
             None,
+            false,
         )
         .await
         .expect("run");
@@ -981,6 +1182,7 @@ mod tests {
             None,
             Some(marker.clone()),
             None,
+            false,
         )
         .await
         .expect("run");
@@ -1083,6 +1285,7 @@ mod tests {
                 marker: dir.path().join("com.gtunnel.dev.db.crash"),
                 budget: tiny(2, Duration::from_secs(60)),
             }),
+            false,
         )
         .await
         .expect("run");

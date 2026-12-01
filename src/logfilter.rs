@@ -392,6 +392,8 @@ pub struct Correlator {
     clients: u64,
     /// When IAP first refused to take over the old session (close code 4077)
     takeover_at: Option<Instant>,
+    /// Whether gcloud said it was listening on this tunnel's port
+    listened: bool,
 }
 
 pub type SharedCorrelator = Arc<Mutex<Correlator>>;
@@ -414,6 +416,7 @@ impl Correlator {
             auth_exit_window: crate::settings::LOGS_AUTH_EXIT_WINDOW,
             clients: 0,
             takeover_at: None,
+            listened: false,
         }
     }
 
@@ -561,12 +564,21 @@ impl Correlator {
         out
     }
 
-    fn mark_ready(&self, port: u16) {
-        if let Some((file, want)) = &self.ready
-            && want.is_none_or(|w| w == port)
-        {
+    fn mark_ready(&mut self, port: u16) {
+        let want = self.ready.as_ref().and_then(|(_, want)| *want);
+        if want.is_some_and(|w| w != port) {
+            return;
+        }
+        self.listened = true;
+        if let Some((file, _)) = &self.ready {
             let _ = crate::fsutil::write_atomic(file, &format!("{port}\n"));
         }
+    }
+
+    /// Whether gcloud reached `Listening on port` for this tunnel's port, so
+    /// the next start of a run that ends unasked may skip its connection check.
+    pub fn has_listened(&self) -> bool {
+        self.listened
     }
 
     fn conn(&mut self, ev: ConnEvent, now: Instant, out: &mut Vec<String>) {
@@ -1143,6 +1155,54 @@ mod tests {
             classify("Listening on port [15432]."),
             Line::Ready { port: 15432 }
         );
+    }
+
+    #[test]
+    fn a_correlator_knows_its_gcloud_listened() {
+        let mut c = Correlator::new(LogLevel::Info);
+        assert!(!c.has_listened());
+        c.feed("Listening on port [15001].", Instant::now());
+        assert!(c.has_listened());
+    }
+
+    #[test]
+    fn a_listen_on_another_port_is_not_this_tunnel_listening() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("t.ready");
+        let mut c = Correlator::new(LogLevel::Info).with_ready(file, Some(8443));
+        c.feed("Listening on port [9999].", Instant::now());
+        assert!(!c.has_listened());
+        c.feed("Listening on port [8443].", Instant::now());
+        assert!(c.has_listened());
+    }
+
+    // What gcloud prints for a client connection that IAP refused once the check is off
+    const REFUSED_TRACE: &str = "googlecloudsdk.api_lib.compute.iap_tunnel_websocket.ConnectionCreationError: Error while connecting [4003: 'failed to connect to backend']. (Failed to connect to port 22)";
+    const REAUTH_TRACE: &str = "google.auth.exceptions.RefreshError: Reauthentication failed. cannot prompt during non-interactive execution.";
+
+    #[test]
+    fn a_refused_client_connection_stays_in_the_log_and_reads_as_a_refusal() {
+        assert!(
+            matches!(classify(REFUSED_TRACE), Line::Keep(_)),
+            "the watchdog reads the written log"
+        );
+        assert!(crate::probe::is_refusal(REFUSED_TRACE));
+    }
+
+    #[test]
+    fn an_expired_login_on_a_client_connection_is_a_stopping_failure() {
+        let mut c = Correlator::new(LogLevel::Info);
+        c.feed("Listening on port [15001].", Instant::now());
+        c.feed(
+            "ERROR:root:Error while receiving from client.",
+            Instant::now(),
+        );
+        c.feed(REAUTH_TRACE, Instant::now());
+        assert_eq!(
+            c.stopping_failure(Instant::now()),
+            Some(crate::failure::Failure::LoginExpired)
+        );
+        assert!(matches!(classify(REAUTH_TRACE), Line::Keep(_)));
     }
 
     #[test]
