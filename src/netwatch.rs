@@ -202,7 +202,7 @@ where
         let mut quiet = Instant::now() + SETTLE;
         while let Some(rx) = events.as_deref_mut() {
             tokio::select! {
-                () = sleep_until(quiet.min(cap)) => break,
+                () = sleep_until(quiet.min(cap).min(deadline)) => break,
                 got = rx.recv() => match got {
                     Some(()) => quiet = Instant::now() + SETTLE,
                     // The change was seen; the gate still decides it
@@ -211,12 +211,17 @@ where
             }
         }
         if events.is_none() {
-            sleep_until(quiet.min(cap)).await;
+            sleep_until(quiet.min(cap).min(deadline)).await;
         }
         if Instant::now() >= deadline {
             return WaitEnd::Elapsed;
         }
-        if gate().await {
+        // The gate's own timeout must not stretch the wait either
+        let passed = tokio::select! {
+            passed = gate() => passed,
+            () = sleep_until(deadline) => return WaitEnd::Elapsed,
+        };
+        if passed {
             let left = deadline.saturating_duration_since(Instant::now());
             sleep(crate::daemon::backoff::spread_at(CHANGE_SPREAD, unit).min(left)).await;
             return WaitEnd::NetworkBack;
@@ -632,6 +637,31 @@ mod tests {
         let end = outage_wait(S(3), Some(&mut rx), g, 1.0, || {}).await;
         assert_eq!(end, WaitEnd::NetworkBack);
         assert!(t.elapsed() <= S(3), "ran to {:?}", t.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flapping_link_never_stretches_the_wait() {
+        let (tx, mut rx) = channel(1);
+        send_at(tx, (9..30).map(S).collect(), false);
+        let (_, g) = gate(true);
+        let t = Instant::now();
+        let end = outage_wait(S(10), Some(&mut rx), g, 0.5, || {}).await;
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(t.elapsed(), S(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_gate_never_stretches_the_wait() {
+        let (tx, mut rx) = channel(1);
+        send_at(tx, vec![Duration::from_millis(7_900)], false);
+        let t = Instant::now();
+        let slow = || async {
+            tokio::time::sleep(S(3)).await;
+            true
+        };
+        let end = outage_wait(S(10), Some(&mut rx), slow, 0.5, || {}).await;
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(t.elapsed(), S(10));
     }
 
     #[tokio::test(start_paused = true)]

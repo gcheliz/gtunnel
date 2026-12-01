@@ -476,12 +476,12 @@ An outage says nothing about a tunnel, so neither the supervisor nor the watchdo
 | A service manager that errors or times out | `Unknown`, not `Stopped`. A manager that answers "not loaded" is still `Stopped` |
 | A tunnel that was just started | Running, no ready file yet, and the supervisor spawned gcloud less than `start_deadline` ago is `Unknown`, not wedged |
 | A failure stored before the laptop slept | The breaker keeps the time of its last failure; one older than two watch intervals is forgotten before the next is counted. Older breaker files load with no time |
-| A network change during the wait | The supervisor watches the routing socket while it waits (`PF_ROUTE` on macOS, `NETLINK_ROUTE` on Linux, opened for the wait only), settles 2 s, asks the same gate, and retries after a draw from 0-5 s, never past the wait's end. Nothing is counted differently; a captive portal still passes the gate. `restart.network_change = false` turns it off (#528) |
+| A network change during the wait | The supervisor watches the routing socket while it waits (`PF_ROUTE` on macOS, `NETLINK_ROUTE` on Linux, opened for the wait only), settles 2 s, asks the same gate, and retries after a draw from 0-5 s, never past the wait's end. Nothing is counted differently; a captive portal still passes the gate. An early end leaves `run/<label>.netearly`; if the run after it dies before `min_uptime`, the next wait ignores changes and runs in full, so a captive portal or a noisy routing socket cannot hold the retries at a few seconds. A run that lives `min_uptime` removes the file. `restart.network_change = false` turns it off (#528) |
 
 The cost: a captive portal accepts the connection to IAP and fails later, so the gate reads
 it as reachable and the tunnels are judged as usual. A permanent fault that prints a network
 line, such as a wrong hostname behind a DNS error, is retried at the longest wait instead of
-being parked. A captive portal can now end a wait early once per change.
+being parked. A captive portal can now end a wait early, and then every other wait at most, while the waits keep growing.
 
 ## 21. An instance's zone is looked up, not asked for
 

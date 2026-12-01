@@ -50,7 +50,7 @@ impl Supervisor {
         prepare: impl FnOnce(&std::path::Path),
     ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
-        fs::create_dir_all(dir.path().join("run")).unwrap();
+        initialized(dir.path());
         fs::write(dir.path().join("run/t.asked"), "").unwrap();
         prepare(dir.path());
         Self::spawn(
@@ -298,6 +298,15 @@ fn a_session_iap_would_not_resume_is_left_to_gcloud_unless_asked() {
     assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
 }
 
+/// A config directory that `gtunnel init` would have made. Without a
+/// `config.toml` the supervisor takes the default budget and every
+/// `GTUNNEL_RESTART_*` override is ignored.
+fn initialized(dir: &std::path::Path) {
+    fs::create_dir_all(dir.join("run")).unwrap();
+    fs::create_dir_all(dir.join("config")).unwrap();
+    fs::write(dir.join("config/config.toml"), "config_version = 2\n").unwrap();
+}
+
 /// Something that answers where IAP would, so the gate passes without the
 /// network. Held for the test; the gate only needs the connect to succeed.
 fn fake_iap() -> (std::net::TcpListener, String) {
@@ -375,7 +384,12 @@ fn a_wait_after_an_early_end_runs_in_full() {
         "{:?}",
         began.elapsed()
     );
-    assert!(!sup.stderr().contains("network changed"));
+    let err = sup.stderr();
+    assert!(!err.contains("network changed"), "{err}");
+    assert!(
+        err.contains("the last early retry did not hold: waiting the full time"),
+        "a person who changes the network again must be told why it did not help\n{err}"
+    );
     // Used up: the wait after this one may end early again
     assert!(!sup.dir.join("run/crash.netearly").exists());
 }
@@ -401,4 +415,25 @@ fn the_switch_off_keeps_the_full_wait() {
         began.elapsed()
     );
     assert!(!sup.stderr().contains("network changed"));
+}
+
+#[test]
+fn a_run_that_lived_forgets_an_early_end_whatever_ended_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    initialized(dir.path());
+    fs::write(dir.path().join("run/crash.netearly"), "").unwrap();
+    // Lives past a 1 s min_uptime, then fails for a reason that is not the network
+    let mut sup = Supervisor::spawn(
+        dir,
+        "sleep 2; exit 3",
+        &["--crash-marker", "{dir}/run/crash"],
+        "0",
+        &[("GTUNNEL_RESTART_MIN_UPTIME", "1s")],
+        Stdio::null(),
+    );
+    assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
+    assert!(
+        !sup.dir.join("run/crash.netearly").exists(),
+        "a later outage would read the early end as one that did not hold"
+    );
 }

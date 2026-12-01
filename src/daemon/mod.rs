@@ -799,6 +799,7 @@ mod tests {
             super::restart_history_beside(&marker),
             super::net_failures_beside(&marker),
             super::busy_beside(&marker),
+            super::net_early_beside(&marker),
         ];
         for f in &files {
             std::fs::write(f, "1\n").expect("write");
