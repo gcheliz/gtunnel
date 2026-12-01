@@ -748,8 +748,9 @@ mod tests {
     async fn a_run_past_min_uptime_resets_the_count() {
         let dir = tempfile::tempdir().expect("tempdir");
         let history = dir.path().join("com.gtunnel.dev.db.restarts");
-        // A fast failure must stay under min_uptime even on a loaded runner, and
-        // the long run below must pass it: the run is twice the bound
+        // The bound that can flake is the fast one: spawning and exiting `sh`
+        // must stay under min_uptime on a loaded runner, so keep it far above
+        // that cost. The long run's sleep only has to outlast the bound
         let budget = tiny(2, Duration::from_millis(300));
         run_once(dir.path(), "exit 1", budget).await;
         run_once(dir.path(), "exit 1", budget).await;
