@@ -21,6 +21,7 @@ mod lifecycle;
 mod logfilter;
 mod loglevel;
 pub mod mcp;
+mod netwatch;
 mod notify;
 mod probe;
 mod proc;
