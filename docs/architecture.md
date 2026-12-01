@@ -37,6 +37,13 @@ level ([One level, two scales](troubleshooting.md#one-level-two-scales)). The se
 `PYTHONUNBUFFERED=1`: Python block-buffers a stdout that is not a terminal, so a line would
 wait for 4 KiB or the process exit.
 
+Before it listens, gcloud opens and closes one IAP WebSocket to check the target (local-port
+mode only). A restart the service manager makes on its own, within 10 minutes of a run that
+listened, adds `--iap-tunnel-disable-connection-check` and saves that handshake; a start a
+person or the watchdog asked for keeps it. The supervisor of such a run ends gcloud itself on a
+credential failure a client meets, since gcloud no longer exits on one. See [Restarts that
+skip the connection check](configuration.md#restarts-that-skip-the-connection-check).
+
 With `--dest-group` the target is an IAP destination group instead of an instance, which
 reaches a host that is not a compute instance.
 
@@ -307,7 +314,7 @@ An agent drives gtunnel through the same binary a person uses: `gtunnel mcp` spe
 |---|---|---|
 | Stdio server | `src/mcp/server.rs` | One JSON-RPC message per line. Stdout carries frames and nothing else, so a login prompt there would corrupt the protocol and `mcp` skips the login check. A `notifications/...` message gets no reply |
 | Tool table | `src/mcp/tools.rs`: `all_tools`, `all_resources` | The one source of names and schemas. `tools/list` serves it, and `gtunnel mcp --validate` (`src/mcp/validator.rs`) checks every definition against it |
-| Stateless era | `modern_version`, `stamp_modern` in `src/mcp/protocol.rs` | A request is modern when `params._meta` carries the protocol version key, never by method name, so legacy traffic is untouched. `2026-07-28` is the only modern version; an unknown one is `-32022` listing it. `server/discover` and every modern result carry `resultType` and the server identity in `_meta` |
+| Stateless era | `modern_version`, `stamp_modern`, `stamp_cacheable` in `src/mcp/protocol.rs` | A request is modern when `params._meta` carries the protocol version key, never by method name, so legacy traffic is untouched. `2026-07-28` is the only modern version; an unknown one is `-32022` listing it. `server/discover` and every modern result carry `resultType` and the server identity in `_meta`. The four cacheable results add `cacheScope: "private"` and a `ttlMs` (one hour, or `0` for `resources/read`) |
 | Handshake | `negotiate_version` in `src/mcp/protocol.rs` | Echoes the client's revision when it is one of `2025-11-25`, `2025-06-18`, `2024-11-05`, and offers `2025-11-25` otherwise, so a newer client stays on this handshake |
 | Tool metadata | `ToolDefinition` | `title`, four always-present annotation hints and, for the six tools that answer in JSON, an `outputSchema` that admits the error envelope too, because a structured result must conform even when it is a failure |
 | Dispatch | `execute_tool`, `read_resource` | A failed operation, including an unknown account or tunnel, is a result with `isError` and a `kind`, the same kinds the CLI's `--json` errors carry: a GCP 401 or 403 is `auth`, a 404 is `not_found`. Only parameters the server cannot act on are JSON-RPC errors |

@@ -1600,3 +1600,117 @@ fn icons_are_offered_only_to_a_client_that_knows_them() {
     let src = icons[0]["src"].as_str().unwrap();
     assert!(src.starts_with("data:image/svg+xml;base64,"), "{src}");
 }
+
+// The four results the 2026-07-28 schema derives from `CacheableResult`, with
+// the request that asks for each. `server/discover` has no legacy form.
+fn modern_cacheable_requests() -> Vec<(&'static str, &'static str, String)> {
+    let plain = |method: &str, params: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{{params}{MODERN_META}}}}}"#
+        )
+    };
+    vec![
+        (
+            "server/discover",
+            "DiscoverResult",
+            plain("server/discover", ""),
+        ),
+        ("tools/list", "ListToolsResult", plain("tools/list", "")),
+        (
+            "resources/list",
+            "ListResourcesResult",
+            plain("resources/list", ""),
+        ),
+        (
+            "resources/read",
+            "ReadResourceResult",
+            plain("resources/read", r#""uri":"gtunnel://tunnels","#),
+        ),
+    ]
+}
+
+#[test]
+fn every_modern_cacheable_result_says_how_long_it_may_be_reused_and_by_whom() {
+    let h = Harness::new();
+    for (method, _, req) in modern_cacheable_requests() {
+        let r = &one_frame(&h, &req)["result"];
+        let ttl = r["ttlMs"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{method}: ttlMs is not a non-negative integer: {r}"));
+        assert_eq!(r["cacheScope"], "private", "{method}: {r}");
+        if method == "resources/read" {
+            assert_eq!(ttl, 0, "{method} carries live state");
+        } else {
+            assert!(ttl > 0, "{method} is fixed for a binary");
+        }
+    }
+}
+
+#[test]
+fn a_legacy_session_gets_no_cache_fields_on_the_same_methods() {
+    let h = Harness::new();
+    let mut input = String::from(
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+    );
+    input.push('\n');
+    for (i, (method, params)) in [
+        ("tools/list", "{}"),
+        ("resources/list", "{}"),
+        ("resources/read", r#"{"uri":"gtunnel://tunnels"}"#),
+    ]
+    .iter()
+    .enumerate()
+    {
+        input.push_str(&format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"{method}","params":{params}}}"#,
+            i + 1
+        ));
+        input.push('\n');
+    }
+    let (stdout, stderr, ok) = h.run_mcp_pipe(&input);
+    assert!(ok, "stderr: {stderr}");
+    let all = frames(&stdout);
+    assert_eq!(all.len(), 4, "{stdout}");
+    for f in &all[1..] {
+        assert!(f["result"].is_object(), "{f}");
+        assert!(f["result"].get("ttlMs").is_none(), "{f}");
+        assert!(f["result"].get("cacheScope").is_none(), "{f}");
+    }
+}
+
+fn schema_for(def: &str) -> serde_json::Value {
+    let fixture: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/mcp-schema-2026-07-28.json"
+        ))
+        .expect("the vendored schema is present"),
+    )
+    .expect("the vendored schema is JSON");
+    serde_json::json!({
+        "$schema": fixture["$schema"],
+        "$defs": fixture["$defs"],
+        "$ref": format!("#/$defs/{def}"),
+    })
+}
+
+fn assert_valid(def: &str, result: &serde_json::Value) {
+    let validator = jsonschema::validator_for(&schema_for(def)).expect("a valid schema");
+    let errors: Vec<String> = validator
+        .iter_errors(result)
+        .map(|e| format!("{} at {}", e, e.instance_path()))
+        .collect();
+    assert!(errors.is_empty(), "{def}: {errors:#?}\n{result}");
+}
+
+#[test]
+fn every_modern_cacheable_result_validates_against_the_2026_07_28_schema() {
+    let h = Harness::new();
+    for (_, def, req) in modern_cacheable_requests() {
+        assert_valid(def, &one_frame(&h, &req)["result"]);
+    }
+    let accounts = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"gtunnel://accounts",{MODERN_META}}}}}"#
+    );
+    assert_valid("ReadResourceResult", &one_frame(&h, &accounts)["result"]);
+}

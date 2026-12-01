@@ -17,7 +17,7 @@ const BOUND: Duration = Duration::from_secs(15);
 
 struct Supervisor {
     child: Child,
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
     dir: std::path::PathBuf,
 }
 
@@ -35,6 +35,43 @@ impl Supervisor {
     fn start_env(script: &str, extra: &[&str], jitter: &str, env: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().to_path_buf();
+        let mut sup = Self::spawn(&path, script, extra, jitter, env, &[]);
+        sup._dir = Some(dir);
+        sup
+    }
+
+    // The child gets the words a direct tunnel's gcloud would, so `$@` in the
+    // script is the argv the supervisor chose. The supervisor's stderr is kept
+    // in {dir}/supervisor.err.
+    fn start_listener_in(dir: &std::path::Path, script: &str, extra: &[&str]) -> Self {
+        Self::start_listener_env(dir, script, extra, &[])
+    }
+
+    fn start_listener_env(
+        dir: &std::path::Path,
+        script: &str,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> Self {
+        Self::spawn(dir, script, extra, "0", env, LISTENER_WORDS)
+    }
+
+    fn spawn(
+        path: &std::path::Path,
+        script: &str,
+        extra: &[&str],
+        jitter: &str,
+        env: &[(&str, &str)],
+        words: &[&str],
+    ) -> Self {
+        let path = path.to_path_buf();
+        let stderr = if words.is_empty() {
+            Stdio::null()
+        } else {
+            fs::File::create(path.join("supervisor.err"))
+                .expect("stderr file")
+                .into()
+        };
         let child = Command::new(env!("CARGO_BIN_EXE_gtunnel"))
             .arg("__supervise")
             .args(
@@ -48,19 +85,25 @@ impl Supervisor {
                 "-c",
                 &script.replace("{dir}", path.to_str().unwrap()),
             ])
+            .args(if words.is_empty() {
+                &[][..]
+            } else {
+                &["sh"][..]
+            })
+            .args(words)
             .env("GTUNNEL_CONFIG_DIR", path.join("config"))
             .env("GTUNNEL_NO_NOTIFY", "1")
             .env("GTUNNEL_TEST_JITTER", jitter)
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .expect("spawn gtunnel");
         Self {
             child,
             dir: path,
-            _dir: dir,
+            _dir: None,
         }
     }
 
@@ -246,4 +289,220 @@ fn a_session_iap_would_not_resume_is_left_to_gcloud_unless_asked() {
     );
     sup.term();
     assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
+}
+
+// What `access_argv` gives gcloud for a direct tunnel, minus the program
+const LISTENER_WORDS: &[&str] = &[
+    "compute",
+    "start-iap-tunnel",
+    "bastion",
+    "22",
+    "--local-host-port=localhost:15001",
+];
+const LISTENER_FLAGS: &[&str] = &["--ready-file", "{dir}/run/t.ready", "--port", "15001"];
+const LISTENING: &str = "echo 'Listening on port [15001].' >&2";
+const SKIP_FLAG: &str = "--iap-tunnel-disable-connection-check";
+// What gcloud prints when a client connection finds the login expired, and
+// when IAP refuses the backend port, once the check is off
+const REAUTH_TRACE: &str = "google.auth.exceptions.RefreshError: Reauthentication failed. cannot prompt during non-interactive execution.";
+const REFUSED_TRACE: &str = "googlecloudsdk.api_lib.compute.iap_tunnel_websocket.ConnectionCreationError: Error while connecting [4003: 'failed to connect to backend']. (Failed to connect to port 22)";
+
+fn run_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_path_buf();
+    fs::create_dir_all(path.join("run")).expect("run dir");
+    (dir, path)
+}
+
+fn exits(sup: &mut Supervisor) -> Option<i32> {
+    assert!(
+        poll(BOUND, || sup.child.try_wait().unwrap().is_some()),
+        "the supervisor did not exit"
+    );
+    sup.child.wait().unwrap().code()
+}
+
+fn argv_seen(dir: &std::path::Path) -> String {
+    fs::read_to_string(dir.join("argv")).expect("the child wrote its argv")
+}
+
+const WRITE_ARGV: &str = "echo \"$@\" > {dir}/argv; exit 1";
+
+#[test]
+fn a_restart_after_listening_skips_the_connection_check() {
+    let (_keep, dir) = run_dir();
+    let mut first =
+        Supervisor::start_listener_in(&dir, &format!("{LISTENING}; exit 1"), LISTENER_FLAGS);
+    assert_eq!(exits(&mut first), Some(1));
+    assert!(dir.join("run/t.listened").exists(), "the run listened");
+
+    let mut second = Supervisor::start_listener_in(&dir, WRITE_ARGV, LISTENER_FLAGS);
+    assert_eq!(exits(&mut second), Some(1));
+    assert!(
+        argv_seen(&dir).trim_end().ends_with(SKIP_FLAG),
+        "{}",
+        argv_seen(&dir)
+    );
+    assert!(!dir.join("run/t.listened").exists(), "consumed");
+    let err = fs::read_to_string(dir.join("supervisor.err")).unwrap();
+    assert!(
+        err.contains("skipping gcloud's connection check: the last run was listening"),
+        "{err}"
+    );
+}
+
+#[test]
+fn an_asked_start_keeps_the_connection_check() {
+    let (_keep, dir) = run_dir();
+    fs::write(dir.join("run/t.listened"), "").unwrap();
+    fs::write(dir.join("run/t.asked"), "").unwrap();
+    let mut sup = Supervisor::start_listener_in(&dir, WRITE_ARGV, LISTENER_FLAGS);
+    assert_eq!(exits(&mut sup), Some(1));
+    assert!(!argv_seen(&dir).contains(SKIP_FLAG), "{}", argv_seen(&dir));
+    assert!(!dir.join("run/t.listened").exists());
+    assert!(!dir.join("run/t.asked").exists());
+}
+
+#[test]
+fn a_switched_off_setting_keeps_the_connection_check() {
+    let (_keep, dir) = run_dir();
+    fs::write(dir.join("run/t.listened"), "").unwrap();
+    fs::create_dir_all(dir.join("config")).unwrap();
+    fs::write(
+        dir.join("config/config.toml"),
+        "[restart]\nskip_connection_check = false\n",
+    )
+    .unwrap();
+    let mut sup = Supervisor::start_listener_in(&dir, WRITE_ARGV, LISTENER_FLAGS);
+    assert_eq!(exits(&mut sup), Some(1));
+    assert!(!argv_seen(&dir).contains(SKIP_FLAG), "{}", argv_seen(&dir));
+}
+
+#[test]
+fn a_run_that_never_listened_leaves_no_marker() {
+    let (_keep, dir) = run_dir();
+    let mut sup = Supervisor::start_listener_in(&dir, "exit 1", LISTENER_FLAGS);
+    assert_eq!(exits(&mut sup), Some(1));
+    assert!(!dir.join("run/t.listened").exists());
+}
+
+#[test]
+fn a_stopped_tunnel_leaves_no_marker() {
+    let (_keep, dir) = run_dir();
+    let mut sup =
+        Supervisor::start_listener_in(&dir, &format!("{LISTENING}; exec sleep 30"), LISTENER_FLAGS);
+    assert!(
+        poll(BOUND, || dir.join("run/t.ready").exists()),
+        "listening"
+    );
+    sup.term();
+    exits(&mut sup);
+    assert!(!dir.join("run/t.listened").exists());
+}
+
+#[test]
+fn an_expired_login_after_a_skipped_check_parks_the_tunnel() {
+    let (_keep, dir) = run_dir();
+    fs::write(dir.join("run/t.listened"), "").unwrap();
+    let flags = [LISTENER_FLAGS, &["--auth-marker", "{dir}/run/t.auth"]].concat();
+    let script = format!(
+        "{LISTENING}; sleep 30 >/dev/null & echo $! > {{dir}}/member; \
+         echo 'ERROR:root:Error while receiving from client.' >&2; echo '{REAUTH_TRACE}' >&2; wait"
+    );
+    let mut sup = Supervisor::start_listener_in(&dir, &script, &flags);
+    let park = if cfg!(target_os = "macos") { 0 } else { 78 };
+    let code = exits(&mut sup);
+    let err = fs::read_to_string(dir.join("supervisor.err")).unwrap_or_default();
+    assert_eq!(code, Some(park), "{err}");
+    assert_eq!(
+        fs::read_to_string(dir.join("run/t.auth")).unwrap().trim(),
+        "login-expired"
+    );
+    let member: i32 = fs::read_to_string(dir.join("member"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        poll(Duration::from_secs(2), || !alive(member)),
+        "gcloud's group was left holding the port"
+    );
+    assert!(
+        !dir.join("run/t.listened").exists(),
+        "a parked run is not warm"
+    );
+}
+
+#[test]
+fn a_refused_port_after_a_skipped_check_is_left_to_the_watchdog() {
+    let (_keep, dir) = run_dir();
+    fs::write(dir.join("run/t.listened"), "").unwrap();
+    let flags = [LISTENER_FLAGS, &["--auth-marker", "{dir}/run/t.auth"]].concat();
+    let script = format!("{LISTENING}; echo \"{REFUSED_TRACE}\" >&2; exec sleep 30");
+    let mut sup = Supervisor::start_listener_in(&dir, &script, &flags);
+    assert!(
+        poll(BOUND, || dir.join("run/t.ready").exists()),
+        "listening"
+    );
+    assert!(
+        !poll(Duration::from_secs(2), || sup
+            .child
+            .try_wait()
+            .unwrap()
+            .is_some()),
+        "a refusal is not a reason to stop"
+    );
+    assert!(!dir.join("run/t.auth").exists());
+    sup.term();
+    exits(&mut sup);
+}
+
+#[test]
+fn an_expired_login_after_a_skipped_check_parks_whatever_the_auth_exit_window() {
+    // The window bounds how close to gcloud's own exit a line must be; here
+    // the supervisor ends gcloud, seconds after the line, and must still park
+    let (_keep, dir) = run_dir();
+    fs::write(dir.join("run/t.listened"), "").unwrap();
+    let flags = [LISTENER_FLAGS, &["--auth-marker", "{dir}/run/t.auth"]].concat();
+    let script = format!("{LISTENING}; echo '{REAUTH_TRACE}' >&2; exec sleep 30");
+    let mut sup = Supervisor::start_listener_env(
+        &dir,
+        &script,
+        &flags,
+        &[("GTUNNEL_LOGS_AUTH_EXIT_WINDOW", "1ms")],
+    );
+    let park = if cfg!(target_os = "macos") { 0 } else { 78 };
+    assert_eq!(exits(&mut sup), Some(park));
+    assert_eq!(
+        fs::read_to_string(dir.join("run/t.auth")).unwrap().trim(),
+        "login-expired"
+    );
+    assert!(
+        !dir.join("run/t.listened").exists(),
+        "a parked run is not warm"
+    );
+}
+
+#[test]
+fn a_stop_during_the_restart_backoff_leaves_no_marker() {
+    // The run listened and died fast, so the supervisor backs off before
+    // exiting; a stop there is a user stop like any other
+    let (_keep, dir) = run_dir();
+    let flags = [LISTENER_FLAGS, &["--crash-marker", "{dir}/run/t.crash"]].concat();
+    let mut sup = Supervisor::spawn(
+        &dir,
+        &format!("{LISTENING}; exit 1"),
+        &flags,
+        "1",
+        &[],
+        LISTENER_WORDS,
+    );
+    assert!(
+        poll(BOUND, || dir.join("run/t.restarts").exists()),
+        "the run was judged"
+    );
+    assert!(sup.child.try_wait().unwrap().is_none(), "backing off");
+    sup.term();
+    exits(&mut sup);
+    assert!(!dir.join("run/t.listened").exists());
 }

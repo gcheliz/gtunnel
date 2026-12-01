@@ -230,6 +230,11 @@ const RESTART_TAKEOVER_FAILED_KEY: Key = Key {
     var: "GTUNNEL_RESTART_TAKEOVER_FAILED",
     legacy: None,
 };
+const RESTART_SKIP_CONNECTION_CHECK_KEY: Key = Key {
+    name: "restart.skip_connection_check",
+    var: "GTUNNEL_RESTART_SKIP_CONNECTION_CHECK",
+    legacy: None,
+};
 const NOTIFICATION_BACKEND_KEY: Key = Key {
     name: "notifications.backend",
     var: "GTUNNEL_NOTIFICATION_BACKEND",
@@ -348,6 +353,9 @@ pub struct Settings {
     pub notification_style: crate::config::NotifyStyle,
     pub notification_osascript: bool,
     pub restart_takeover_failed: bool,
+    /// Whether a restart nobody asked for, of a tunnel whose last run was
+    /// listening, passes `--iap-tunnel-disable-connection-check`.
+    pub restart_skip_connection_check: bool,
     pub notification_backend: crate::config::NotifyBackend,
     pub watch_probe_timeout: Duration,
     pub watch_degraded_after: u32,
@@ -679,6 +687,12 @@ pub fn resolve(config: &Config, env: EnvFn) -> Result<Resolved> {
         config.restart.takeover_failed,
         &mut overrides,
     )?;
+    let restart_skip_connection_check = switch_key(
+        env,
+        &RESTART_SKIP_CONNECTION_CHECK_KEY,
+        config.restart.skip_connection_check,
+        &mut overrides,
+    )?;
     let notification_backend = plain_key(
         env,
         &NOTIFICATION_BACKEND_KEY,
@@ -856,6 +870,7 @@ pub fn resolve(config: &Config, env: EnvFn) -> Result<Resolved> {
             notification_style,
             notification_osascript,
             restart_takeover_failed,
+            restart_skip_connection_check,
             notification_backend,
             watch_probe_timeout,
             watch_degraded_after,
@@ -1209,6 +1224,19 @@ mod tests {
         let text = format!("{err:#}");
         assert!(text.contains("GTUNNEL_NOTIFICATION_BACKEND"), "{text}");
         assert!(text.contains("is not auto or terminal"), "{text}");
+    }
+
+    #[test]
+    fn skip_connection_check_is_on_by_default_and_can_be_switched_off() {
+        assert!(settings_of("", &[]).restart_skip_connection_check);
+        assert!(
+            !settings_of("[restart]\nskip_connection_check = false\n", &[])
+                .restart_skip_connection_check
+        );
+        assert!(
+            !settings_of("", &[("GTUNNEL_RESTART_SKIP_CONNECTION_CHECK", "off")])
+                .restart_skip_connection_check
+        );
     }
 
     #[test]

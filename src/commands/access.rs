@@ -899,6 +899,7 @@ pub async fn delete_tunnel(account: Option<&str>, name: &str) -> Result<()> {
     if let Ok(dir) = crate::config::config_dir() {
         daemon::remove_auth_marker_in(&dir, &label);
         daemon::clear_crash_state(&daemon::crash_marker_in(&dir, &label));
+        let _ = std::fs::remove_file(daemon::listened_file_in(&dir, &label));
     }
     // Only the record is removed under the lock; the daemon work is done
     TunnelState::update(|state| {
