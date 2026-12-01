@@ -301,8 +301,22 @@ pub const IAP_ENDPOINT: &str = "tunnel.cloudproxy.app:443";
 /// before a restart, which is whether a restart could possibly help. A captive
 /// portal or a failing TLS handshake still connects, so the gate calls that
 /// reachable and the tunnels are judged as usual.
+///
+/// A debug build lets `GTUNNEL_TEST_IAP_ENDPOINT` name the address instead,
+/// because a test that drives the real binary cannot hand the pass a listener,
+/// and its verdict must not depend on the network of the machine running it.
+/// A release build has no such name in it, as for `backoff::draw`.
 pub async fn network_reachable(timeout: Duration) -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(addr) = gate_endpoint(&|name| std::env::var(name).ok()) {
+        return reachable(&addr, timeout).await;
+    }
     reachable(IAP_ENDPOINT, timeout).await
+}
+
+#[cfg(debug_assertions)]
+fn gate_endpoint(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    env("GTUNNEL_TEST_IAP_ENDPOINT")
 }
 
 /// `network_reachable` with the address a parameter, so a test dials a
@@ -1965,6 +1979,13 @@ LISTEN 0      128    127.0.0.1:15432     0.0.0.0:*
     #[tokio::test]
     async fn a_name_that_does_not_resolve_is_not_reachable() {
         assert!(!reachable("gate.invalid:443", Duration::from_secs(2)).await);
+    }
+
+    #[test]
+    fn gate_endpoint_is_read_only_from_its_variable() {
+        let set = |name: &str| (name == "GTUNNEL_TEST_IAP_ENDPOINT").then(|| "127.0.0.1:9".into());
+        assert_eq!(gate_endpoint(&set).as_deref(), Some("127.0.0.1:9"));
+        assert_eq!(gate_endpoint(&|_| None), None);
     }
 
     #[test]
