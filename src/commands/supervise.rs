@@ -328,6 +328,13 @@ pub async fn supervise(
     {
         let _ = crate::fsutil::write_atomic(&listened_beside(ready), "");
     }
+    // A stop during one of the waits below is a user stop too: the next start
+    // after it is checked
+    let forget_listened = || {
+        if let Some(ready) = &ready_file {
+            let _ = std::fs::remove_file(listened_beside(ready));
+        }
+    };
     // A restart this supervisor chose, for a stall that is not the tunnel's
     // fault: outside the budget, and a non-zero exit so the service manager
     // starts gcloud again
@@ -378,7 +385,7 @@ pub async fn supervise(
         let _ = crate::fsutil::write_atomic(&file, &format!("{fails}\n"));
         tokio::select! {
             _ = tokio::time::sleep(after) => {}
-            _ = stops.next() => {}
+            _ = stops.next() => forget_listened(),
         }
         // The outage is the cause, so a busy streak would only be a second
         // clock running on the same fault: it starts over when the network is back
@@ -413,7 +420,7 @@ pub async fn supervise(
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(after) => {}
-                    _ = stops.next() => {}
+                    _ = stops.next() => forget_listened(),
                 }
                 return Ok(code);
             }
@@ -447,7 +454,7 @@ pub async fn supervise(
                 _ = tokio::time::sleep(after) => {}
                 // A stop here is the one that matters most: the tunnel is
                 // already down and `stop` or `delete` is waiting on us
-                _ = stops.next() => {}
+                _ = stops.next() => forget_listened(),
             }
         }
     }

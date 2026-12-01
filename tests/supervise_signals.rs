@@ -411,7 +411,9 @@ fn an_expired_login_after_a_skipped_check_parks_the_tunnel() {
     );
     let mut sup = Supervisor::start_listener_in(&dir, &script, &flags);
     let park = if cfg!(target_os = "macos") { 0 } else { 78 };
-    assert_eq!(exits(&mut sup), Some(park));
+    let code = exits(&mut sup);
+    let err = fs::read_to_string(dir.join("supervisor.err")).unwrap_or_default();
+    assert_eq!(code, Some(park), "{err}");
     assert_eq!(
         fs::read_to_string(dir.join("run/t.auth")).unwrap().trim(),
         "login-expired"
@@ -479,4 +481,28 @@ fn an_expired_login_after_a_skipped_check_parks_whatever_the_auth_exit_window() 
         !dir.join("run/t.listened").exists(),
         "a parked run is not warm"
     );
+}
+
+#[test]
+fn a_stop_during_the_restart_backoff_leaves_no_marker() {
+    // The run listened and died fast, so the supervisor backs off before
+    // exiting; a stop there is a user stop like any other
+    let (_keep, dir) = run_dir();
+    let flags = [LISTENER_FLAGS, &["--crash-marker", "{dir}/run/t.crash"]].concat();
+    let mut sup = Supervisor::spawn(
+        &dir,
+        &format!("{LISTENING}; exit 1"),
+        &flags,
+        "1",
+        &[],
+        LISTENER_WORDS,
+    );
+    assert!(
+        poll(BOUND, || dir.join("run/t.restarts").exists()),
+        "the run was judged"
+    );
+    assert!(sup.child.try_wait().unwrap().is_none(), "backing off");
+    sup.term();
+    exits(&mut sup);
+    assert!(!dir.join("run/t.listened").exists());
 }
