@@ -135,8 +135,12 @@ jobs:
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
             "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-$target.tar.gz"
           echo "$sha  $tarball" | shasum -a 256 -c -
-          tar -xzf "$tarball" -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-nextest
-          cargo nextest --version
+          # The macOS runner has no ~/.cargo/bin until something installs into it
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$tarball" -C "$bin" cargo-nextest
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/cargo-nextest" nextest --version
       # One process per test; the ci profile is in .config/nextest.toml
       - name: Test
         if: matrix.check == 'test'
