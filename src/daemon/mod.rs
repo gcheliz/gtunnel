@@ -2132,7 +2132,7 @@ mod tests {
 }
 
 // Live launchd lifecycle check, run by hand on macOS:
-//   cargo test --features _live_daemon daemon::live -- --ignored --nocapture
+//   cargo test --lib daemon::live -- --ignored --nocapture
 #[cfg(all(test, target_os = "macos"))]
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 mod live {
