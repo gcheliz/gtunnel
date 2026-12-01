@@ -2443,3 +2443,238 @@ async fn a_modern_request_is_not_sent_an_elicitation_request() {
     );
     assert_eq!(all.len(), 1, "{all:?}");
 }
+
+// Progress while a tool works. The opt-in is a `progressToken` on the call;
+// without a usable one the single response line is all there is.
+
+fn tool_call_line(
+    id: u64,
+    tool: &str,
+    args: serde_json::Value,
+    meta: Option<serde_json::Value>,
+) -> String {
+    let mut params = serde_json::json!({"name": tool, "arguments": args});
+    if let Some(meta) = meta {
+        params["_meta"] = meta;
+    }
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+        .to_string()
+}
+
+fn is_progress(frame: &serde_json::Value) -> bool {
+    frame["method"] == "notifications/progress"
+}
+
+/// The frames of a run launched over the pipe, with the run stopped after so no
+/// test leaves a process for its one-minute TTL.
+fn run_over_pipe(name: &str, meta: Option<serde_json::Value>) -> Vec<serde_json::Value> {
+    let h = Harness::stubbed(RUN_STUB);
+    let args = serde_json::json!({"name": name, "target": "my-vm:5432", "ttl_minutes": 1});
+    let line = tool_call_line(1, "gtunnel_run_tunnel", args, meta);
+    let (stdout, stderr, ok) = h.run_mcp_pipe(&format!("{line}\n"));
+    assert!(ok, "stderr: {stderr}");
+    let out = frames(&stdout);
+    let (_, stderr, ok) = h.run_text(&["stop", name]);
+    assert!(ok, "stderr: {stderr}");
+    out
+}
+
+#[test]
+fn run_tunnel_reports_progress_before_its_result() {
+    let out = run_over_pipe("prog", Some(serde_json::json!({"progressToken": "p1"})));
+    assert_eq!(out.len(), 3, "{out:?}");
+    let (last, pushes) = out.split_last().expect("frames");
+    assert_eq!(last["id"], 1, "the response comes last: {out:?}");
+    assert_ne!(last["result"]["isError"], true, "{last}");
+    let climb: Vec<_> = pushes
+        .iter()
+        .map(|f| f["params"]["progress"].clone())
+        .collect();
+    assert_eq!(climb, vec![serde_json::json!(1), serde_json::json!(2)]);
+    for f in pushes {
+        assert!(is_progress(f), "{f}");
+        assert_eq!(f["params"]["progressToken"], "p1");
+        assert_eq!(f["params"]["total"], 2);
+        assert!(f.get("id").is_none(), "{f}");
+        assert_valid_in("2025-11-25", "ProgressNotification", f);
+        assert_valid_in("2025-06-18", "ProgressNotification", f);
+    }
+    // The pipe never initialised, so no version is known and `message` is
+    // left out; the stage names are asserted on a negotiated session below
+    assert!(pushes.iter().all(|f| f["params"].get("message").is_none()));
+}
+
+#[test]
+fn a_call_without_a_token_sends_only_its_result() {
+    let out = run_over_pipe("notoken", None);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["id"], 1);
+}
+
+#[test]
+fn a_null_token_is_ignored() {
+    let out = run_over_pipe("nulltok", Some(serde_json::json!({"progressToken": null})));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["id"], 1);
+}
+
+#[test]
+fn an_object_token_is_ignored() {
+    let out = run_over_pipe("objtok", Some(serde_json::json!({"progressToken": {}})));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_ne!(out[0]["result"]["isError"], true, "{out:?}");
+}
+
+#[test]
+fn a_modern_call_gets_progress_that_validates_in_its_revision() {
+    let meta = serde_json::json!({
+        "progressToken": 3,
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let out = run_over_pipe("modprog", Some(meta));
+    assert_eq!(out.len(), 3, "{out:?}");
+    for f in &out[..2] {
+        assert!(is_progress(f), "{f}");
+        assert_eq!(f["params"]["progressToken"], 3);
+        assert!(f["params"]["message"].is_string(), "{f}");
+        assert_valid_in("2026-07-28", "ProgressNotification", f);
+    }
+    assert_eq!(out[2]["id"], 1);
+}
+
+#[test]
+fn a_2024_session_is_sent_progress_without_a_message() {
+    let h = Harness::stubbed(RUN_STUB);
+    let mut s = McpSession::start(&h, "2024-11-05", serde_json::json!({}), &[]);
+    let args = serde_json::json!({"name": "old", "target": "my-vm:5432", "ttl_minutes": 1});
+    s.send(
+        serde_json::from_str(&tool_call_line(
+            9,
+            "gtunnel_run_tunnel",
+            args,
+            Some(serde_json::json!({"progressToken": "p"})),
+        ))
+        .unwrap(),
+    );
+    let mut pushes = Vec::new();
+    loop {
+        let f = s.next(SOON).expect("a frame");
+        if is_progress(&f) {
+            pushes.push(f);
+        } else {
+            assert_eq!(f["id"], 9, "{f}");
+            break;
+        }
+    }
+    assert_eq!(pushes.len(), 2);
+    for f in &pushes {
+        assert!(f["params"].get("message").is_none(), "{f}");
+    }
+    assert!(s.close().status.success());
+    let (_, stderr, ok) = h.run_text(&["stop", "old"]);
+    assert!(ok, "stderr: {stderr}");
+}
+
+/// A relay whose GCP side answers every call a private expose makes, so the
+/// whole of `expose_tunnel` runs: a catch-all mock per verb, shaped like
+/// `src/expose/routes.rs`'s own.
+async fn mount_a_working_relay(gcp: &MockServer) {
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, ResponseTemplate};
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    let done = serde_json::json!({"name": "op-1", "status": "DONE"});
+    for (verb, re, body) in [
+        (
+            "GET",
+            r".*/urlMaps/.*",
+            serde_json::json!({
+                "name": "m", "fingerprint": "fp", "hostRules": [], "pathMatchers": [],
+                "defaultService": "projects/p/global/backendServices/d"
+            }),
+        ),
+        (
+            "GET",
+            r".*/instanceGroups/.*",
+            serde_json::json!({"name": "ig", "fingerprint": "fp", "namedPorts": []}),
+        ),
+        (
+            "GET",
+            r".*/addresses/.*",
+            serde_json::json!({"name": "ip", "address": "203.0.113.7"}),
+        ),
+        ("GET", r".*/rrsets.*", serde_json::json!({"rrsets": []})),
+    ] {
+        Mock::given(method(verb))
+            .and(path_regex(re))
+            .respond_with(ok(body))
+            .mount(gcp)
+            .await;
+    }
+    for verb in ["POST", "PUT", "PATCH"] {
+        Mock::given(method(verb))
+            .respond_with(ok(done.clone()))
+            .mount(gcp)
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expose_reports_each_stage() {
+    let gcp = MockServer::start().await;
+    mount_a_working_relay(&gcp).await;
+    let h = Harness::build(
+        &[("gcloud", common::LOGGED_IN_STUB), SERVICE_MANAGER],
+        RELAY_CONFIG,
+        Some(TUNNELS),
+    )
+    .with_env("GTUNNEL_NO_DISCOVERY", "1")
+    .with_gcp(&gcp);
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), &[]);
+    s.send(
+        serde_json::from_str(&tool_call_line(
+            EXPOSE_CALL_ID,
+            "gtunnel_expose_tunnel",
+            serde_json::json!({"name": "web", "target": "3000"}),
+            Some(serde_json::json!({"progressToken": 9})),
+        ))
+        .unwrap(),
+    );
+    let mut pushes = Vec::new();
+    let response = loop {
+        let f = s.next(SOON).expect("a frame");
+        if is_progress(&f) {
+            pushes.push(f);
+        } else {
+            break f;
+        }
+    };
+    assert_eq!(response["id"], EXPOSE_CALL_ID, "{response}");
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let steps: Vec<(i64, &str)> = pushes
+        .iter()
+        .map(|f| {
+            (
+                f["params"]["progress"].as_i64().unwrap(),
+                f["params"]["message"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            (1, "reserving the address"),
+            (2, "adding the route"),
+            (3, "installing the service"),
+            (4, "checking the certificate"),
+        ]
+    );
+    for f in &pushes {
+        assert_eq!(f["params"]["progressToken"], 9);
+        assert_eq!(f["params"]["total"], 4);
+        assert_valid_in("2025-11-25", "ProgressNotification", f);
+    }
+    // Nothing follows the response
+    assert!(s.next(Duration::from_millis(300)).is_none());
+    assert!(s.close().status.success());
+}

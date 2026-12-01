@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 
 use super::confirm;
+use super::progress::Progress;
 use super::protocol::{
     modern_version, JsonRpcError, ResourceContent, ResourceDefinition, ResourceReadResult,
     ResourceTemplate, ToolAnnotations, ToolCallResult, ToolDefinition, INTERNAL_ERROR,
@@ -11,7 +12,7 @@ use crate::commands::access::{
     add_tunnel, declared_health, delete_tunnel, health_word, list_rows_json, probe_local,
     restart_tunnel, start_tunnel, stop_by_name, stopped_failure, AddRequest, Stopped,
 };
-use crate::commands::expose::{expose_tunnel, ExposeRequest, Exposed};
+use crate::commands::expose::{expose_tunnel_with, ExposeRequest, Exposed};
 use crate::commands::relocate::{move_tunnel, rename_tunnel};
 use crate::commands::{find_tunnel, resolve};
 use crate::config::load_config;
@@ -930,10 +931,13 @@ pub async fn execute_tool(
                 Ok(r) => r,
                 Err(fail) => return Ok(fail),
             };
-            Ok(match super::run::launch(&acct.name, &req).await {
-                Ok(started) => ToolCallResult::json(&started, started.clone()),
-                Err(e) => ToolCallResult::failure(&e),
-            })
+            let progress = Progress::from_request(session, call, 2);
+            Ok(
+                match super::run::launch(&acct.name, &req, &|m| progress.step(m)).await {
+                    Ok(started) => ToolCallResult::json(&started, started.clone()),
+                    Err(e) => ToolCallResult::failure(&e),
+                },
+            )
         }
         "gtunnel_delete_tunnel" => {
             let tunnel_name = get_str("name")
@@ -994,17 +998,23 @@ pub async fn execute_tool(
             }
             // `start_tunnel`, not `cmd_start`: the core and the start both stay
             // off stdout, which belongs to the protocol frames
-            Ok(match expose_tunnel(account, &req).await {
-                Ok(exposed) => {
-                    let started = if get_bool("start") {
-                        Some(start_tunnel(account, &exposed.name).await.map(|_| ()))
-                    } else {
-                        None
-                    };
-                    expose_result(&exposed, started)
-                }
-                Err(e) => ToolCallResult::failure(&e),
-            })
+            // The fifth step exists only when this tool is the one to start it
+            let start = get_bool("start");
+            let progress = Progress::from_request(session, call, if start { 5 } else { 4 });
+            Ok(
+                match expose_tunnel_with(account, &req, &|m| progress.step(m)).await {
+                    Ok(exposed) => {
+                        let started = if start {
+                            progress.step("starting");
+                            Some(start_tunnel(account, &exposed.name).await.map(|_| ()))
+                        } else {
+                            None
+                        };
+                        expose_result(&exposed, started)
+                    }
+                    Err(e) => ToolCallResult::failure(&e),
+                },
+            )
         }
         "gtunnel_list_accounts" => {
             let config = match load_config() {

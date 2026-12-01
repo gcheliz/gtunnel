@@ -332,6 +332,17 @@ pub struct Exposed {
 /// Everything `expose` does except print and start, so a caller that owns
 /// stdout (the MCP server) can reuse it without corrupting a frame.
 pub async fn expose_tunnel(account: Option<&str>, req: &ExposeRequest<'_>) -> Result<Exposed> {
+    expose_tunnel_with(account, req, &|_| {}).await
+}
+
+/// [`expose_tunnel`] telling `step` before each stage that takes a network
+/// round trip. Nothing is reported for the checks that precede them, so a
+/// request refused up front has produced no progress to retract.
+pub async fn expose_tunnel_with(
+    account: Option<&str>,
+    req: &ExposeRequest<'_>,
+    step: &(dyn Fn(&str) + Sync),
+) -> Result<Exposed> {
     let name = req.name;
     validate_tunnel_name(name)?;
     let (config, acct) = resolve(account)?;
@@ -347,6 +358,7 @@ pub async fn expose_tunnel(account: Option<&str>, req: &ExposeRequest<'_>) -> Re
     crate::tunnel::normalize_local_target(req.target)?;
 
     let client = GcpClient::for_account(&acct);
+    step("reserving the address");
     let tunnel = reserve_then_route(
         name,
         &acct.name,
@@ -355,15 +367,20 @@ pub async fn expose_tunnel(account: Option<&str>, req: &ExposeRequest<'_>) -> Re
         req.private,
         |tunnel| {
             let (client, acct, expose) = (&client, &acct, &expose);
-            async move { routes::add_route(client, acct, expose, &tunnel).await }
+            async move {
+                step("adding the route");
+                routes::add_route(client, acct, expose, &tunnel).await
+            }
         },
     )
     .await?;
     let spec = daemon::service_spec(&config, &tunnel)?;
+    step("installing the service");
     daemon::install(&spec).await?;
 
     // A certificate that is still provisioning is the usual reason the first
     // request fails, so say so instead of letting the browser explain it
+    step("checking the certificate");
     let names = Names::new(&acct.name);
     let certificate_state =
         certmanager::certificate_state(&client, &acct.project, &names.certificate(&domain.domain))
