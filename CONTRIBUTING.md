@@ -54,6 +54,12 @@ you push and you will not be surprised:
 All checks must be green and the branch must be up to date with `main` before a
 pull request can merge. Enable auto-merge and GitHub will do it for you when they pass.
 
+A `mutants-diff` job also mutates the lines a pull request changes and lists the mutants
+the tests did not catch in its summary. It is not required to merge; a missed mutant usually
+means a missing assertion. To reproduce it, install cargo-nextest as above and
+`cargo install cargo-mutants --locked --version 27.1.0`, then run `git diff origin/main...HEAD > pr.diff && cargo mutants --in-diff
+pr.diff`.
+
 `rustfmt.toml` pins `style_edition = "2021"` on purpose: the 2024 style would reflow two
 dozen files, and that belongs in a formatting-only change of its own, not riding along with
 your fix.

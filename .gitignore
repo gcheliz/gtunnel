@@ -5,4 +5,7 @@
 # Local gate and PR-draft output, never committed
 gate.log
 PR_BODY.md
+# cargo-mutants output and the diff CONTRIBUTING.md feeds it
+/mutants.out*/
+/pr.diff
 .DS_Store

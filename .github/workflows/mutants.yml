@@ -1,0 +1,119 @@
+name: Mutants
+
+# Mutation testing reports which changed lines the tests would not notice
+# breaking. It reports; it does not gate:
+# - It lives in its own file, not in ci.yml, so release.yml (which calls ci.yml)
+#   never waits on it, and no mutants-* context is a required check on main.
+#   A red result here is a list of missing assertions, not a broken build.
+# - It runs on `pull_request`, never `pull_request_target`. A fork gets a
+#   read-only token and no secrets, and this job needs neither; the target
+#   variant would run the fork's code with the base repository's token.
+on:
+  pull_request:
+
+# Nothing here publishes or comments
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  mutants-diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # The diff needs the merge base with the target branch, which a shallow
+      # clone does not have
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      # Restore only: the tree is mutated in place, and a mutated build must
+      # never seed a cache
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants
+          save-if: false
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked --version 27.1.0
+      # The same pinned release and checksum as ci.yml
+      - name: Install cargo-nextest
+        run: |
+          set -euo pipefail
+          version=0.9.152
+          target=x86_64-unknown-linux-gnu
+          sha=d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+          tarball="$RUNNER_TEMP/cargo-nextest-$version-$target.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-$target.tar.gz"
+          echo "$sha  $tarball" | shasum -a 256 -c -
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$tarball" -C "$bin" cargo-nextest
+          "$bin/cargo-nextest" nextest --version
+      # HEAD is the pull request merged into its base, so the three-dot diff
+      # against the base is exactly what the pull request changes
+      - name: Diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff "origin/${BASE_REF}...HEAD" > "$RUNNER_TEMP/pr.diff"
+      # In place: the runner is thrown away, so copying the tree buys nothing.
+      # The exit code goes to the summary, which tells survivors (2) and
+      # timeouts (3) apart from a run that never tested a mutant (1, 4).
+      - name: Mutate
+        id: mutate
+        run: |
+          status=0
+          cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --in-place --no-shuffle --timeout 120 || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Summary
+        if: always()
+        env:
+          STATUS: ${{ steps.mutate.outputs.status }}
+        run: |
+          python3 -I - >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, os, pathlib
+          out = pathlib.Path("mutants.out")
+          status = os.environ.get("STATUS", "")
+          meaning = {
+              "0": "every mutant was caught",
+              "1": "cargo-mutants stopped before testing: bad arguments or an unreadable diff",
+              "2": "mutants survived: the tests do not notice these changes",
+              "3": "mutants timed out: probably an infinite loop the tests do not bound",
+              "4": "BROKEN RUN: the unmutated tree fails its tests, so no mutant was tested",
+          }.get(status, "the run did not finish")
+          outcomes = out / "outcomes.json"
+          if status == "0" and not outcomes.exists():
+              meaning = "nothing to mutate: the diff changes no Rust code"
+          print("## Mutants\n")
+          print(f"Exit {status or 'none'}: {meaning}")
+          if outcomes.exists():
+              print()
+              data = json.loads(outcomes.read_text())
+              for key in ("caught", "missed", "timeout", "unviable"):
+                  print(f"- {key}: {data.get(key, 0)}")
+              missed = out / "missed.txt"
+              if missed.exists() and missed.read_text().strip():
+                  print("\nMissed:\n\n```text")
+                  print(missed.read_text().rstrip())
+                  print("```")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-out
+          path: mutants.out
+          retention-days: 14
+          if-no-files-found: ignore
