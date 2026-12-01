@@ -521,3 +521,164 @@ fn only_a_rich_bus_step_is_asked_to_carry_an_icon_and_replace_a_banner() {
         Some("dev/db")
     );
 }
+
+mod routing {
+    use super::super::spool;
+    use super::super::{
+        handoff_wanted, route, shown, style, tick_in, Notification, Options, Route, Severity,
+    };
+    use super::Step;
+    use crate::config::{NotifyBackend, NotifyStyle};
+
+    fn terminal() -> Options {
+        Options {
+            backend: NotifyBackend::Terminal,
+            ..Options::default()
+        }
+    }
+
+    fn down() -> Notification {
+        Notification::new(Severity::Failure, "demo/db stopped")
+    }
+
+    #[test]
+    fn notifications_off_route_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        spool::beat(dir.path(), 100).unwrap();
+        let r = route(&down(), false, &terminal(), false, Some(dir.path()), 101);
+        assert!(matches!(r, Route::Off), "{r:?}");
+        assert!(spool::take_all(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_tui_takes_the_notification_into_its_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        spool::beat(dir.path(), 100).unwrap();
+        let r = route(&down(), true, &terminal(), false, Some(dir.path()), 101);
+        assert!(matches!(r, Route::Spooled), "{r:?}");
+        let taken = spool::take_all(dir.path());
+        assert_eq!(taken.len(), 1, "{taken:?}");
+        assert_eq!(taken[0].body, "demo/db stopped");
+    }
+
+    // A notification spooled for a TUI that has gone is never shown
+    #[test]
+    fn a_stale_tui_heartbeat_sends_it_down_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        spool::beat(dir.path(), 100).unwrap();
+        let now = 100 + spool::FRESH_SECS + 1;
+        assert!(!spool::tui_fresh(dir.path(), now));
+        match route(&down(), true, &terminal(), false, Some(dir.path()), now) {
+            Route::Chain(steps) => {
+                assert!(matches!(steps[0], Step::Terminal { .. }), "{steps:?}")
+            }
+            other => panic!("not a chain: {other:?}"),
+        }
+        assert!(spool::take_all(dir.path()).is_empty(), "nothing spooled");
+    }
+
+    #[test]
+    fn the_tui_itself_never_spools_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        spool::beat(dir.path(), 100).unwrap();
+        let r = route(&down(), true, &terminal(), true, Some(dir.path()), 101);
+        assert!(matches!(r, Route::Chain(_)), "{r:?}");
+        assert!(spool::take_all(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn the_desktop_backend_never_spools() {
+        let dir = tempfile::tempdir().unwrap();
+        spool::beat(dir.path(), 100).unwrap();
+        let r = route(
+            &down(),
+            true,
+            &Options::default(),
+            false,
+            Some(dir.path()),
+            101,
+        );
+        assert!(matches!(r, Route::Chain(_)), "{r:?}");
+        assert!(spool::take_all(dir.path()).is_empty());
+    }
+
+    fn spool_two(dir: &std::path::Path) {
+        spool::write(dir, &Notification::new(Severity::Failure, "first"), 100).unwrap();
+        spool::write(dir, &Notification::new(Severity::Recovered, "second"), 101).unwrap();
+    }
+
+    #[test]
+    fn a_tick_shows_each_spooled_entry_with_its_styled_title() {
+        let dir = tempfile::tempdir().unwrap();
+        spool_two(dir.path());
+        let seen = std::cell::RefCell::new(Vec::new());
+        let failed = tick_in(dir.path(), &|| NotifyStyle::Rich, 102, &|title, body| {
+            seen.borrow_mut()
+                .push((title.to_string(), body.to_string()));
+            Ok(())
+        });
+        assert!(failed.is_empty(), "{failed:?}");
+        let seen = seen.into_inner();
+        assert_eq!(
+            seen.iter().map(|(_, b)| b.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(
+            seen[0].0,
+            style::title(&style::of(Severity::Failure), "gtunnel")
+        );
+        assert!(spool::tui_fresh(dir.path(), 102), "the tick beats");
+        assert!(spool::take_all(dir.path()).is_empty(), "the tick drains");
+    }
+
+    #[test]
+    fn an_empty_tick_beats_and_never_asks_the_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = std::cell::Cell::new(false);
+        let failed = tick_in(
+            dir.path(),
+            &|| {
+                asked.set(true);
+                NotifyStyle::Plain
+            },
+            102,
+            &|_, _| Ok(()),
+        );
+        assert!(failed.is_empty());
+        assert!(!asked.get(), "the settings were read for nothing");
+        assert!(spool::tui_fresh(dir.path(), 102));
+    }
+
+    #[test]
+    fn a_tick_hands_back_what_the_terminal_could_not_show() {
+        let dir = tempfile::tempdir().unwrap();
+        spool_two(dir.path());
+        let failed = tick_in(dir.path(), &|| NotifyStyle::Plain, 102, &|_, _| {
+            Err("not a terminal".to_string())
+        });
+        assert_eq!(
+            failed.iter().map(|n| n.body.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+
+    #[test]
+    fn handoff_needs_the_terminal_backend_and_a_terminal_that_speaks_it() {
+        let kitty = |name: &str| (name == "KITTY_WINDOW_ID").then(|| "1".to_string());
+        let plain = |name: &str| (name == "TERM").then(|| "xterm".to_string());
+        assert!(handoff_wanted(true, NotifyBackend::Terminal, &kitty));
+        assert!(!handoff_wanted(true, NotifyBackend::Auto, &kitty));
+        assert!(!handoff_wanted(false, NotifyBackend::Terminal, &kitty));
+        assert!(!handoff_wanted(true, NotifyBackend::Terminal, &plain));
+    }
+
+    #[test]
+    fn plain_shows_the_bare_title_and_rich_the_glyph() {
+        let n = down();
+        assert_eq!(shown(&n, NotifyStyle::Plain).0, "gtunnel");
+        assert_eq!(
+            shown(&n, NotifyStyle::Rich).0,
+            style::title(&style::of(n.severity), "gtunnel")
+        );
+    }
+}

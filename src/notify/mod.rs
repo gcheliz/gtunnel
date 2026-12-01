@@ -84,26 +84,60 @@ impl Notification {
 // otherwise land on the desktop of whoever ran `cargo test`.
 pub fn notify(n: &Notification) {
     let settings = crate::settings::current();
-    if !settings.notifications {
-        return;
-    }
     let how = Options {
         style: settings.notification_style,
         osascript: settings.notification_osascript,
         backend: settings.notification_backend,
     };
-    // A process with no terminal hands the notification to a TUI that is open
-    // and beating, which shows it by escape sequence; this process is the TUI
-    // when the terminal is its own, and then the terminal step is what runs
-    if how.backend == crate::config::NotifyBackend::Terminal
-        && !terminal::is_open()
-        && let Some(dir) = state_dir()
-        && spool::tui_fresh(&dir, now_secs())
-        && spool::write(&dir, n, now_secs()).is_ok()
-    {
-        return;
+    let dir = state_dir();
+    let route = route(
+        n,
+        settings.notifications,
+        &how,
+        terminal::is_open(),
+        dir.as_deref(),
+        now_secs(),
+    );
+    if let Route::Chain(steps) = route {
+        dispatch::PENDING.track(dispatch::spawn_chain(steps));
     }
-    dispatch::PENDING.track(dispatch::spawn_chain(steps_for(n, &how)));
+}
+
+/// Where a notification goes
+#[derive(Debug)]
+enum Route {
+    /// Notifications are off
+    Off,
+    /// Left in the spool for the TUI that is open and beating
+    Spooled,
+    /// Tried notifier by notifier, first to last
+    Chain(Vec<backend::Step>),
+}
+
+/// Decides where `n` goes. A process with no terminal hands the notification
+/// to a TUI that is open and beating, which shows it by escape sequence; this
+/// process is the TUI when the terminal is its own (`terminal_open`), and then
+/// the terminal step is what runs. A spool that cannot be written is the chain.
+fn route(
+    n: &Notification,
+    enabled: bool,
+    how: &Options,
+    terminal_open: bool,
+    dir: Option<&std::path::Path>,
+    now: u64,
+) -> Route {
+    if !enabled {
+        return Route::Off;
+    }
+    if how.backend == crate::config::NotifyBackend::Terminal
+        && !terminal_open
+        && let Some(dir) = dir
+        && spool::tui_fresh(dir, now)
+        && spool::write(dir, n, now).is_ok()
+    {
+        return Route::Spooled;
+    }
+    Route::Chain(steps_for(n, how))
 }
 
 fn state_dir() -> Option<std::path::PathBuf> {
@@ -151,9 +185,19 @@ fn deliver_stale_spool() {
 /// to the next one, and a TUI that is not asked pays nothing per tick.
 pub fn terminal_handoff_wanted() -> bool {
     let settings = crate::settings::current();
-    settings.notifications
-        && settings.notification_backend == crate::config::NotifyBackend::Terminal
-        && terminal::detect(&|name| std::env::var(name).ok()).is_some()
+    handoff_wanted(
+        settings.notifications,
+        settings.notification_backend,
+        &|name| std::env::var(name).ok(),
+    )
+}
+
+fn handoff_wanted(
+    enabled: bool,
+    backend: crate::config::NotifyBackend,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    enabled && backend == crate::config::NotifyBackend::Terminal && terminal::detect(env).is_some()
 }
 
 /// What such a TUI does on each tick: says it is here, and shows what a
@@ -162,26 +206,46 @@ pub fn terminal_tick() {
     let Some(dir) = state_dir() else {
         return;
     };
-    let _ = spool::beat(&dir, now_secs());
-    let entries = spool::take_all(&dir);
-    if entries.is_empty() {
-        return;
+    // The settings are a file read, so a tick with nothing to show skips them
+    let settings = std::cell::OnceCell::new();
+    let settings = || settings.get_or_init(crate::settings::current);
+    let failed = tick_in(
+        &dir,
+        &|| settings().notification_style,
+        now_secs(),
+        &|title, body| terminal::deliver(title, body),
+    );
+    // A failed step here is a terminal that stopped being one; the entry is
+    // already taken, so it is the desktop's now
+    for n in failed {
+        let how = Options {
+            style: settings().notification_style,
+            osascript: settings().notification_osascript,
+            backend: crate::config::NotifyBackend::Auto,
+        };
+        dispatch::PENDING.track(dispatch::spawn_chain(steps_for(&n, &how)));
     }
-    let settings = crate::settings::current();
-    for entry in entries {
+}
+
+/// Beats, drains the spool and shows each entry through `deliver`, in the
+/// style `style` reads, which is asked only when there is an entry. Returns
+/// the notifications `deliver` could not show, oldest first.
+fn tick_in(
+    dir: &std::path::Path,
+    style: &dyn Fn() -> crate::config::NotifyStyle,
+    now: u64,
+    deliver: &dyn Fn(&str, &str) -> Result<(), String>,
+) -> Vec<Notification> {
+    let _ = spool::beat(dir, now);
+    let mut failed = Vec::new();
+    for entry in spool::take_all(dir) {
         let n = entry.into_notification();
-        let (title, body) = shown(&n, settings.notification_style);
-        // A failed step here is a terminal that stopped being one; the entry
-        // is already taken, so it is the desktop's now
-        if terminal::deliver(&title, &body).is_err() {
-            let how = Options {
-                style: settings.notification_style,
-                osascript: settings.notification_osascript,
-                backend: crate::config::NotifyBackend::Auto,
-            };
-            dispatch::PENDING.track(dispatch::spawn_chain(steps_for(&n, &how)));
+        let (title, body) = shown(&n, style());
+        if deliver(&title, &body).is_err() {
+            failed.push(n);
         }
     }
+    failed
 }
 
 /// The title and the words a notification is shown with
