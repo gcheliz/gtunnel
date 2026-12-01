@@ -44,6 +44,8 @@ clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
 zbus = { version = "6.2", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
+# Paused time, so a test of a five-minute wait takes no time at all
+tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
 tempfile = "3"
 jsonschema = "0.63.1"

@@ -292,6 +292,12 @@ pub async fn probe_access_port(
 /// that cannot reach it cannot run any tunnel.
 pub const IAP_ENDPOINT: &str = "tunnel.cloudproxy.app:443";
 
+/// How long the network gate waits for IAP before calling the network down.
+/// Short, because a watchdog pass runs every thirty seconds and an offline
+/// machine would otherwise spend the whole interval waiting on it; the
+/// supervisor's outage wait asks the same gate with the same bound.
+pub const GATE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Whether this machine can reach IAP at all, asked once per watchdog pass
 /// before any tunnel is judged.
 ///
@@ -302,6 +308,13 @@ pub const IAP_ENDPOINT: &str = "tunnel.cloudproxy.app:443";
 /// portal or a failing TLS handshake still connects, so the gate calls that
 /// reachable and the tunnels are judged as usual.
 pub async fn network_reachable(timeout: Duration) -> bool {
+    // A test of the real binary dials a listener of its own, never Google; a
+    // release build has no such name in it, for the reason
+    // `Endpoints::from_env` gives
+    #[cfg(debug_assertions)]
+    if let Ok(addr) = std::env::var("GTUNNEL_TEST_IAP_ENDPOINT") {
+        return reachable(&addr, timeout).await;
+    }
     reachable(IAP_ENDPOINT, timeout).await
 }
 

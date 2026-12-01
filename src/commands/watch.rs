@@ -467,11 +467,6 @@ fn hold_decision(
     false
 }
 
-/// How long the network gate waits for IAP before calling the network down.
-/// Short, because a pass runs every thirty seconds and an offline machine
-/// would otherwise spend the whole interval waiting on it.
-const NETWORK_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
 /// How long a pass waits for another one to finish before skipping the round.
 /// A pass is seconds long and runs every thirty, so a held lock is a pass in
 /// progress, not one worth queueing behind.
@@ -548,7 +543,7 @@ pub async fn one_pass(verbose: bool) -> Result<()> {
     let live: Vec<String> = watched.iter().map(|t| key(t)).collect();
 
     // Asked once, before any tunnel: offline, every probe fails together
-    let mut network_up = watched.is_empty() || probe::network_reachable(NETWORK_GATE_TIMEOUT).await;
+    let mut network_up = watched.is_empty() || probe::network_reachable(probe::GATE_TIMEOUT).await;
     if verbose && !network_up {
         println!("the network is unreachable: no tunnel is judged this pass");
     }

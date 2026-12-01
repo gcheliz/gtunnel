@@ -122,6 +122,93 @@ fn read_i32(buf: &[u8], at: usize) -> Option<i32> {
     Some(i32::from_ne_bytes(buf.get(at..at + 4)?.try_into().ok()?))
 }
 
+use std::future::Future;
+use std::time::Duration;
+use tokio::sync::mpsc::Receiver;
+use tokio::time::{sleep, sleep_until, Instant};
+
+/// How long the routing socket must be quiet before the gate is asked: a
+/// Wi-Fi join is a burst of link, address and route messages, and one check
+/// is all it is worth.
+pub const SETTLE: Duration = Duration::from_secs(2);
+
+/// The longest a settle lasts from its first message, so a socket that never
+/// goes quiet (a flapping link) still gets its gate checks.
+pub const SETTLE_MAX: Duration = Duration::from_secs(10);
+
+/// The most a supervisor waits after a passing gate. Every supervisor on the
+/// machine sees the same message at the same instant, so each draws its own
+/// share of this and they do not start gcloud together.
+pub const CHANGE_SPREAD: Duration = Duration::from_secs(5);
+
+/// How an outage wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitEnd {
+    /// The whole wait ran, as it always did.
+    Elapsed,
+    /// The network changed and the gate passed, so the wait ended early.
+    NetworkBack,
+}
+
+/// Wait `after`, unless the network changes and IAP answers first.
+///
+/// `events` yields one `()` per batch of relevant routing messages; `None`, or
+/// a channel that closes, is the plain wait. A change is settled (see
+/// [`SETTLE`]), then `gate` is asked once. A pass waits a draw of
+/// [`CHANGE_SPREAD`] (`unit` in `[0, 1]`), never past the original deadline,
+/// and returns [`WaitEnd::NetworkBack`]; a failure calls `on_unreachable` and
+/// keeps the deadline, so only another change can end the wait early.
+pub async fn outage_wait<G, F>(
+    after: Duration,
+    mut events: Option<&mut Receiver<()>>,
+    mut gate: G,
+    unit: f64,
+    mut on_unreachable: impl FnMut(),
+) -> WaitEnd
+where
+    G: FnMut() -> F,
+    F: Future<Output = bool>,
+{
+    let deadline = Instant::now() + after;
+    loop {
+        let Some(rx) = events.as_deref_mut() else {
+            sleep_until(deadline).await;
+            return WaitEnd::Elapsed;
+        };
+        tokio::select! {
+            () = sleep_until(deadline) => return WaitEnd::Elapsed,
+            got = rx.recv() => if got.is_none() {
+                events = None;
+                continue;
+            },
+        }
+        let cap = Instant::now() + SETTLE_MAX;
+        let mut quiet = Instant::now() + SETTLE;
+        while let Some(rx) = events.as_deref_mut() {
+            tokio::select! {
+                () = sleep_until(quiet.min(cap)) => break,
+                got = rx.recv() => match got {
+                    Some(()) => quiet = Instant::now() + SETTLE,
+                    // The change was seen; the gate still decides it
+                    None => events = None,
+                },
+            }
+        }
+        if events.is_none() {
+            sleep_until(quiet.min(cap)).await;
+        }
+        if Instant::now() >= deadline {
+            return WaitEnd::Elapsed;
+        }
+        if gate().await {
+            let left = deadline.saturating_duration_since(Instant::now());
+            sleep(crate::daemon::backoff::spread_at(CHANGE_SPREAD, unit).min(left)).await;
+            return WaitEnd::NetworkBack;
+        }
+        on_unreachable();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::darwin::{
@@ -233,6 +320,161 @@ mod tests {
         buf.extend(netlink_msg(netlink::RTM_DELLINK, 0, 0));
         assert!(netlink_relevant(&buf));
         assert!(!netlink_relevant(&buf[..buf.len() - 1]));
+    }
+
+    // ---- outage_wait ----
+
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use tokio::sync::mpsc::{channel, Sender};
+    use tokio::time::Instant;
+
+    const S: fn(u64) -> Duration = Duration::from_secs;
+
+    /// A gate that answers `pass` and records when it was asked
+    fn gate(
+        pass: bool,
+    ) -> (
+        Rc<RefCell<Vec<Instant>>>,
+        impl FnMut() -> std::future::Ready<bool>,
+    ) {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let seen = calls.clone();
+        (calls, move || {
+            seen.borrow_mut().push(Instant::now());
+            std::future::ready(pass)
+        })
+    }
+
+    /// Send one change at each offset from now, then keep or drop the sender
+    fn send_at(tx: Sender<()>, offsets: Vec<Duration>, then_drop: bool) {
+        let start = Instant::now();
+        tokio::spawn(async move {
+            for at in offsets {
+                tokio::time::sleep_until(start + at).await;
+                let _ = tx.try_send(());
+            }
+            if !then_drop {
+                std::future::pending::<()>().await;
+            }
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_with_no_change_runs_to_its_end() {
+        let (_tx, mut rx) = channel(1);
+        let (calls, g) = gate(true);
+        let t = Instant::now();
+        let end = outage_wait(S(300), Some(&mut rx), g, 0.5, || {}).await;
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(t.elapsed(), S(300));
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_watcher_is_the_plain_wait() {
+        let (_, g) = gate(true);
+        let t = Instant::now();
+        assert_eq!(
+            outage_wait(S(40), None, g, 0.5, || {}).await,
+            WaitEnd::Elapsed
+        );
+        assert_eq!(t.elapsed(), S(40));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_with_iap_reachable_ends_after_settle_and_spread() {
+        let (tx, mut rx) = channel(1);
+        send_at(tx, vec![S(10)], false);
+        let (calls, g) = gate(true);
+        let t = Instant::now();
+        let end = outage_wait(S(300), Some(&mut rx), g, 0.5, || {}).await;
+        assert_eq!(end, WaitEnd::NetworkBack);
+        assert_eq!(t.elapsed(), S(10) + SETTLE + CHANGE_SPREAD / 2);
+        assert_eq!(t.elapsed(), Duration::from_millis(14_500));
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_while_iap_is_unreachable_keeps_the_deadline() {
+        let (tx, mut rx) = channel(1);
+        send_at(tx, vec![S(10)], false);
+        let (calls, g) = gate(false);
+        let unreachable = Cell::new(0);
+        let t = Instant::now();
+        let end = outage_wait(S(300), Some(&mut rx), g, 0.5, || {
+            unreachable.set(unreachable.get() + 1);
+        })
+        .await;
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(t.elapsed(), S(300));
+        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(unreachable.get(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_changes_is_checked_once() {
+        let (tx, mut rx) = channel(1);
+        let burst = (0..5)
+            .map(|i| S(10) + Duration::from_millis(100 * i))
+            .collect();
+        send_at(tx, burst, false);
+        let (calls, g) = gate(false);
+        let t = Instant::now();
+        outage_wait(S(300), Some(&mut rx), g, 0.5, || {}).await;
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 1, "one check per burst");
+        assert_eq!(calls[0] - t, Duration::from_millis(10_400) + SETTLE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settling_never_outlasts_its_cap() {
+        let (tx, mut rx) = channel(1);
+        send_at(tx, (10..70).map(S).collect(), false);
+        let (calls, g) = gate(false);
+        let t = Instant::now();
+        outage_wait(S(300), Some(&mut rx), g, 0.5, || {}).await;
+        assert_eq!(calls.borrow()[0] - t, S(10) + SETTLE_MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_spread_never_runs_past_the_original_deadline() {
+        let (tx, mut rx) = channel(1);
+        send_at(tx, vec![Duration::ZERO], false);
+        let (_, g) = gate(true);
+        let t = Instant::now();
+        let end = outage_wait(S(3), Some(&mut rx), g, 1.0, || {}).await;
+        assert_eq!(end, WaitEnd::NetworkBack);
+        assert!(t.elapsed() <= S(3), "ran to {:?}", t.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watcher_that_closes_falls_back_to_the_plain_wait() {
+        let (tx, mut rx) = channel(1);
+        tokio::spawn(async move {
+            tokio::time::sleep(S(5)).await;
+            drop(tx);
+        });
+        let (calls, g) = gate(true);
+        let t = Instant::now();
+        let end = outage_wait(S(60), Some(&mut rx), g, 0.5, || {}).await;
+        assert_eq!(end, WaitEnd::Elapsed);
+        assert_eq!(t.elapsed(), S(60));
+        assert!(calls.borrow().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_captive_portal_ends_one_wait_and_the_next_needs_a_new_change() {
+        let (tx, mut rx) = channel(1);
+        send_at(tx, vec![S(1)], false);
+        let (calls, mut g) = gate(true);
+        let first = outage_wait(S(300), Some(&mut rx), &mut g, 0.0, || {}).await;
+        assert_eq!(first, WaitEnd::NetworkBack);
+        let t = Instant::now();
+        let second = outage_wait(S(20), Some(&mut rx), &mut g, 0.0, || {}).await;
+        assert_eq!(second, WaitEnd::Elapsed);
+        assert_eq!(t.elapsed(), S(20));
+        assert_eq!(calls.borrow().len(), 1, "the second wait asked the gate");
     }
 
     #[cfg(target_os = "macos")]
