@@ -19,18 +19,13 @@ use crate::expose::routes;
 use crate::gcp::GcpClient;
 use crate::probe::{
     classify_probe, collect_metrics, collect_unmanaged, http_probe, probe_access_port,
-    HealthStatus, Trail, TCP_TIMEOUT,
+    HealthStatus, Trail,
 };
 use crate::state::{
     check_local_port, local_port_is_free, AccessTarget, PersistentTunnel, TunnelSpec, TunnelState,
     TunnelStatus,
 };
 use std::time::Duration;
-
-// The health dial and the metrics dial are one probe to the TUI, so they wait
-// the same time: a tunnel that answers in 3 s must not be healthy by one round
-// and unhealthy by the other
-const TCP_HEALTH_TIMEOUT: Duration = TCP_TIMEOUT;
 
 // How long an imported run is given to let go of its ports and its route
 const IMPORT_HANDOVER: Duration = Duration::from_secs(10);
@@ -271,7 +266,7 @@ async fn probe_health_at(tunnel: &PersistentTunnel, trail: &Trail) -> HealthStat
             }
             let addr = format!("127.0.0.1:{local_port}");
             let answer =
-                probe_access_port(tunnel.is_socks(), &addr, TCP_HEALTH_TIMEOUT, &trail.log).await;
+                probe_access_port(tunnel.is_socks(), &addr, trail.timeout, &trail.log).await;
             classify_probe(answer, &trail.log, trail.marker.as_deref())
         }
         TunnelSpec::Expose { hostname, .. } => http_probe(&format!("https://{hostname}")).await,
@@ -1134,10 +1129,17 @@ mod tests {
         // What a supervisor leaves after stopping the job for expired credentials
         let marker = dir.join(format!("gtunnel-auth-marker-{pid}"));
         std::fs::write(&marker, "").expect("write marker");
+        // A stalled port waits out the whole timeout, once per probe and case,
+        // so the cases share a short one
         let trail = |log: &std::path::Path, marker: Option<&std::path::Path>| Trail {
             log: log.to_path_buf(),
             marker: marker.map(std::path::Path::to_path_buf),
+            timeout: Duration::from_millis(200),
         };
+        // The cases run at once: each waits out its own probes, and only the
+        // refusal case writes to a log, which no other case reads
+        let config = std::sync::Arc::new(config);
+        let mut runs = tokio::task::JoinSet::new();
         for (what, port, probe, expected) in [
             (
                 "answered",
@@ -1182,18 +1184,25 @@ mod tests {
                 HealthStatus::Healthy,
             ),
         ] {
-            let tunnel = access("verdict", port);
-            let from_health = probe_health_at(&tunnel, &probe).await;
-            let from_metrics = crate::probe::collect_unmanaged_at(
-                &config,
-                &tunnel,
-                std::process::id(),
-                None,
-                &probe,
-                true,
-            )
-            .await
-            .health;
+            let config = std::sync::Arc::clone(&config);
+            runs.spawn(async move {
+                let tunnel = access("verdict", port);
+                let from_health = probe_health_at(&tunnel, &probe).await;
+                let from_metrics = crate::probe::collect_unmanaged_at(
+                    &config,
+                    &tunnel,
+                    std::process::id(),
+                    None,
+                    &probe,
+                    true,
+                )
+                .await
+                .health;
+                (what, expected, from_health, from_metrics)
+            });
+        }
+        while let Some(run) = runs.join_next().await {
+            let (what, expected, from_health, from_metrics) = run.expect("case");
             assert_eq!(from_health, expected, "{what}: the health probe");
             assert_eq!(from_metrics, Some(from_health), "{what}: the metrics probe");
         }
