@@ -1793,4 +1793,27 @@ mod tests {
             assert!(text.contains("relay.machine_type"), "{value:?}: {text}");
         }
     }
+
+    // A setting comes from a file or a shell profile the reader may not be
+    // looking at, so every refusal has to name its source, whatever the text.
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn a_duration_or_size_of_any_text_is_a_value_or_an_error_naming_its_source(
+                raw in any::<String>(),
+            ) {
+                if let Err(e) = parse_duration("zq.src", &raw) {
+                    let text = format!("{e:#}");
+                    prop_assert!(text.contains("zq.src"), "{text}");
+                }
+                if let Err(e) = parse_size("zq.src", &raw) {
+                    let text = format!("{e:#}");
+                    prop_assert!(text.contains("zq.src"), "{text}");
+                }
+            }
+        }
+    }
 }

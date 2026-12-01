@@ -1812,4 +1812,62 @@ Listening on port [2222].
             vec!["gtunnel: conn 1 open", "gtunnel: conn 1 closed after 4.0s"]
         );
     }
+
+    /// No byte slice reads a log line today, so these guard a future
+    /// `&line[..n]` that lands inside a multi-byte character and would panic
+    /// the supervisor's log reader. They assert only that the call returns.
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// The prefixes the module's own tests feed it, so the third arm gets
+        /// past the first `strip_prefix` of each branch, which random text
+        /// almost never does.
+        const PREFIXES: &[&str] = &[
+            "debug1: ",
+            "debug1: channel 2: new direct-tcpip ",
+            "debug1: channel 2: free: direct-tcpip: listening port 8443 for ",
+            "debug1: channel 1: free: dynamic-tcpip",
+            "debug1: Local forwarding listening on ",
+            "Listening on port [",
+            "INFO: [7] Connecting with URL [",
+            "INFO: [7] Client closed connection from [('",
+            "INFO: [3] Received WebSocket Close message [4",
+            "ERROR: [3] Error during local connection to ",
+            "WARNING: [3] Error while connecting [4077: '",
+        ];
+
+        fn line() -> impl Strategy<Value = String> {
+            prop_oneof![
+                any::<String>(),
+                "[\\PC\r\x1b]{0,200}",
+                (proptest::sample::select(PREFIXES), any::<String>())
+                    .prop_map(|(prefix, rest)| format!("{prefix}{rest}")),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn classify_keep_and_format_line_take_any_line(l in line()) {
+                let _ = classify(&l);
+                let _ = keep(&l);
+                let _ = format_line(&l);
+            }
+
+            #[test]
+            fn a_correlator_fed_any_lines_never_panics(
+                ls in proptest::collection::vec(line(), 0..20)
+            ) {
+                for level in [LogLevel::Quiet, LogLevel::Info, LogLevel::Debug] {
+                    let mut c = Correlator::new(level);
+                    let mut now = Instant::now();
+                    for l in &ls {
+                        let _ = c.feed(l, now);
+                        now += Duration::from_secs(1);
+                    }
+                    let _ = c.finish();
+                }
+            }
+        }
+    }
 }

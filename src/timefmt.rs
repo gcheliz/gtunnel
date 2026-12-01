@@ -118,4 +118,18 @@ mod tests {
         assert!(parse_rfc3339("2026-10-30").is_err());
         assert!(parse_rfc3339("not a stamp").is_err());
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            // jiff parses user text, so the guard is that overflow and odd
+            // unicode come back as an error and never reach a panic.
+            #[test]
+            fn parse_duration_never_panics(raw in any::<String>()) {
+                let _ = parse_duration(&raw);
+            }
+        }
+    }
 }

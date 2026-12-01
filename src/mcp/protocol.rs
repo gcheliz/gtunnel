@@ -554,4 +554,51 @@ mod modern_tests {
         assert_eq!(out["_meta"]["keep"], 1);
         assert_eq!(out["_meta"][META_SERVER_INFO]["name"], "gtunnel");
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// A copy of the strategy in `server::tests::props`, shallower: the
+        /// two test modules are private to their files, and a shared helper
+        /// would need production code to expose one.
+        fn json_value(depth: u32) -> impl Strategy<Value = Value> {
+            let leaf = prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(|n| json!(n)),
+                any::<String>().prop_map(Value::String),
+            ];
+            let key = prop_oneof![
+                Just("_meta".to_string()),
+                Just(META_PROTOCOL_VERSION.to_string()),
+                Just(META_CLIENT_CAPABILITIES.to_string()),
+                "[a-z]{0,6}",
+            ];
+            leaf.prop_recursive(depth, 32, 4, move |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                    prop::collection::btree_map(key.clone(), inner.clone(), 0..4)
+                        .prop_map(|m| Value::Object(m.into_iter().collect())),
+                    (inner.clone(), inner).prop_map(|(version, caps)| json!({"_meta": {
+                        META_PROTOCOL_VERSION: version,
+                        META_CLIENT_CAPABILITIES: caps,
+                    }})),
+                ]
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn modern_version_answers_any_params(p in prop::option::of(json_value(3))) {
+                if let Err(e) = modern_version(p.as_ref()) {
+                    prop_assert!(
+                        [INVALID_PARAMS, UNSUPPORTED_PROTOCOL_VERSION].contains(&e.code),
+                        "unexpected code {}",
+                        e.code
+                    );
+                }
+            }
+        }
+    }
 }

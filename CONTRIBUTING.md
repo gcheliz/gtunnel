@@ -82,6 +82,11 @@ more to run and says less about where it broke.
 | Binary integration | `tests/*.rs` | `Harness`: a stub `gcloud` on `PATH`, a scratch config, and for GCP a wiremock server named by `GTUNNEL_TEST_GCP_ENDPOINT` | a command as a person types it: exit code, output and saved files together |
 | End to end | not yet | a real project | nothing runs here today |
 
+Property tests (`proptest`) cover parsers only: config save and load, log lines, durations
+and the MCP decoder. They live in a `mod props` beside the example tests, keep the default
+256 cases unless a case is expensive, and a `proptest-regressions/` file they write is
+committed with the fix.
+
 ### Using `Harness`
 
 `tests/common/mod.rs` holds the one harness. A test file starts with `mod common;`.
