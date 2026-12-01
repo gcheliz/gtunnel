@@ -35,10 +35,16 @@ pub enum Capability {
     Progress,
 }
 
-/// No answer will come: the client went away, or answered with an error. A
-/// caller treats both the same, since neither is a yes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Closed;
+/// No answer will come. The two causes stay apart because a person reading
+/// "the client went away" and "the client answered with an error" fix
+/// different things, even though neither is a yes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Unanswered {
+    /// End of input: nobody is left to answer.
+    Closed,
+    /// The client replied with a JSON-RPC error object.
+    Error(Value),
+}
 
 type Outcome = Result<Value, Value>;
 
@@ -159,13 +165,13 @@ impl Session {
 
     /// Ask the client something and wait. The id is a string so it can never
     /// collide with the integer ids clients usually pick for their own requests.
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value, Closed> {
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, Unanswered> {
         let id = format!("s-{}", self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = locked(&self.inner.pending);
             if pending.closed {
-                return Err(Closed);
+                return Err(Unanswered::Closed);
             }
             pending.waiting.insert(id.clone(), tx);
         }
@@ -174,7 +180,8 @@ impl Session {
         );
         match rx.await {
             Ok(Ok(result)) => Ok(result),
-            Ok(Err(_)) | Err(_) => Err(Closed),
+            Ok(Err(error)) => Err(Unanswered::Error(error)),
+            Err(_) => Err(Unanswered::Closed),
         }
     }
 
@@ -371,9 +378,9 @@ mod tests {
         };
         out.recv().await.expect("the request line");
         s.close();
-        assert_eq!(asker.await.unwrap(), Err(Closed));
+        assert_eq!(asker.await.unwrap(), Err(Unanswered::Closed));
         // A request made after the close must not wait for an answer either
-        assert_eq!(s.request("y", json!({})).await, Err(Closed));
+        assert_eq!(s.request("y", json!({})).await, Err(Unanswered::Closed));
     }
 
     #[tokio::test]
@@ -385,7 +392,10 @@ mod tests {
         };
         out.recv().await.expect("the request line");
         assert!(s.resolve(&json!("s-1"), Err(json!({"code": -32601}))));
-        assert_eq!(asker.await.unwrap(), Err(Closed));
+        assert_eq!(
+            asker.await.unwrap(),
+            Err(Unanswered::Error(json!({"code": -32601})))
+        );
     }
 
     #[cfg(debug_assertions)]

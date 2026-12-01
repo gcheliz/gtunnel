@@ -1,9 +1,12 @@
 use serde_json::{json, Value};
 
+use super::confirm;
 use super::protocol::{
-    JsonRpcError, ResourceContent, ResourceDefinition, ResourceReadResult, ResourceTemplate,
-    ToolAnnotations, ToolCallResult, ToolDefinition, INTERNAL_ERROR, INVALID_PARAMS,
+    modern_version, JsonRpcError, ResourceContent, ResourceDefinition, ResourceReadResult,
+    ResourceTemplate, ToolAnnotations, ToolCallResult, ToolDefinition, INTERNAL_ERROR,
+    INVALID_PARAMS,
 };
+use super::session::{Capability, Session};
 use crate::commands::access::{
     add_tunnel, declared_health, delete_tunnel, health_word, list_rows_json, probe_local,
     restart_tunnel, start_tunnel, stop_by_name, stopped_failure, AddRequest, Stopped,
@@ -725,9 +728,21 @@ async fn run_status(run: &crate::ephemeral::EphemeralRecord) -> ToolCallResult {
     ToolCallResult::json(&payload, payload.clone())
 }
 
+/// Whether a public expose is confirmed over `elicitation/create`. Only the
+/// handshake era asks this way: a stateless request has no connection to ask on,
+/// and its question is a result the client answers by retrying, not a request.
+fn asks_first(session: &Session, call: Option<&Value>) -> bool {
+    matches!(modern_version(call), Ok(None))
+        && session.supports_for(Capability::ElicitationForm, call)
+}
+
+/// `params` is the tool's arguments; `call` is the whole `tools/call` params,
+/// whose `_meta` is where a stateless request declares what its client can do.
 pub async fn execute_tool(
     name: &str,
     params: Option<&Value>,
+    session: &Session,
+    call: Option<&Value>,
 ) -> Result<ToolCallResult, JsonRpcError> {
     let empty_map = serde_json::Map::new();
     let map = params.and_then(Value::as_object).unwrap_or(&empty_map);
@@ -965,6 +980,18 @@ pub async fn execute_tool(
         "gtunnel_expose_tunnel" => {
             let req = expose_request(map)?;
             let account = get_str("account");
+            if !req.private && asks_first(session, call) {
+                // Nothing has been written or called yet: the URL is computed,
+                // not reserved, so a refusal leaves no trace to undo
+                if let Some(url) = confirm::public_url(account, &req) {
+                    let reply = session
+                        .request("elicitation/create", confirm::elicit_params(req.name, &url))
+                        .await;
+                    if let confirm::Answer::No(reason) = confirm::judge(reply.as_ref()) {
+                        return Ok(confirm::refusal(reason));
+                    }
+                }
+            }
             // `start_tunnel`, not `cmd_start`: the core and the start both stay
             // off stdout, which belongs to the protocol frames
             Ok(match expose_tunnel(account, &req).await {

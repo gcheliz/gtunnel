@@ -2182,3 +2182,264 @@ fn a_session_with_a_subscription_ends_when_stdin_closes() {
         started.elapsed()
     );
 }
+
+// Confirming a public expose. The GCP endpoint is a wiremock server with no
+// routes: it answers every call 404, so "the server was never called" is
+// provable (no recorded request) and "the expose went ahead" is too (it was
+// called, and failed there, not at the confirmation).
+
+use wiremock::MockServer;
+
+fn relay_harness(gcp: &MockServer) -> Harness {
+    // Logged in, so a call that is not stopped gets as far as the API
+    Harness::build(
+        &[("gcloud", common::LOGGED_IN_STUB)],
+        RELAY_CONFIG,
+        Some(TUNNELS),
+    )
+    .with_env("GTUNNEL_NO_DISCOVERY", "1")
+    .with_gcp(gcp)
+}
+
+const EXPOSE_CALL_ID: u64 = 5;
+
+fn send_expose(s: &mut McpSession, public: bool) {
+    s.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": EXPOSE_CALL_ID,
+        "method": "tools/call",
+        "params": {
+            "name": "gtunnel_expose_tunnel",
+            "arguments": {"name": "web", "target": "3000", "public": public},
+        },
+    }));
+}
+
+/// The next frame, which must be the confirmation request.
+fn the_question(s: &mut McpSession) -> serde_json::Value {
+    let ask = s.next(SOON).expect("an elicitation/create request");
+    assert_eq!(ask["method"], "elicitation/create", "{ask}");
+    assert!(ask["id"].is_string(), "{ask}");
+    ask
+}
+
+fn answer(s: &mut McpSession, ask: &serde_json::Value, result: serde_json::Value) {
+    s.send(serde_json::json!({"jsonrpc": "2.0", "id": ask["id"], "result": result}));
+}
+
+/// The tool call's response, skipping nothing it should not: a frame that is
+/// not the response is a failure, since no push is expected after the question.
+fn the_expose_response(s: &mut McpSession) -> serde_json::Value {
+    let frame = s.next(SOON).expect("the tool response");
+    assert!(frame.get("method").is_none(), "{frame}");
+    assert_eq!(frame["id"], EXPOSE_CALL_ID, "{frame}");
+    frame
+}
+
+async fn requests_to(gcp: &MockServer) -> usize {
+    gcp.received_requests().await.unwrap_or_default().len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_expose_asks_before_it_creates() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let before = tunnels_toml(&h);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    send_expose(&mut s, true);
+
+    let ask = the_question(&mut s);
+    assert_eq!(
+        ask["params"]["message"],
+        "Expose web publicly at https://web.example.com? Anyone on the internet can reach it.",
+        "{ask}"
+    );
+    assert!(ask["params"].get("mode").is_none(), "{ask}");
+    // The whole line, as a client of either revision would validate it
+    assert_valid_in("2025-06-18", "ElicitRequest", &ask);
+    assert_valid_in("2025-11-25", "ElicitRequest", &ask);
+    assert_eq!(tunnels_toml(&h), before, "nothing is saved before the yes");
+    assert_eq!(
+        requests_to(&gcp).await,
+        0,
+        "nothing is built before the yes"
+    );
+
+    answer(
+        &mut s,
+        &ask,
+        serde_json::json!({"action": "accept", "content": {"confirm": true}}),
+    );
+    let response = the_expose_response(&mut s);
+    // The empty GCP stand-in fails the build, which is the proof the yes
+    // let the expose proceed: the refusal text never appears
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("Not exposed"), "{response}");
+    assert!(requests_to(&gcp).await > 0, "{response}");
+    assert!(s.close().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declining_creates_nothing() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let before = tunnels_toml(&h);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    send_expose(&mut s, true);
+    let ask = the_question(&mut s);
+    answer(&mut s, &ask, serde_json::json!({"action": "decline"}));
+
+    let response = the_expose_response(&mut s);
+    let result = &response["result"];
+    assert_eq!(result["isError"], true, "{response}");
+    assert_eq!(
+        result["content"][0]["text"],
+        "Not exposed: the person declined. Nothing was created."
+    );
+    assert_eq!(kind(result), "usage", "{response}");
+    assert_valid_in("2025-11-25", "CallToolResult", result);
+    assert_eq!(tunnels_toml(&h), before);
+    assert_eq!(requests_to(&gcp).await, 0);
+    assert!(s.close().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_answer_to_the_question_creates_nothing() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let before = tunnels_toml(&h);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    send_expose(&mut s, true);
+    let ask = the_question(&mut s);
+    s.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": ask["id"],
+        "error": {"code": -32601, "message": "no elicitation here"},
+    }));
+    let response = the_expose_response(&mut s);
+    assert_eq!(
+        response["result"]["content"][0]["text"],
+        "Not exposed: the client answered with an error. Nothing was created."
+    );
+    assert_eq!(tunnels_toml(&h), before);
+    assert_eq!(requests_to(&gcp).await, 0);
+    assert!(s.close().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_stdin_while_asked_is_a_cancel() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let before = tunnels_toml(&h);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    send_expose(&mut s, true);
+    the_question(&mut s);
+
+    let started = Instant::now();
+    // `close` kills a server still running after SOON, which fails the status
+    let out = s.close();
+    assert!(out.status.success(), "{:?}", out.status);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(tunnels_toml(&h), before);
+    assert_eq!(requests_to(&gcp).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ping_is_answered_while_an_elicitation_waits() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    send_expose(&mut s, true);
+    let ask = the_question(&mut s);
+
+    // The question is still unanswered: this response must not wait for it
+    let pong = s.request(7, "ping", serde_json::json!({}));
+    assert_eq!(pong["result"], serde_json::json!({}), "{pong}");
+
+    answer(&mut s, &ask, serde_json::json!({"action": "cancel"}));
+    let response = the_expose_response(&mut s);
+    assert_eq!(
+        response["result"]["content"][0]["text"],
+        "Not exposed: the person cancelled. Nothing was created."
+    );
+    assert!(s.close().status.success());
+}
+
+// A call that is not asked goes straight to the build, which the empty GCP
+// stand-in fails: the proof is that the response is the first frame
+async fn is_never_asked(version: &str, caps: serde_json::Value, public: bool) {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let mut s = McpSession::start(&h, version, caps, &[]);
+    send_expose(&mut s, public);
+    let response = the_expose_response(&mut s);
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("Not exposed"), "{response}");
+    assert!(s.close().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_expose_never_asks() {
+    is_never_asked("2025-11-25", serde_json::json!({"elicitation": {}}), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_2024_client_is_never_asked() {
+    is_never_asked("2024-11-05", serde_json::json!({"elicitation": {}}), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_only_client_is_never_asked() {
+    is_never_asked(
+        "2025-11-25",
+        serde_json::json!({"elicitation": {"url": {}}}),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_modern_request_is_not_sent_an_elicitation_request() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    // Stateless: the capability rides on the request, and the question is the
+    // `input_required` result, not `elicitation/create`
+    let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gtunnel_expose_tunnel","arguments":{"name":"web","target":"3000","public":true},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{}}}}}}"#;
+    let (stdout, stderr, ok) = h.run_mcp_pipe(&format!("{req}\n"));
+    assert!(ok, "stderr: {stderr}");
+    let all = frames(&stdout);
+    assert!(
+        all.iter().all(|f| f["method"] != "elicitation/create"),
+        "{all:?}"
+    );
+    assert_eq!(all.len(), 1, "{all:?}");
+}

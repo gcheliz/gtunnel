@@ -1,3 +1,4 @@
+pub mod confirm;
 pub mod protocol;
 pub mod run;
 pub mod server;

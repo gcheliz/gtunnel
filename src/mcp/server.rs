@@ -208,7 +208,7 @@ async fn dispatch(
                 return Some(JsonRpcResponse::error(id, val_err));
             }
 
-            match execute_tool(tool_name, arguments).await {
+            match execute_tool(tool_name, arguments, session, Some(params)).await {
                 Ok(res) => Some(JsonRpcResponse::success(id, json!(res))),
                 Err(err) => Some(JsonRpcResponse::error(id, err)),
             }
