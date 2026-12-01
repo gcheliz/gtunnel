@@ -9,11 +9,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
-use super::protocol::{modern_version, META_CLIENT_CAPABILITIES};
+use super::protocol::{modern_version, INVALID_PARAMS, META_CLIENT_CAPABILITIES};
+use super::tools::read_resource;
 
 /// What `initialize` settled. Legacy only: a stateless request carries its own
 /// version and capabilities, read per request by [`Session::supports_for`].
@@ -48,11 +50,67 @@ struct Pending {
     closed: bool,
 }
 
+#[derive(Default)]
+struct Subscriptions {
+    /// Each subscribed URI with what it last read as, so a change is a
+    /// difference and the first read is never one.
+    watching: HashMap<String, String>,
+    // Under the same lock as `watching`, so a subscribe cannot slip in after
+    // the watcher decided to stop and be left with nobody reading
+    running: bool,
+}
+
 struct Inner {
     out: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
     pending: Mutex<Pending>,
     negotiated: Mutex<Option<Negotiated>>,
+    subs: Mutex<Subscriptions>,
+    // The watcher holds a clone of the session, and so a sender into the
+    // writer: unless it stops on this, a subscription keeps the process alive
+    // after the client has gone
+    closed: watch::Sender<bool>,
+}
+
+const DEFAULT_POLL: Duration = Duration::from_secs(5);
+
+/// How often subscribed resources are re-read. Each read of a running
+/// tunnel's health opens one probe connection to its local port, so this is a
+/// floor on how often that happens, not a hint.
+///
+/// A debug build lets `GTUNNEL_TEST_MCP_POLL_MS` shorten it, because a test of
+/// the real binary cannot wait five seconds per assertion. A release build has
+/// no such name in it, for the reason `backoff::draw` gives.
+fn poll_interval(env: &dyn Fn(&str) -> Option<String>) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = env("GTUNNEL_TEST_MCP_POLL_MS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = env;
+    DEFAULT_POLL
+}
+
+/// What a change is measured on. The probe latency is a measurement that moves
+/// on every read of a running tunnel, so keeping it in would push a
+/// notification per interval for a tunnel whose state never changed.
+fn fingerprint(text: &str) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(mut v) => {
+            if let Some(o) = v.as_object_mut() {
+                o.remove("probe_latency_ms");
+            }
+            v.to_string()
+        }
+        Err(_) => text.to_string(),
+    }
+}
+
+async fn closed(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|c| *c).await;
 }
 
 #[derive(Clone)]
@@ -75,6 +133,8 @@ impl Session {
                 next_id: AtomicU64::new(1),
                 pending: Mutex::new(Pending::default()),
                 negotiated: Mutex::new(None),
+                subs: Mutex::new(Subscriptions::default()),
+                closed: watch::channel(false).0,
             }),
         }
     }
@@ -141,6 +201,90 @@ impl Session {
         let mut pending = locked(&self.inner.pending);
         pending.closed = true;
         pending.waiting.clear();
+        drop(pending);
+        self.inner.closed.send_replace(true);
+    }
+
+    /// Start telling the client when `uri` reads differently. `snapshot` is its
+    /// content now, taken by the caller when it validated the URI, so a change
+    /// after the call is detected and nothing is sent for the first read.
+    pub fn subscribe(&self, uri: String, snapshot: &str) {
+        let spawn = {
+            let mut subs = locked(&self.inner.subs);
+            subs.watching
+                .entry(uri)
+                .or_insert_with(|| fingerprint(snapshot));
+            let spawn = !subs.running && !*self.inner.closed.borrow();
+            subs.running |= spawn;
+            spawn
+        };
+        if spawn {
+            let session = self.clone();
+            let every = poll_interval(&|name| std::env::var(name).ok());
+            tokio::spawn(session.watch(every));
+        }
+    }
+
+    pub fn unsubscribe(&self, uri: &str) {
+        locked(&self.inner.subs).watching.remove(uri);
+    }
+
+    /// One task reads every subscribed URI once per interval. It ends when the
+    /// session closes or the last subscription goes, and either way drops its
+    /// clone, which is what lets `run` finish.
+    async fn watch(self, every: Duration) {
+        let mut gone = self.inner.closed.subscribe();
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(every) => {}
+                () = closed(&mut gone) => return,
+            }
+            let uris: Vec<String> = {
+                let mut subs = locked(&self.inner.subs);
+                if subs.watching.is_empty() {
+                    subs.running = false;
+                    return;
+                }
+                subs.watching.keys().cloned().collect()
+            };
+            for uri in uris {
+                let read = tokio::select! {
+                    r = read_resource(&uri) => r,
+                    () = closed(&mut gone) => return,
+                };
+                self.observe(&uri, read);
+            }
+        }
+    }
+
+    fn observe(
+        &self,
+        uri: &str,
+        read: Result<super::protocol::ResourceReadResult, super::protocol::JsonRpcError>,
+    ) {
+        let mut subs = locked(&self.inner.subs);
+        // Unsubscribed while the read was in flight: say nothing
+        let Some(last) = subs.watching.get_mut(uri) else {
+            return;
+        };
+        let changed = match read {
+            Ok(res) => {
+                let now = fingerprint(res.contents.first().map_or("", |c| c.text.as_str()));
+                (now != *last).then(|| *last = now).is_some()
+            }
+            // The resource is gone: the client hears it once and stops
+            // watching. Any other failure (a tunnels file mid-write) is not
+            // news about the resource, so the last read stands
+            Err(e) if e.code == INVALID_PARAMS => {
+                subs.watching.remove(uri);
+                true
+            }
+            Err(_) => false,
+        };
+        drop(subs);
+        if changed {
+            self.notify("notifications/resources/updated", json!({"uri": uri}));
+        }
     }
 
     pub fn supports(&self, cap: Capability) -> bool {
@@ -242,6 +386,42 @@ mod tests {
         out.recv().await.expect("the request line");
         assert!(s.resolve(&json!("s-1"), Err(json!({"code": -32601}))));
         assert_eq!(asker.await.unwrap(), Err(Closed));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_build_takes_the_poll_interval_from_the_environment_and_ignores_junk() {
+        let with = |v: &'static str| move |_: &str| Some(v.to_string());
+        assert_eq!(poll_interval(&with("50")), Duration::from_millis(50));
+        assert_eq!(poll_interval(&with(" 50 ")), Duration::from_millis(50));
+        for junk in ["soon", "0", "-5", ""] {
+            assert_eq!(poll_interval(&with(junk)), DEFAULT_POLL, "{junk:?}");
+        }
+        assert_eq!(poll_interval(&|_| None), DEFAULT_POLL);
+    }
+
+    #[test]
+    fn a_probe_latency_that_moves_is_not_a_change() {
+        let a = r#"{"status":"running","health":"healthy","probe_latency_ms":3}"#;
+        let b = r#"{"probe_latency_ms":9,"health":"healthy","status":"running"}"#;
+        let c = r#"{"status":"running","health":"degraded","probe_latency_ms":3}"#;
+        assert_eq!(fingerprint(a), fingerprint(b));
+        assert_ne!(fingerprint(a), fingerprint(c));
+        assert_eq!(fingerprint("[1, 2]"), fingerprint("[1,2]"));
+        assert_eq!(fingerprint("not json"), "not json");
+    }
+
+    #[tokio::test]
+    async fn closing_stops_the_watcher_and_releases_its_session() {
+        let (s, mut out) = session();
+        s.subscribe("gtunnel://tunnels/demo/db/health".into(), "{}");
+        s.close();
+        s.unsubscribe("gtunnel://tunnels/demo/db/health");
+        drop(s);
+        // Every sender gone means `recv` ends instead of waiting: the watcher
+        // let go of its clone, which is what lets `run` finish
+        let ended = tokio::time::timeout(Duration::from_secs(2), out.recv()).await;
+        assert_eq!(ended, Ok(None));
     }
 
     #[test]

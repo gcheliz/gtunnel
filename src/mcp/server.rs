@@ -79,10 +79,27 @@ pub async fn handle_message(session: &Session, line: &str) -> Option<JsonRpcResp
                 "server/discover",
                 json!({
                     "supportedVersions": MODERN_PROTOCOL_VERSIONS,
-                    "capabilities": capabilities(),
+                    "capabilities": capabilities(true),
                     "instructions": INSTRUCTIONS,
                 }),
             )),
+        ));
+    }
+
+    // `resources/subscribe` left the protocol in 2026-07-28: its place is
+    // `subscriptions/listen`, which this server does not serve yet
+    if modern
+        && matches!(
+            req.method.as_str(),
+            "resources/subscribe" | "resources/unsubscribe"
+        )
+    {
+        return Some(JsonRpcResponse::error(
+            id,
+            JsonRpcError::new(
+                METHOD_NOT_FOUND,
+                format!("Method '{}' not found", req.method),
+            ),
         ));
     }
 
@@ -96,15 +113,16 @@ pub async fn handle_message(session: &Session, line: &str) -> Option<JsonRpcResp
     Some(resp)
 }
 
-/// One set of capabilities for `initialize` and `server/discover`, so the two
-/// eras cannot advertise different things.
-fn capabilities() -> ServerCapabilities {
+/// The two eras differ on one thing: `resources/subscribe` exists only before
+/// 2026-07-28, so only `initialize` may promise it, and `server/discover` must
+/// not advertise a method it would answer with METHOD_NOT_FOUND.
+fn capabilities(modern: bool) -> ServerCapabilities {
     ServerCapabilities {
         tools: Some(ToolsCapability {
             list_changed: Some(false),
         }),
         resources: Some(ResourcesCapability {
-            subscribe: Some(false),
+            subscribe: Some(!modern),
             list_changed: Some(false),
         }),
     }
@@ -136,7 +154,7 @@ async fn dispatch(
             });
             let result = InitializeResult {
                 protocol_version: version.to_string(),
-                capabilities: capabilities(),
+                capabilities: capabilities(false),
                 server_info: ServerInfo::for_version(version),
                 instructions: INSTRUCTIONS.to_string(),
             };
@@ -206,6 +224,41 @@ async fn dispatch(
             id,
             json!({ "resourceTemplates": all_resource_templates() }),
         )),
+        "resources/subscribe" | "resources/unsubscribe" => {
+            let uri = match req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("uri"))
+                .and_then(Value::as_str)
+            {
+                Some(u) => u,
+                None => {
+                    return Some(JsonRpcResponse::error(
+                        id,
+                        JsonRpcError::new(
+                            INVALID_PARAMS,
+                            "Missing 'uri' in subscription parameters",
+                        ),
+                    ));
+                }
+            };
+            if req.method == "resources/unsubscribe" {
+                session.unsubscribe(uri);
+                return Some(JsonRpcResponse::success(id, json!({})));
+            }
+            // Reading is the validation: whatever `resources/read` serves can
+            // be watched, and the read is the baseline the watcher compares to
+            match read_resource(uri).await {
+                Ok(res) => {
+                    session.subscribe(
+                        uri.to_string(),
+                        res.contents.first().map_or("", |c| c.text.as_str()),
+                    );
+                    Some(JsonRpcResponse::success(id, json!({})))
+                }
+                Err(err) => Some(JsonRpcResponse::error(id, err)),
+            }
+        }
         "resources/read" => {
             let params = match req.params.as_ref() {
                 Some(p) if p.is_object() => p,

@@ -3,7 +3,9 @@ mod common;
 use common::{alive, sleeper, Harness};
 use std::fs;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 const STUB: &str = r#"#!/bin/sh
 exit 0
@@ -1851,4 +1853,332 @@ fn a_client_response_line_is_no_longer_answered_invalid_request() {
     let ids: Vec<_> = all.iter().map(|f| f["id"].clone()).collect();
     assert_eq!(ids, [serde_json::json!(0), serde_json::json!(1)], "{all:?}");
     assert!(all.iter().all(|f| f.get("error").is_none()), "{all:?}");
+}
+
+/// A running `gtunnel mcp` a test talks to line by line. Lines are read on a
+/// thread into a channel, so no read blocks past the bound the test gives it.
+/// Frames that arrive while a test waits for one reply are kept, in order, for
+/// the next `next`, so a push is never lost to a request that raced it.
+struct McpSession {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    backlog: std::collections::VecDeque<serde_json::Value>,
+    init: serde_json::Value,
+}
+
+const SOON: Duration = Duration::from_secs(10);
+
+impl McpSession {
+    fn start(
+        h: &Harness,
+        version: &str,
+        client_caps: serde_json::Value,
+        envs: &[(&str, &str)],
+    ) -> McpSession {
+        let mut child = h
+            .command(&["mcp"], envs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn gtunnel mcp");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut s = McpSession {
+            child,
+            stdin,
+            lines,
+            backlog: Default::default(),
+            init: serde_json::Value::Null,
+        };
+        s.init = s.request(
+            0,
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": version,
+                "capabilities": client_caps,
+                "clientInfo": {"name": "t", "version": "0"},
+            }),
+        );
+        s.send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        s
+    }
+
+    fn send(&mut self, v: serde_json::Value) {
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        writeln!(stdin, "{v}").expect("write to gtunnel mcp");
+        stdin.flush().expect("flush");
+    }
+
+    /// The next frame from the server, or `None` when nothing arrives in time.
+    fn next(&mut self, within: Duration) -> Option<serde_json::Value> {
+        if let Some(v) = self.backlog.pop_front() {
+            return Some(v);
+        }
+        let line = self.lines.recv_timeout(within).ok()?;
+        Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}")))
+    }
+
+    /// Send a request and return its response, keeping every other frame that
+    /// arrives first.
+    fn request(&mut self, id: u64, method: &str, params: serde_json::Value) -> serde_json::Value {
+        self.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+        let deadline = Instant::now() + SOON;
+        let mut held = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no response to {method}; held {held:?}"));
+            let v: serde_json::Value = serde_json::from_str(&line).expect("JSON frame");
+            if v["id"] == id && v.get("method").is_none() {
+                self.backlog.extend(held);
+                return v;
+            }
+            held.push(v);
+        }
+    }
+
+    /// Close stdin, as a client that goes away does, and collect the exit. A
+    /// server that does not end is killed so the test fails instead of hanging.
+    fn close(mut self) -> Output {
+        drop(self.stdin.take());
+        let ended = common::poll(SOON, || self.child.try_wait().unwrap().is_some());
+        if !ended {
+            let _ = self.child.kill();
+        }
+        self.child.wait_with_output().expect("collect the exit")
+    }
+}
+
+#[cfg(target_os = "macos")]
+const SERVICE_MANAGER: (&str, &str) = (
+    "launchctl",
+    r#"#!/bin/sh
+# `print` is the status read; the test makes the job "run" by creating $STUB_DIR/running
+if [ "$1" = print ]; then
+  if [ -f "$STUB_DIR/running" ]; then
+    printf '\tstate = running\n\tpid = 4242\n'
+    exit 0
+  fi
+  echo "Could not find service" >&2
+  exit 113
+fi
+exit 0
+"#,
+);
+
+#[cfg(not(target_os = "macos"))]
+const SERVICE_MANAGER: (&str, &str) = (
+    "systemctl",
+    r#"#!/bin/sh
+# `--user show` is the status read; the test makes the job "run" by creating $STUB_DIR/running
+if [ "$2" = show ]; then
+  if [ -f "$STUB_DIR/running" ]; then
+    echo ActiveState=active
+    echo MainPID=4242
+  else
+    echo ActiveState=inactive
+  fi
+fi
+exit 0
+"#,
+);
+
+impl Harness {
+    /// The saved tunnel `db`, with a service manager whose answer the test
+    /// flips by creating `stub/running`.
+    fn with_service_manager() -> Harness {
+        Harness::build(&[("gcloud", STUB), SERVICE_MANAGER], CONFIG, Some(TUNNELS))
+            .with_env("GTUNNEL_NO_DISCOVERY", "1")
+    }
+
+    fn start_running(&self) {
+        fs::write(self.root().join("stub/running"), "").unwrap();
+    }
+}
+
+const FAST_POLL: &[(&str, &str)] = &[("GTUNNEL_TEST_MCP_POLL_MS", "50")];
+
+fn subscribe(s: &mut McpSession, id: u64, uri: &str) -> serde_json::Value {
+    s.request(id, "resources/subscribe", serde_json::json!({"uri": uri}))
+}
+
+fn is_update(frame: &serde_json::Value) -> bool {
+    frame["method"] == "notifications/resources/updated"
+}
+
+fn assert_updated_for(frame: &serde_json::Value, uri: &str) {
+    assert!(is_update(frame), "{frame}");
+    assert_eq!(frame["params"]["uri"], uri, "{frame}");
+    assert!(
+        frame.get("id").is_none(),
+        "a notification has no id: {frame}"
+    );
+    assert_valid_in("2025-11-25", "ResourceUpdatedNotification", frame);
+    assert_valid_in("2025-06-18", "ResourceUpdatedNotification", frame);
+}
+
+#[test]
+fn initialize_advertises_subscribe_and_discover_does_not() {
+    let h = Harness::new();
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+    let caps = one_frame(&h, init)["result"]["capabilities"].clone();
+    assert_eq!(caps["resources"]["subscribe"], true, "{caps}");
+    assert_valid_in("2025-11-25", "ServerCapabilities", &caps);
+
+    let discover = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{{MODERN_META}}}}}"#
+    );
+    let caps = &one_frame(&h, &discover)["result"]["capabilities"];
+    assert_eq!(caps["resources"]["subscribe"], false, "{caps}");
+}
+
+#[test]
+fn subscribing_to_an_unknown_uri_is_invalid_params() {
+    let h = Harness::new();
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), &[]);
+    for uri in ["gtunnel://tunnels/demo/ghost/health", "gtunnel://nowhere"] {
+        let r = subscribe(&mut s, 1, uri);
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(uri), "{r}");
+    }
+    let r = s.request(2, "resources/subscribe", serde_json::json!({}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn a_modern_request_cannot_subscribe_or_unsubscribe() {
+    let h = Harness::new();
+    for method in ["resources/subscribe", "resources/unsubscribe"] {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"uri":"{HEALTH_URI}",{MODERN_META}}}}}"#
+        );
+        let r = one_frame(&h, &req);
+        assert_eq!(r["error"]["code"], -32601, "{r}");
+    }
+}
+
+#[test]
+fn subscribing_answers_an_empty_result() {
+    let h = Harness::new();
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), &[]);
+    let r = subscribe(&mut s, 1, HEALTH_URI);
+    assert_eq!(r["result"], serde_json::json!({}), "{r}");
+    let r = s.request(
+        2,
+        "resources/unsubscribe",
+        serde_json::json!({"uri": HEALTH_URI}),
+    );
+    assert_eq!(r["result"], serde_json::json!({}), "{r}");
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn a_health_change_is_pushed_once() {
+    let h = Harness::with_service_manager();
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), FAST_POLL);
+    subscribe(&mut s, 1, HEALTH_URI);
+    // The first read is the baseline: nothing is sent for it
+    assert!(s.next(Duration::from_millis(400)).is_none());
+
+    h.start_running();
+    let frame = s.next(Duration::from_secs(3)).expect("an update");
+    assert_updated_for(&frame, HEALTH_URI);
+    assert!(
+        s.next(Duration::from_millis(300)).is_none(),
+        "a state that did not change again is not news"
+    );
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn an_unsubscribed_uri_stays_quiet() {
+    let h = Harness::with_service_manager();
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), FAST_POLL);
+    subscribe(&mut s, 1, HEALTH_URI);
+    s.request(
+        2,
+        "resources/unsubscribe",
+        serde_json::json!({"uri": HEALTH_URI}),
+    );
+    h.start_running();
+    assert!(s.next(Duration::from_millis(500)).is_none());
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn deleting_a_subscribed_tunnel_says_so_once() {
+    let h = Harness::with_service_manager();
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), FAST_POLL);
+    subscribe(&mut s, 1, HEALTH_URI);
+    let r = s.request(
+        2,
+        "tools/call",
+        serde_json::json!({"name": "gtunnel_delete_tunnel", "arguments": {"name": "db"}}),
+    );
+    assert!(r["result"]["isError"] != true, "{r}");
+
+    let frame = s.next(Duration::from_secs(3)).expect("an update");
+    assert_updated_for(&frame, HEALTH_URI);
+    assert!(
+        s.next(Duration::from_millis(300)).is_none(),
+        "a deleted tunnel leaves the set after one update"
+    );
+    let r = s.request(3, "resources/read", serde_json::json!({"uri": HEALTH_URI}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn a_2024_client_can_subscribe_too() {
+    let h = Harness::with_service_manager();
+    let mut s = McpSession::start(&h, "2024-11-05", serde_json::json!({}), FAST_POLL);
+    assert_eq!(
+        s.init["result"]["capabilities"]["resources"]["subscribe"],
+        true
+    );
+    subscribe(&mut s, 1, HEALTH_URI);
+    h.start_running();
+    let frame = s.next(Duration::from_secs(3)).expect("an update");
+    assert!(is_update(&frame), "{frame}");
+    assert_eq!(frame["params"]["uri"], HEALTH_URI);
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn a_session_with_a_subscription_ends_when_stdin_closes() {
+    let h = Harness::with_service_manager();
+    // A long interval: the watcher is asleep when stdin closes, so only the
+    // close can end it
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({}),
+        &[("GTUNNEL_TEST_MCP_POLL_MS", "60000")],
+    );
+    subscribe(&mut s, 1, HEALTH_URI);
+    let started = Instant::now();
+    let out = s.close();
+    assert!(out.status.success(), "{:?}", out.status);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
 }
