@@ -49,7 +49,20 @@ impl Screen {
         // fails loudly instead of reaching a real one.
         let bin = home.path().join("bin");
         std::fs::create_dir(&bin).expect("bin dir");
+        let envs = [
+            ("HOME", home.path().display().to_string()),
+            ("GTUNNEL_CONFIG_DIR", home.path().display().to_string()),
+            ("GTUNNEL_NO_NOTIFY", "1".to_string()),
+            ("PATH", bin.display().to_string()),
+            ("TERM", "xterm-256color".to_string()),
+        ];
+        Screen::spawn(&["demo"], &envs, home)
+    }
 
+    /// `gtunnel <args>` in a fresh pseudo-terminal with exactly `envs`, and
+    /// the coverage profile path when the test process has one, so an
+    /// instrumented child that quits through `main` is counted.
+    fn spawn(args: &[&str], envs: &[(&str, String)], home: tempfile::TempDir) -> Screen {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -59,14 +72,15 @@ impl Screen {
             })
             .expect("open a pty");
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_gtunnel"));
-        cmd.arg("demo");
+        cmd.args(args);
         cmd.env_clear();
-        cmd.env("HOME", home.path());
-        cmd.env("GTUNNEL_CONFIG_DIR", home.path());
-        cmd.env("GTUNNEL_NO_NOTIFY", "1");
-        cmd.env("PATH", &bin);
-        cmd.env("TERM", "xterm-256color");
-        let child = pair.slave.spawn_command(cmd).expect("spawn gtunnel demo");
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", profile);
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let child = pair.slave.spawn_command(cmd).expect("spawn gtunnel");
         drop(pair.slave);
 
         let parser = Arc::new(Mutex::new(vt100::Parser::new(nz(30), nz(100), 0)));
@@ -166,7 +180,7 @@ impl Screen {
             }
             assert!(
                 start.elapsed() < BOUND,
-                "gtunnel demo still running {BOUND:?} after the key; the screen was:\n{}",
+                "gtunnel still running {BOUND:?} after the key; the screen was:\n{}",
                 self.contents()
             );
             thread::sleep(POLL);
@@ -180,7 +194,19 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        // A failed assertion must not leave a TUI running behind the test
+        // The polite way out first, so an instrumented child leaves through
+        // `main` and writes its coverage profile; the kill is the last resort,
+        // so a failed assertion still leaves no TUI behind the test
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.writer.write_all(b"q");
+            let _ = self.writer.flush();
+            let start = Instant::now();
+            while matches!(self.child.try_wait(), Ok(None))
+                && start.elapsed() < Duration::from_secs(2)
+            {
+                thread::sleep(POLL);
+            }
+        }
         let _ = self.child.kill();
     }
 }
@@ -451,4 +477,32 @@ fn starting_a_running_tunnel_says_so_in_the_logs_title() {
     });
     s.press("s");
     s.wait_for("DB IS ALREADY RUNNING");
+}
+
+/// Whether `pid` is gone within `bound`. Signal 0 sends nothing.
+fn poll_gone(pid: i32, bound: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        // SAFETY: signal 0 sends nothing; the pid is a child this test spawned.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        if start.elapsed() >= bound {
+            return false;
+        }
+        thread::sleep(POLL);
+    }
+}
+
+// A dropped screen ends its child: the polite `q` first, the kill after
+#[test]
+fn dropping_a_screen_leaves_no_gtunnel_behind() {
+    let s = Screen::demo();
+    s.wait_for("db");
+    let pid = s.child.process_id().expect("a pid") as i32;
+    drop(s);
+    assert!(
+        poll_gone(pid, BOUND),
+        "gtunnel demo {pid} outlived its Screen"
+    );
 }
