@@ -1836,3 +1836,19 @@ fn modern_templates_list_is_cacheable() {
         "{r}"
     );
 }
+
+#[test]
+fn a_client_response_line_is_no_longer_answered_invalid_request() {
+    let h = Harness::new();
+    let session = legacy_session(&[
+        r#"{"jsonrpc":"2.0","id":"s-9","result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":"s-10","error":{"code":-32601,"message":"no"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+    ]);
+    let (stdout, stderr, ok) = h.run_mcp_pipe(&session);
+    assert!(ok, "stderr: {stderr}");
+    let all = frames(&stdout);
+    let ids: Vec<_> = all.iter().map(|f| f["id"].clone()).collect();
+    assert_eq!(ids, [serde_json::json!(0), serde_json::json!(1)], "{all:?}");
+    assert!(all.iter().all(|f| f.get("error").is_none()), "{all:?}");
+}

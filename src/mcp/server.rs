@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use super::protocol::{
     modern_version, stamp_cacheable, stamp_modern, InitializeResult, JsonRpcError, JsonRpcRequest,
@@ -8,6 +10,7 @@ use super::protocol::{
     INSTRUCTIONS, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, MODERN_PROTOCOL_VERSIONS,
     PARSE_ERROR,
 };
+use super::session::{Negotiated, Session};
 use super::tools::{all_resource_templates, all_resources, all_tools, execute_tool, read_resource};
 use super::validator::ToolValidator;
 
@@ -38,7 +41,7 @@ fn decode(trimmed: &str) -> Result<JsonRpcRequest, (Option<serde_json::Value>, J
 
 /// Handles a single incoming JSON-RPC 2.0 message line.
 /// Returns Some(response) if a response is expected, or None for notifications.
-pub async fn handle_message(line: &str) -> Option<JsonRpcResponse> {
+pub async fn handle_message(session: &Session, line: &str) -> Option<JsonRpcResponse> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -84,7 +87,7 @@ pub async fn handle_message(line: &str) -> Option<JsonRpcResponse> {
     }
 
     let method = req.method.clone();
-    let mut resp = dispatch(req, id).await?;
+    let mut resp = dispatch(session, req, id).await?;
     if modern {
         resp.result = resp
             .result
@@ -107,7 +110,11 @@ fn capabilities() -> ServerCapabilities {
     }
 }
 
-async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<JsonRpcResponse> {
+async fn dispatch(
+    session: &Session,
+    req: JsonRpcRequest,
+    id: Option<serde_json::Value>,
+) -> Option<JsonRpcResponse> {
     match req.method.as_str() {
         "initialize" => {
             let requested = req
@@ -116,6 +123,17 @@ async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(serde_json::Value::as_str);
             let version = super::protocol::negotiate_version(requested);
+            session.set_negotiated(Negotiated {
+                version: version.to_string(),
+                modern: false,
+                client: req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("capabilities"))
+                    .filter(|c| c.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+            });
             let result = InitializeResult {
                 protocol_version: version.to_string(),
                 capabilities: capabilities(),
@@ -224,17 +242,78 @@ async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<
     }
 }
 
-/// Runs the Model Context Protocol stdio server loop.
-/// Reads from stdin line-by-line and writes JSON-RPC responses to stdout.
-pub async fn run() -> Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin);
-    let mut raw = Vec::new();
+/// The tool that may ask the client to confirm (a public expose). Only a call
+/// that can wait on the client leaves the in-order queue: everything else keeps
+/// today's strict response order, which clients and the pipe tests rely on.
+const MAY_ELICIT: &str = "gtunnel_expose_tunnel";
 
-    // Bytes, not `lines()`: a line that is not UTF-8 is one client's mistake,
-    // and `lines()` reports it as an error that a `while let Ok` took for the
-    // end of input, so every request after it went unanswered with exit 0
+fn may_elicit(line: &str) -> bool {
+    serde_json::from_str::<Value>(line.trim()).is_ok_and(|v| {
+        v.get("method").and_then(Value::as_str) == Some("tools/call")
+            && v.pointer("/params/name").and_then(Value::as_str) == Some(MAY_ELICIT)
+    })
+}
+
+/// A client's answer to a server request: an `id`, a `result` or `error`, and
+/// no `method`. Anything else, malformed or not, is the handler's to judge.
+fn as_client_response(line: &[u8]) -> Option<(Value, Result<Value, Value>)> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let o = v.as_object()?;
+    if o.contains_key("method") {
+        return None;
+    }
+    let id = o.get("id")?.clone();
+    if let Some(result) = o.get("result") {
+        return Some((id, Ok(result.clone())));
+    }
+    o.get("error").map(|e| (id, Err(e.clone())))
+}
+
+fn reply(session: &Session, resp: Option<JsonRpcResponse>) -> Result<()> {
+    if let Some(resp) = resp {
+        session.send_line(serde_json::to_string(&resp)?);
+    }
+    Ok(())
+}
+
+/// Runs the Model Context Protocol stdio server.
+///
+/// Three tasks, because a tool call may now wait on the client: the writer is
+/// the only thing that touches stdout, the reader routes the client's answers
+/// to whoever asked and queues everything else, and the handler answers the
+/// queue in order.
+pub async fn run() -> Result<()> {
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    let session = Session::new(out_tx);
+    let mut writer = tokio::spawn(write_all(out_rx));
+
+    let (queue_tx, queue_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let work = async {
+        let reader = read_all(session.clone(), queue_tx);
+        let handler = handle_all(session.clone(), queue_rx);
+        tokio::try_join!(reader, handler)
+    };
+
+    let outcome = tokio::select! {
+        // The client closed its end: it has gone, which ends the session
+        // rather than failing it
+        done = &mut writer => return done.context("The writer task failed")?,
+        r = work => r,
+    };
+    outcome?;
+
+    // Every sender is gone once the tasks end, so the writer drains what is
+    // queued and finishes; waiting for it is what flushes the last responses
+    drop(session);
+    writer.await.context("The writer task failed")?
+}
+
+/// Bytes, not `lines()`: a line that is not UTF-8 is one client's mistake, and
+/// `lines()` reports it as an error that a `while let Ok` took for the end of
+/// input, so every request after it went unanswered with exit 0.
+async fn read_all(session: Session, queue: mpsc::UnboundedSender<Vec<u8>>) -> Result<()> {
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut raw = Vec::new();
     loop {
         raw.clear();
         let read = reader
@@ -242,26 +321,62 @@ pub async fn run() -> Result<()> {
             .await
             .context("Failed to read from stdin")?;
         if read == 0 {
-            break;
+            session.close();
+            return Ok(());
         }
-        let resp = match std::str::from_utf8(&raw) {
-            Ok(line) => handle_message(line).await,
-            Err(e) => Some(JsonRpcResponse::error(
-                None,
-                JsonRpcError::new(PARSE_ERROR, format!("Parse error: {e}")),
-            )),
-        };
-        if let Some(resp) = resp {
-            let serialized = serde_json::to_string(&resp)?;
-            match write_line(&mut stdout, &serialized).await {
-                // The client closed its end: it has gone, which ends the
-                // session rather than failing it
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
-                other => other?,
+        match as_client_response(&raw) {
+            Some((id, outcome)) => {
+                // An answer nobody is waiting for is dropped: a response is
+                // never itself answered
+                session.resolve(&id, outcome);
+            }
+            None => {
+                if queue.send(raw.clone()).is_err() {
+                    return Ok(());
+                }
             }
         }
     }
+}
 
+async fn handle_all(session: Session, mut queue: mpsc::UnboundedReceiver<Vec<u8>>) -> Result<()> {
+    let mut spawned = JoinSet::new();
+    while let Some(raw) = queue.recv().await {
+        match std::str::from_utf8(&raw) {
+            Ok(line) if may_elicit(line) => {
+                let session = session.clone();
+                let line = line.to_string();
+                spawned.spawn(async move {
+                    let resp = handle_message(&session, &line).await;
+                    reply(&session, resp)
+                });
+            }
+            Ok(line) => reply(&session, handle_message(&session, line).await)?,
+            Err(e) => reply(
+                &session,
+                Some(JsonRpcResponse::error(
+                    None,
+                    JsonRpcError::new(PARSE_ERROR, format!("Parse error: {e}")),
+                )),
+            )?,
+        }
+    }
+    // End of input closed the session, so a call waiting on the client has
+    // already resolved as unanswered; its response must still be queued
+    while let Some(done) = spawned.join_next().await {
+        done.context("A tool call task failed")??;
+    }
+    Ok(())
+}
+
+async fn write_all(mut lines: mpsc::UnboundedReceiver<String>) -> Result<()> {
+    let mut stdout = tokio::io::stdout();
+    while let Some(line) = lines.recv().await {
+        match write_line(&mut stdout, &line).await {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            other => other?,
+        }
+    }
     Ok(())
 }
 
