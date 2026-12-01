@@ -147,6 +147,12 @@ started dev.kubernetes
 left dev.cache stopped: impersonation-denied needs fixing first, a new login does not help
 ```
 
+An expired login found by the first client after a quick restart parks the same way. A restart
+the service manager makes within 10 minutes of a run that was listening skips gcloud's
+connection check, so gcloud does not fail at start; the first client that meets the expired
+login does, and the supervisor stops the tunnel with the same `auth expired` and the same exit
+([Restarts that skip the connection check](configuration.md#restarts-that-skip-the-connection-check)).
+
 `--account <name>` limits it to one account; without it every account is tried. The command
 exits 1 when a login still does not work or a start failed. The watchdog says it once per
 account, `dev: login expired, 4 tunnels stopped`, instead of one notification per tunnel.
@@ -180,6 +186,7 @@ emptied when its tunnel starts, so a line in it was written by the process runni
 | `reset by the client ..., the tunnel is still up` | The program on the local port closed its socket abruptly, usually because it crashed or was killed mid-transfer. The tunnel did not fail and was not restarted. At `debug` the log also shows gcloud's own `Connection reset by peer` traceback | Look at the client, not the tunnel. A MongoDB Compass renderer that runs out of memory on a large schema sample or diagram does this: sample fewer documents or fewer collections, and reconnect |
 | `Address already in use` | Another process holds the local port | `gtunnel doctor`, or set `--local-port` |
 | `remote port forwarding failed` | The relay still holds the listener of a session that is gone, usually after the laptop slept or changed network. The supervisor retries for a bounded time without spending the [restart budget](configuration.md#the-restart-budget); an updated relay drops the dead session in about 30 seconds | Wait. If it lasts minutes, run `gtunnel relay up`: a relay created before the keepalive settings existed gets them from it. `gtunnel restart` does not help |
+| `skipping gcloud's connection check: the last run was listening` | The service manager restarted a direct tunnel whose previous run was listening, so gcloud starts without the IAP WebSocket it opens to check the target. A closed port or missing permission then shows as `4003` or `4033` on the first client rather than at start, and the watchdog's restart checks again | Nothing. To check on every start, `restart.skip_connection_check = false` (`GTUNNEL_RESTART_SKIP_CONNECTION_CHECK`), see [the setting](configuration.md#restarts-that-skip-the-connection-check) |
 | `gcloud exited 0 on its own, restarting` | gcloud ended without being asked to, so the tunnel was down. The supervisor reports it as a failure (exit 1) so the service manager starts it again, and it does not spend the restart budget | Nothing, unless it repeats: then read the lines above it in the log for why gcloud keeps quitting |
 | `Too many open files` | The tunnel ran out of file descriptors | `gtunnel doctor` names the process holding them, see below |
 | `consider installing NumPy` | gcloud's Python has no NumPy | See NumPy below |

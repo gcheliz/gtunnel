@@ -189,6 +189,13 @@ pub fn ready_file_in(config_dir: &std::path::Path, label: &str) -> PathBuf {
     config_dir.join("run").join(format!("{label}.ready"))
 }
 
+/// Where a supervisor whose gcloud was listening leaves word, on an exit
+/// nobody asked for, that the next start may skip gcloud's connection check.
+/// See `commands::supervise::listened_beside` for the reading side.
+pub fn listened_file_in(config_dir: &std::path::Path, label: &str) -> PathBuf {
+    config_dir.join("run").join(format!("{label}.listened"))
+}
+
 /// Where `start` leaves word that someone asked for this start, so the
 /// supervisor it produces skips the random pause it takes after a login or a
 /// wake. See `commands::supervise::asked_beside` for the reading side.
