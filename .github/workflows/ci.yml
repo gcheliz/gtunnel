@@ -146,7 +146,7 @@ jobs:
       - name: Audit dependencies
         if: matrix.check == 'audit'
         run: |
-          cargo install cargo-deny --locked --version 0.20.2
+          cargo install cargo-deny --locked --version 0.21.0
           cargo deny --locked check
       - name: Check on the declared MSRV
         if: matrix.check == 'msrv'
@@ -154,5 +154,5 @@ jobs:
       - name: Lint the workflows
         if: matrix.check == 'zizmor'
         run: |
-          cargo install zizmor --locked --version 1.31.1
+          cargo install zizmor --locked --version 1.32.0
           zizmor --offline .github/workflows
