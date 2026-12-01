@@ -748,10 +748,11 @@ mod tests {
     async fn a_run_past_min_uptime_resets_the_count() {
         let dir = tempfile::tempdir().expect("tempdir");
         let history = dir.path().join("com.gtunnel.dev.db.restarts");
-        // The bound that can flake is the fast one: spawning and exiting `sh`
-        // must stay under min_uptime on a loaded runner, so keep it far above
-        // that cost. The long run's sleep only has to outlast the bound
-        let budget = tiny(2, Duration::from_millis(300));
+        // Only the fast bound can flake: spawning and exiting `sh` took over
+        // 300 ms under a loaded nextest run, so min_uptime stays seconds wide.
+        // The long side needs no margin, because a run is measured from before
+        // the spawn and `sleep` never returns early
+        let budget = tiny(2, Duration::from_secs(2));
         run_once(dir.path(), "exit 1", budget).await;
         run_once(dir.path(), "exit 1", budget).await;
         assert_eq!(
@@ -762,7 +763,7 @@ mod tests {
             2
         );
         // It worked for longer than min_uptime, then died
-        assert_eq!(run_once(dir.path(), "sleep 0.6; exit 1", budget).await, 1);
+        assert_eq!(run_once(dir.path(), "sleep 2.05; exit 1", budget).await, 1);
         assert_eq!(std::fs::read_to_string(&history).expect("history"), "");
         assert_eq!(
             run_once(dir.path(), "exit 1", budget).await,
