@@ -10,14 +10,20 @@ name: Mutants
 #   variant would run the fork's code with the base repository's token.
 on:
   pull_request:
+  # The whole crate, weekly: Monday 04:00 UTC, clear of the 08:00 release train
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
 
 # Nothing here publishes or comments
 permissions:
   contents: read
 
+# A newer push supersedes a pull request's run. The weekly run is never
+# cancelled: a dispatch on main queues behind it instead of throwing away hours.
 concurrency:
   group: mutants-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -82,38 +88,74 @@ jobs:
         if: always()
         env:
           STATUS: ${{ steps.mutate.outputs.status }}
-        run: |
-          python3 -I - >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          import json, os, pathlib
-          out = pathlib.Path("mutants.out")
-          status = os.environ.get("STATUS", "")
-          meaning = {
-              "0": "every mutant was caught",
-              "1": "cargo-mutants stopped before testing: bad arguments or an unreadable diff",
-              "2": "mutants survived: the tests do not notice these changes",
-              "3": "mutants timed out: probably an infinite loop the tests do not bound",
-              "4": "BROKEN RUN: the unmutated tree fails its tests, so no mutant was tested",
-          }.get(status, "the run did not finish")
-          outcomes = out / "outcomes.json"
-          if status == "0" and not outcomes.exists():
-              meaning = "nothing to mutate: the diff changes no Rust code"
-          print("## Mutants\n")
-          print(f"Exit {status or 'none'}: {meaning}")
-          if outcomes.exists():
-              print()
-              data = json.loads(outcomes.read_text())
-              for key in ("caught", "missed", "timeout", "unviable"):
-                  print(f"- {key}: {data.get(key, 0)}")
-              missed = out / "missed.txt"
-              if missed.exists() and missed.read_text().strip():
-                  print("\nMissed:\n\n```text")
-                  print(missed.read_text().rstrip())
-                  print("```")
-          PY
+        run: python3 -I .github/scripts/mutants-summary.py >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: mutants-out
+          path: mutants.out
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # Every mutant in the crate, in sixteen consecutive slices. Each slice builds
+  # and tests on its own runner; the summaries together are the survivor list.
+  # Sized from a local run: 5857 mutants at about 22 s each is 4.4 h per slice
+  # at eight, so sixteen slices, each with most of the 6 h job ceiling.
+  mutants-full:
+    if: github.event_name != 'pull_request'
+    name: mutants-full (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      # Restore only, as in mutants-diff
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants
+          save-if: false
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked --version 27.1.0
+      - name: Install cargo-nextest
+        run: |
+          set -euo pipefail
+          version=0.9.152
+          target=x86_64-unknown-linux-gnu
+          sha=d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+          tarball="$RUNNER_TEMP/cargo-nextest-$version-$target.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-$target.tar.gz"
+          echo "$sha  $tarball" | shasum -a 256 -c -
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$tarball" -C "$bin" cargo-nextest
+          "$bin/cargo-nextest" nextest --version
+      - name: Mutate
+        id: mutate
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          status=0
+          cargo mutants --in-place --no-shuffle --timeout 120 --shard "${SHARD}/16" || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Summary
+        if: always()
+        env:
+          STATUS: ${{ steps.mutate.outputs.status }}
+        run: python3 -I .github/scripts/mutants-summary.py >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-out-${{ matrix.shard }}
           path: mutants.out
           retention-days: 14
           if-no-files-found: ignore
