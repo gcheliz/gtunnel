@@ -18,10 +18,12 @@ WebSocket. Still, each connect to a direct tunnel costs one IAP connection to th
 (and a pre-auth sshd line on port 22), so the default of 20 samples is 20 of them. A jump
 tunnel's connect opens neither.
 
-`--first-byte` times each connect up to the first byte the far end sends, which is the
-IAP round trip. Only a far end that speaks first gives one (sshd on port 22 does); one
-that waits for the client (Postgres, HTTP) is counted under `silent` after `--wait`
-seconds, never as latency.
+`--first-byte` times each connect up to the first byte the far end sends: on a direct
+tunnel that is gcloud opening a new IAP WebSocket plus the far end's banner. Only a far
+end that speaks first gives one (sshd on port 22 does); one that waits for the client
+(Postgres, HTTP), or answers after `--wait` seconds, is counted under `silent`, never as
+latency. A connection closed or reset before a byte (gcloud could not reach the far end)
+is counted under `closed`.
 
 Every output starts with a `versions` block (gtunnel, gcloud, Python, and whether
 gcloud's Python imports NumPy the way gcloud would launch it), so a later run is only
@@ -32,6 +34,7 @@ It measures what this machine runs, not what IAP allows: Google publishes no lim
 """
 import argparse
 import json
+import math
 import os
 import platform
 import queue
@@ -73,14 +76,30 @@ def versions():
             pass
     python = output(["gcloud", "info", "--format=value(basic.python_location)"])
     if python and python.strip():
-        # gcloud's launcher adds -S (no site-packages) unless one of these is set.
-        site = os.environ.get("CLOUDSDK_PYTHON_SITEPACKAGES") or os.environ.get("VIRTUAL_ENV")
-        argv = [python.strip()] + ([] if site else ["-S"]) + ["-c", "import numpy"]
+        python = python.strip()
+        site = gcloud_loads_site_packages(os.environ, python)
+        argv = [python] + ([] if site else ["-S"]) + ["-c", "import numpy"]
         try:
             found["numpy"] = subprocess.run(argv, capture_output=True, check=False, timeout=60).returncode == 0
         except (OSError, subprocess.SubprocessError):
             pass
     return found
+
+
+def gcloud_loads_site_packages(env, python):
+    """Whether gcloud's launcher (bin/gcloud) would run `python` with site-packages, from the
+    environment it would start in. It drops -S when CLOUDSDK_PYTHON_SITEPACKAGES or VIRTUAL_ENV
+    is set, and sets one of them itself for its bundled Python or, when CLOUDSDK_PYTHON is
+    unset, by activating an enabled virtualenv under the gcloud config directory."""
+    if env.get("CLOUDSDK_PYTHON_SITEPACKAGES") or env.get("VIRTUAL_ENV"):
+        return True
+    if env.get("CLOUDSDK_PYTHON"):
+        return False
+    if "/platform/bundledpython" in python:
+        return True
+    config = env.get("CLOUDSDK_CONFIG") or os.path.join(env.get("HOME", os.path.expanduser("~")), ".config", "gcloud")
+    virtenv = os.path.join(config, "virtenv")
+    return os.path.isfile(os.path.join(virtenv, "bin", "activate")) and os.path.isfile(os.path.join(virtenv, "enabled"))
 
 
 def holders(port):
@@ -126,15 +145,17 @@ def connect_times(port, samples):
 
 
 def first_byte_times(port, samples, wait=5.0):
-    """Milliseconds from connecting to the far end's first byte, how many connections stayed
-    silent for `wait` seconds, and whether the port refused."""
-    times, silent = [], 0
+    """Milliseconds from connecting to the far end's first byte; how many connections stayed
+    silent for `wait` seconds (a far end that waits for the client, or one slower than `wait`);
+    how many were closed or reset before a byte (gcloud failing to reach the far end); and
+    whether the port refused."""
+    times, silent, closed = [], 0, 0
     for _ in range(samples):
         began = time.perf_counter()
         try:
             conn = socket.create_connection(("127.0.0.1", port), timeout=wait)
         except OSError:
-            return times, silent, True
+            return times, silent, closed, True
         with conn:
             conn.settimeout(max(0.0, wait - (time.perf_counter() - began)))
             try:
@@ -147,14 +168,14 @@ def first_byte_times(port, samples, wait=5.0):
             if byte:
                 times.append((time.perf_counter() - began) * 1000)
             else:
-                # Closed or reset before a byte: the far end did not answer, count it as silent.
-                silent += 1
-    return times, silent, False
+                closed += 1
+    return times, silent, closed, False
 
 
 def percentile(values, q):
+    """Nearest rank: the smallest value with at least q of the values at or below it."""
     ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, int(len(ordered) * q))]
+    return ordered[max(0, math.ceil(len(ordered) * q) - 1)]
 
 
 def summary(values, count="samples"):
@@ -175,11 +196,12 @@ def measure(port, samples, table, first_byte=False, wait=5.0):
         "commands": sorted({table[p][2].split()[0].rsplit("/", 1)[-1] for p in pids if p in table}),
         "first_byte_ms": None,
         "silent": 0,
+        "closed": 0,
     }
     if first_byte:
         # The first-byte connects replace the plain ones: each is an IAP connection on a
         # direct tunnel, so taking both would double the cost of a run.
-        times, row["silent"], refused = first_byte_times(port, samples, wait)
+        times, row["silent"], row["closed"], refused = first_byte_times(port, samples, wait)
         if times:
             row["first_byte_ms"] = summary(times)
     else:
@@ -226,8 +248,12 @@ def time_listening(argv, deadline=90.0):
     try:
         return _await_listening(child, lines, began, deadline)
     finally:
+        # Also on Ctrl-C: the child is in its own session, so the terminal's SIGINT missed it.
+        if child.poll() is None:
+            _kill_group(child)
         reader.join(timeout=5)
-        child.stdout.close()
+        if not reader.is_alive():
+            child.stdout.close()
 
 
 def _await_listening(child, lines, began, deadline):
@@ -238,7 +264,8 @@ def _await_listening(child, lines, began, deadline):
             _kill_group(child)
             return {"error": f"not listening after {deadline:g}s; last line: {last}", "exit": None}
         try:
-            line = lines.get(timeout=left)
+            # Short waits: a lock wait is not interrupted by Ctrl-C on macOS.
+            line = lines.get(timeout=min(left, 0.2))
         except queue.Empty:
             continue
         if line is None:

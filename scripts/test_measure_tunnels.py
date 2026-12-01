@@ -5,6 +5,7 @@
 import contextlib
 import importlib.util
 import os
+import signal
 import socket
 import sys
 import tempfile
@@ -18,8 +19,9 @@ m = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(m)
 
 
-def banner_server(banner):
-    """A local listener that accepts every connection and writes `banner` (None: never writes)."""
+def banner_server(banner, close=False):
+    """A local listener that accepts every connection and writes `banner` (None: never writes).
+    With close, it closes each connection straight away instead."""
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(16)
@@ -31,6 +33,9 @@ def banner_server(banner):
                 conn, _ = listener.accept()
             except OSError:
                 return
+            if close:
+                conn.close()
+                continue
             held.append(conn)
             if banner is not None:
                 conn.sendall(banner)
@@ -63,19 +68,28 @@ def path_without(command):
 class FirstByte(unittest.TestCase):
     def test_first_byte_is_timed_when_the_far_end_speaks_first(self):
         port = banner_server(b"SSH-2.0-test\r\n")
-        times, silent, refused = m.first_byte_times(port, 3, wait=1.0)
-        self.assertEqual((len(times), silent, refused), (3, 0, False))
+        times, silent, closed, refused = m.first_byte_times(port, 3, wait=1.0)
+        self.assertEqual((len(times), silent, closed, refused), (3, 0, 0, False))
 
     def test_a_far_end_that_waits_for_the_client_is_silent_not_slow(self):
         port = banner_server(None)
-        times, silent, refused = m.first_byte_times(port, 2, wait=0.2)
-        self.assertEqual((times, silent, refused), ([], 2, False))
+        times, silent, closed, refused = m.first_byte_times(port, 2, wait=0.2)
+        self.assertEqual((times, silent, closed, refused), ([], 2, 0, False))
 
     def test_a_silent_row_reports_no_first_byte_and_counts_the_silences(self):
         port = banner_server(None)
         row = m.measure(port, 2, {}, first_byte=True, wait=0.2)
         self.assertIsNone(row["first_byte_ms"])
         self.assertEqual(row["silent"], 2)
+
+    def test_a_far_end_that_closes_before_a_byte_is_closed_not_silent(self):
+        port = banner_server(None, close=True)
+        times, silent, closed, refused = m.first_byte_times(port, 3, wait=1.0)
+        self.assertEqual((times, silent, closed, refused), ([], 0, 3, False))
+
+    def test_a_row_keeps_closed_apart_from_silent(self):
+        row = m.measure(banner_server(None, close=True), 2, {}, first_byte=True, wait=1.0)
+        self.assertEqual((row["silent"], row["closed"]), (0, 2))
 
     def test_a_port_with_no_listener_is_refused_and_the_row_still_prints(self):
         row = m.measure(free_port(), 2, {}, first_byte=True)
@@ -103,6 +117,90 @@ class TimeListening(unittest.TestCase):
         self.assertIn("not listening", r["error"])
 
 
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def gone_soon(pid, seconds=3.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        if not alive(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+SPAWNS_A_GRANDCHILD = (
+    "import subprocess,sys,time;"
+    "g=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']);"
+    "open(sys.argv[1],'w').write(str(g.pid));"
+    "print('Listening on port [1].', file=sys.stderr, flush=True); time.sleep(30)"
+)
+
+
+class TimeListeningCleanup(unittest.TestCase):
+    def test_listening_kills_the_whole_process_group(self):
+        with tempfile.TemporaryDirectory() as d:
+            pidfile = os.path.join(d, "pid")
+            r = m.time_listening([sys.executable, "-c", SPAWNS_A_GRANDCHILD, pidfile], 10)
+            grandchild = int(Path(pidfile).read_text())
+        self.assertIn("seconds", r)
+        self.assertTrue(gone_soon(grandchild), "the command's own child outlived the measurement")
+
+    def test_an_interrupt_kills_the_command_and_returns_promptly(self):
+        with tempfile.TemporaryDirectory() as d:
+            pidfile = os.path.join(d, "pid")
+            script = "import os,sys,time; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(60)"
+            timer = threading.Timer(1.0, lambda: signal.raise_signal(signal.SIGINT)) if hasattr(signal, "raise_signal") else None
+            timer = timer or threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGINT))
+            began = time.perf_counter()
+            timer.start()
+            with self.assertRaises(KeyboardInterrupt):
+                m.time_listening([sys.executable, "-c", script, pidfile], 30)
+            elapsed = time.perf_counter() - began
+            child = int(Path(pidfile).read_text())
+        self.assertLess(elapsed, 8)
+        self.assertTrue(gone_soon(child), "Ctrl-C left the measured command running")
+
+
+class GcloudSitePackages(unittest.TestCase):
+    def config_with_virtenv(self, d, enabled):
+        os.makedirs(os.path.join(d, "virtenv", "bin"))
+        open(os.path.join(d, "virtenv", "bin", "activate"), "w").close()
+        if enabled:
+            open(os.path.join(d, "virtenv", "enabled"), "w").close()
+
+    def test_an_enabled_virtenv_loads_site_packages(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.config_with_virtenv(d, enabled=True)
+            self.assertTrue(m.gcloud_loads_site_packages({"CLOUDSDK_CONFIG": d}, "/x/virtenv/bin/python3"))
+
+    def test_a_virtenv_that_is_not_enabled_runs_with_dash_s(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.config_with_virtenv(d, enabled=False)
+            self.assertFalse(m.gcloud_loads_site_packages({"CLOUDSDK_CONFIG": d}, "/usr/bin/python3"))
+
+    def test_cloudsdk_python_skips_the_virtenv(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.config_with_virtenv(d, enabled=True)
+            env = {"CLOUDSDK_CONFIG": d, "CLOUDSDK_PYTHON": "/usr/bin/python3"}
+            self.assertFalse(m.gcloud_loads_site_packages(env, "/usr/bin/python3"))
+
+    def test_the_sitepackages_variable_loads_site_packages(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = {"CLOUDSDK_CONFIG": d, "CLOUDSDK_PYTHON_SITEPACKAGES": "1"}
+            self.assertTrue(m.gcloud_loads_site_packages(env, "/usr/bin/python3"))
+
+    def test_bundled_python_loads_site_packages(self):
+        with tempfile.TemporaryDirectory() as d:
+            python = "/sdk/platform/bundledpythonunix/bin/python3"
+            self.assertTrue(m.gcloud_loads_site_packages({"CLOUDSDK_CONFIG": d}, python))
+
+
 class Versions(unittest.TestCase):
     def test_versions_survive_a_missing_gcloud(self):
         with path_without("gcloud"):
@@ -113,6 +211,9 @@ class Versions(unittest.TestCase):
 
 
 class Summary(unittest.TestCase):
+    def test_p95_of_twenty_is_the_nineteenth_not_the_max(self):
+        self.assertEqual(m.summary([float(n) for n in range(1, 21)])["p95"], 19.0)
+
     def test_summary_of_runs(self):
         self.assertEqual(m.summary([1.0, 2.0, 3.0]), {"median": 2.0, "p95": 3.0, "max": 3.0, "samples": 3})
 
