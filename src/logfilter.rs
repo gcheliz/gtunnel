@@ -491,6 +491,13 @@ impl Correlator {
     /// reason for this exit: the user may have logged in again since and the
     /// tunnel died of the network. Only stop-class lines are kept, so a network
     /// line printed after the login one does not hide it.
+    /// The newest line this run logged that stops the tunnel, however long
+    /// ago. For a supervisor that ends gcloud itself on such a line, where the
+    /// distance to gcloud's own exit, which the window measures, means nothing.
+    pub fn stopping_seen(&self) -> Option<crate::failure::Failure> {
+        self.last_stopping.map(|(_, failure)| failure)
+    }
+
     pub fn stopping_failure(&self, now: Instant) -> Option<crate::failure::Failure> {
         self.last_stopping
             .filter(|(at, _)| now.saturating_duration_since(*at) <= self.auth_exit_window)

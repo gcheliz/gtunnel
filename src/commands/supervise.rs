@@ -52,17 +52,17 @@ async fn takeover_stalled(conn: &crate::logfilter::SharedCorrelator, grace: Opti
 /// gcloud does not exit when a client finds the login expired, it logs the
 /// traceback and keeps listening, so the supervisor ends it the way the check
 /// would have.
-async fn credential_refused(conn: &crate::logfilter::SharedCorrelator, armed: bool) {
+async fn credential_refused(
+    conn: &crate::logfilter::SharedCorrelator,
+    armed: bool,
+) -> crate::failure::Failure {
     if !armed {
         return std::future::pending().await;
     }
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if lock(conn)
-            .stopping_failure(std::time::Instant::now())
-            .is_some()
-        {
-            return;
+        if let Some(failure) = lock(conn).stopping_seen() {
+            return failure;
         }
     }
 }
@@ -247,6 +247,9 @@ pub async fn supervise(
 
     let mut asked_to_stop = false;
     let mut takeover_restart = false;
+    // Kept apart from the log's window: the supervisor ended gcloud seconds
+    // after the line, so the window would forget a failure it acted on
+    let mut refused = None;
     let status = {
         let pgid = child.id().map(|id| id as i32);
         let status = tokio::select! {
@@ -268,7 +271,8 @@ pub async fn supervise(
             }
             // A client found the login expired: the exit below is the one a
             // failed connection check would have produced
-            _ = credential_refused(&conn, skipped) => {
+            failure = credential_refused(&conn, skipped) => {
+                refused = Some(failure);
                 crate::proc::stop_group(&mut child, pgid, crate::proc::STOP_GRACE).await?
             }
         };
@@ -313,7 +317,7 @@ pub async fn supervise(
     if let Some((dir, port)) = &probes {
         crate::probe::unwatch_probes(dir, *port);
     }
-    let stopping = lock(&conn).stopping_failure(std::time::Instant::now());
+    let stopping = refused.or_else(|| lock(&conn).stopping_failure(std::time::Instant::now()));
     // Warm for the next start only when nobody stopped it and nothing that a
     // restart cannot fix was logged: those starts keep the check
     if let Some(ready) = &ready_file

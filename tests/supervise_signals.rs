@@ -44,7 +44,16 @@ impl Supervisor {
     // script is the argv the supervisor chose. The supervisor's stderr is kept
     // in {dir}/supervisor.err.
     fn start_listener_in(dir: &std::path::Path, script: &str, extra: &[&str]) -> Self {
-        Self::spawn(dir, script, extra, "0", &[], LISTENER_WORDS)
+        Self::start_listener_env(dir, script, extra, &[])
+    }
+
+    fn start_listener_env(
+        dir: &std::path::Path,
+        script: &str,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> Self {
+        Self::spawn(dir, script, extra, "0", env, LISTENER_WORDS)
     }
 
     fn spawn(
@@ -444,4 +453,30 @@ fn a_refused_port_after_a_skipped_check_is_left_to_the_watchdog() {
     assert!(!dir.join("run/t.auth").exists());
     sup.term();
     exits(&mut sup);
+}
+
+#[test]
+fn an_expired_login_after_a_skipped_check_parks_whatever_the_auth_exit_window() {
+    // The window bounds how close to gcloud's own exit a line must be; here
+    // the supervisor ends gcloud, seconds after the line, and must still park
+    let (_keep, dir) = run_dir();
+    fs::write(dir.join("run/t.listened"), "").unwrap();
+    let flags = [LISTENER_FLAGS, &["--auth-marker", "{dir}/run/t.auth"]].concat();
+    let script = format!("{LISTENING}; echo '{REAUTH_TRACE}' >&2; exec sleep 30");
+    let mut sup = Supervisor::start_listener_env(
+        &dir,
+        &script,
+        &flags,
+        &[("GTUNNEL_LOGS_AUTH_EXIT_WINDOW", "1ms")],
+    );
+    let park = if cfg!(target_os = "macos") { 0 } else { 78 };
+    assert_eq!(exits(&mut sup), Some(park));
+    assert_eq!(
+        fs::read_to_string(dir.join("run/t.auth")).unwrap().trim(),
+        "login-expired"
+    );
+    assert!(
+        !dir.join("run/t.listened").exists(),
+        "a parked run is not warm"
+    );
 }
