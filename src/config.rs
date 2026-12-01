@@ -2390,4 +2390,227 @@ mod tests {
             assert_eq!(load_config().unwrap(), cfg);
         });
     }
+
+    /// Generated inputs for the one promise `docs/configuration.md` makes about
+    /// a save: what this version does not know survives it. The examples above
+    /// sample that; these draw the shapes nobody wrote down.
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+
+        fn word() -> impl Strategy<Value = String> {
+            "[a-z][a-z0-9-]{0,10}"
+        }
+
+        fn deadline() -> impl Strategy<Value = String> {
+            "[1-9][0-9]{0,2}(s|m)"
+        }
+
+        fn account(name: String) -> impl Strategy<Value = Account> {
+            (word(), word()).prop_map(move |(project, default_zone)| Account {
+                project,
+                default_zone,
+                ..sample_account(&name)
+            })
+        }
+
+        /// Names are unique because a duplicate is refused at the edge and the
+        /// merge matches rows by name. The `OPTIONAL_KEYS` fields stay unset:
+        /// a save deletes those when unset, which is not the survival contract.
+        fn config() -> impl Strategy<Value = Config> {
+            (
+                word(),
+                deadline(),
+                deadline(),
+                prop::collection::vec(word(), 0..=3),
+            )
+                .prop_flat_map(
+                    |(selected_account, start_deadline, interval, names)| {
+                        let mut seen = Vec::<String>::new();
+                        for n in names {
+                            if !seen.contains(&n) {
+                                seen.push(n);
+                            }
+                        }
+                        let accounts: Vec<_> = seen.into_iter().map(account).collect();
+                        accounts.prop_map(move |accounts| {
+                            let mut c = Config {
+                                selected_account: selected_account.clone(),
+                                start_deadline: start_deadline.clone(),
+                                accounts,
+                                ..Config::default()
+                            };
+                            c.watch.interval = interval.clone();
+                            c
+                        })
+                    },
+                )
+        }
+
+        /// The same rows by name and order with every drawn value redrawn: a row
+        /// the save drops loses its unknown keys by design (`merge_array`), so
+        /// survival is only promised for rows that stay.
+        fn edited(old: Config) -> impl Strategy<Value = Config> {
+            let rows: Vec<_> = old.accounts.iter().map(|_| (word(), word())).collect();
+            (word(), deadline(), deadline(), rows).prop_map(
+                move |(selected_account, start_deadline, interval, rows)| {
+                    let mut c = old.clone();
+                    c.selected_account = selected_account;
+                    c.start_deadline = start_deadline;
+                    c.watch.interval = interval;
+                    for (a, (project, zone)) in c.accounts.iter_mut().zip(rows) {
+                        a.project = project;
+                        a.default_zone = zone;
+                    }
+                    c
+                },
+            )
+        }
+
+        /// The line ranges, as insertion points, where a line belongs to the
+        /// intended table: before the first header (top level), and from just
+        /// below `[watch]` or an `[[accounts]]` header to just above the next
+        /// header. A comment placed last in a table is read by toml_edit as the
+        /// next header's prefix, which is fine for survival and is why the
+        /// removed-account property puts its key right under the header.
+        fn slots(lines: &[&str]) -> Vec<(usize, usize)> {
+            let headers: Vec<usize> = (0..lines.len())
+                .filter(|&i| lines[i].starts_with('['))
+                .collect();
+            let end_after = |i: usize| {
+                headers
+                    .iter()
+                    .copied()
+                    .find(|&h| h > i)
+                    .unwrap_or(lines.len())
+            };
+            let mut out = vec![(0, headers.first().copied().unwrap_or(lines.len()))];
+            for &h in &headers {
+                if lines[h] == "[watch]" || lines[h] == "[[accounts]]" {
+                    out.push((h + 1, end_after(h)));
+                }
+            }
+            out
+        }
+
+        /// Inserts 0-5 comments and 0-3 unknown keys into `base` at line
+        /// boundaries, and returns the text with the lines it added. Unknown
+        /// keys carry an `x_` prefix no real key has and a counter, so none
+        /// shadows a real key or repeats inside a table.
+        fn decorated(base: String) -> impl Strategy<Value = (String, Vec<String>)> {
+            let comment = "# [\\PC]{0,40}";
+            let value = "[ !#-\\[\\]-~]{0,10}";
+            let place = (any::<prop::sample::Index>(), any::<prop::sample::Index>());
+            (
+                prop::collection::vec((comment, place.clone()), 0..=5),
+                prop::collection::vec(("[a-z]{1,8}", value, place), 0..=3),
+            )
+                .prop_map(move |(comments, keys)| {
+                    let lines: Vec<&str> = base.lines().collect();
+                    let slots = slots(&lines);
+                    let mut added: Vec<String> = Vec::new();
+                    let mut at: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+                    let mut put =
+                        |line: String, (s, p): (prop::sample::Index, prop::sample::Index)| {
+                            let (lo, hi) = slots[s.index(slots.len())];
+                            let row = lo + p.index(hi - lo + 1);
+                            added.push(line.clone());
+                            at.entry(row).or_default().push(line);
+                        };
+                    for (c, place) in comments {
+                        put(c, place);
+                    }
+                    for (n, (name, v, place)) in keys.into_iter().enumerate() {
+                        put(format!("x_{name}{n} = \"{v}\""), place);
+                    }
+                    let mut text = String::new();
+                    for i in 0..=lines.len() {
+                        for l in at.get(&i).into_iter().flatten() {
+                            text.push_str(l);
+                            text.push('\n');
+                        }
+                        if let Some(l) = lines.get(i) {
+                            text.push_str(l);
+                            text.push('\n');
+                        }
+                    }
+                    (text, added)
+                })
+        }
+
+        fn has_line(text: &str, line: &str) -> bool {
+            text.lines().any(|l| l == line)
+        }
+
+        /// `old`, its decorated text, the lines added, and the edited `new`.
+        fn scenario() -> impl Strategy<Value = (Config, String, Vec<String>, Config)> {
+            config().prop_flat_map(|old| {
+                let base = toml::to_string_pretty(&old).expect("serialize");
+                (decorated(base), edited(old.clone()))
+                    .prop_map(move |((text, added), new)| (old.clone(), text, added, new))
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn a_save_keeps_every_comment_and_unknown_key(
+                (_old, existing, inserted, new) in scenario()
+            ) {
+                let out = merge_into_existing(&existing, &new).unwrap();
+                for l in &inserted {
+                    prop_assert!(has_line(&out, l), "{l:?} lost:\n{out}");
+                }
+            }
+
+            #[test]
+            fn a_save_round_trips_the_values(
+                (_old, existing, _inserted, new) in scenario()
+            ) {
+                let out = merge_into_existing(&existing, &new).unwrap();
+                prop_assert_eq!(toml::from_str::<Config>(&out).unwrap(), new);
+            }
+
+            #[test]
+            fn a_second_save_of_the_same_config_changes_nothing(
+                (_old, existing, _inserted, new) in scenario()
+            ) {
+                let out = merge_into_existing(&existing, &new).unwrap();
+                prop_assert_eq!(merge_into_existing(&out, &new).unwrap(), out);
+            }
+
+            #[test]
+            fn a_removed_account_takes_its_unknown_keys_with_it(
+                names in prop::collection::btree_set(word(), 2..=3),
+                gone in any::<prop::sample::Index>(),
+            ) {
+                let names: Vec<String> = names.into_iter().collect();
+                let old = Config {
+                    accounts: names.iter().map(|n| sample_account(n)).collect(),
+                    ..Config::default()
+                };
+                let key = |n: &str| format!("x_{n} = \"v\"");
+                let mut existing = String::new();
+                for line in toml::to_string_pretty(&old).unwrap().lines() {
+                    existing.push_str(line);
+                    existing.push('\n');
+                    if line == "[[accounts]]" {
+                        // the next header is this account's, in file order
+                        let n = existing.matches("[[accounts]]").count() - 1;
+                        existing.push_str(&key(&names[n]));
+                        existing.push('\n');
+                    }
+                }
+                let removed = gone.index(names.len());
+                let mut new = old.clone();
+                new.accounts.remove(removed);
+                let out = merge_into_existing(&existing, &new).unwrap();
+                for (i, n) in names.iter().enumerate() {
+                    prop_assert_eq!(has_line(&out, &key(n)), i != removed, "{}:\n{}", n, out);
+                }
+            }
+        }
+    }
 }

@@ -1195,4 +1195,16 @@ mod tests {
         );
         holder.join().unwrap();
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn validate_config_refuses_or_accepts_any_text_without_panicking(t in any::<String>()) {
+                let _ = validate_config(&t);
+            }
+        }
+    }
 }
