@@ -34,6 +34,39 @@ impl Supervisor {
 
     fn start_env(script: &str, extra: &[&str], jitter: &str, env: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
+        Self::spawn(dir, script, extra, jitter, env, Stdio::null())
+    }
+
+    // A supervisor whose gcloud fails the way an offline one does, started as
+    // `gtunnel start` would (the asked marker excuses it from the start
+    // spread), with its stderr kept so the test can read what it logged
+    fn start_offline(jitter: &str, env: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir_all(dir.path().join("run")).unwrap();
+        fs::write(dir.path().join("run/t.asked"), "").unwrap();
+        Self::spawn(
+            dir,
+            "echo 'Could not resolve host: tunnel.cloudproxy.app' >&2; exit 1",
+            &[
+                "--crash-marker",
+                "{dir}/run/crash",
+                "--ready-file",
+                "{dir}/run/t.ready",
+            ],
+            jitter,
+            env,
+            Stdio::piped(),
+        )
+    }
+
+    fn spawn(
+        dir: tempfile::TempDir,
+        script: &str,
+        extra: &[&str],
+        jitter: &str,
+        env: &[(&str, &str)],
+        stderr: Stdio,
+    ) -> Self {
         let path = dir.path().to_path_buf();
         let child = Command::new(env!("CARGO_BIN_EXE_gtunnel"))
             .arg("__supervise")
@@ -54,7 +87,7 @@ impl Supervisor {
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .expect("spawn gtunnel");
         Self {
@@ -62,6 +95,14 @@ impl Supervisor {
             dir: path,
             _dir: dir,
         }
+    }
+
+    fn stderr(&mut self) -> String {
+        let mut text = String::new();
+        if let Some(mut err) = self.child.stderr.take() {
+            let _ = err.read_to_string(&mut text);
+        }
+        text
     }
 
     fn term(&self) {
@@ -246,4 +287,69 @@ fn a_session_iap_would_not_resume_is_left_to_gcloud_unless_asked() {
     );
     sup.term();
     assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
+}
+
+/// Something that answers where IAP would, so the gate passes without the
+/// network. Held for the test; the gate only needs the connect to succeed.
+fn fake_iap() -> (std::net::TcpListener, String) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    (listener, addr)
+}
+
+const CHANGED: &str = "the network changed and IAP is reachable: retrying now";
+
+#[test]
+fn a_network_change_ends_the_outage_wait_early() {
+    let (_iap, addr) = fake_iap();
+    let began = Instant::now();
+    // Pinned to the top of the draw: the network wait is its full 10 s, and
+    // the spread after the change its full 5 s
+    let mut sup = Supervisor::start_offline(
+        "1",
+        &[
+            ("GTUNNEL_TEST_IAP_ENDPOINT", &addr),
+            ("GTUNNEL_TEST_NETWORK_CHANGE_MS", "200"),
+        ],
+    );
+    assert!(
+        poll(BOUND, || sup.child.try_wait().unwrap().is_some()),
+        "the supervisor never ended its wait"
+    );
+    let took = began.elapsed();
+    // 0.2 s to the change, 2 s to settle, 5 s of spread: well before the 10 s
+    assert!(took >= Duration::from_millis(6_900), "too soon: {took:?}");
+    assert!(
+        took < Duration::from_millis(9_500),
+        "the full wait ran: {took:?}"
+    );
+    assert_eq!(sup.child.wait().unwrap().code(), Some(1));
+    assert!(sup.stderr().contains(CHANGED));
+    // Counted as it always was, and never a failure of the tunnel
+    assert_eq!(
+        fs::read_to_string(sup.dir.join("run/crash.netfails")).unwrap(),
+        "1\n"
+    );
+    assert!(!sup.dir.join("run/crash").exists());
+}
+
+#[test]
+fn the_switch_off_keeps_the_full_wait() {
+    let (_iap, addr) = fake_iap();
+    let began = Instant::now();
+    let mut sup = Supervisor::start_offline(
+        "0.3",
+        &[
+            ("GTUNNEL_TEST_IAP_ENDPOINT", &addr),
+            ("GTUNNEL_TEST_NETWORK_CHANGE_MS", "200"),
+            ("GTUNNEL_RESTART_NETWORK_CHANGE", "off"),
+        ],
+    );
+    assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
+    assert!(
+        began.elapsed() >= Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(!sup.stderr().contains("network changed"));
 }
