@@ -37,6 +37,13 @@ level ([One level, two scales](troubleshooting.md#one-level-two-scales)). The se
 `PYTHONUNBUFFERED=1`: Python block-buffers a stdout that is not a terminal, so a line would
 wait for 4 KiB or the process exit.
 
+Before it listens, gcloud opens and closes one IAP WebSocket to check the target (local-port
+mode only). A restart the service manager makes on its own, within 10 minutes of a run that
+listened, adds `--iap-tunnel-disable-connection-check` and saves that handshake; a start a
+person or the watchdog asked for keeps it. The supervisor of such a run ends gcloud itself on a
+credential failure a client meets, since gcloud no longer exits on one. See [Restarts that
+skip the connection check](configuration.md#restarts-that-skip-the-connection-check).
+
 With `--dest-group` the target is an IAP destination group instead of an instance, which
 reaches a host that is not a compute instance.
 
