@@ -258,7 +258,7 @@ that level on the tunnel's start at login.
 
 ## Settings the environment can override
 
-Twenty-one keys of `config.toml` have a variable each, and so do the five `[restart]` keys; every
+Thirty keys of `config.toml` have a variable each, and so do the five `[restart]` keys; every
 one is in the table under [Environment](#environment). Where they disagree the variable wins,
 always: there is no key that opts out, so a value edited in the file that has no effect has one
 cause, and `gtunnel doctor` names it.
@@ -431,6 +431,31 @@ so the `GTUNNEL_RESTART_*` variables set at start or install are written into it
 definition; one exported later arrives on the next `start` or `restart`. Cost: a tunnel that
 needs longer than `min_uptime` to come up and keeps failing is judged fast-failing.
 
+### Restarts that skip the connection check
+
+In local-port mode (`instance` and `dest_group` tunnels) gcloud opens and closes one IAP
+WebSocket before it listens, to fail early on a closed port or an expired login. When gcloud
+reached `Listening on port` and then exited without anyone asking (a crash, gcloud exiting 0,
+the `4077` restart), the supervisor leaves `run/<label>.listened`. The next supervisor takes
+it, once, and if it is at most 10 minutes old and the start was not asked for, it adds
+`--iap-tunnel-disable-connection-check` and logs `skipping gcloud's connection check: the last
+run was listening`. Jump, SOCKS and expose tunnels run gcloud with `--listen-on-stdin`, which
+has no check, so they never get the flag.
+
+| Case | Check |
+|---|---|
+| `start`, `restart`, `add -s`, the watchdog restarting a tunnel that stopped answering | Kept: these write `run/<label>.asked` |
+| A login or wake loading every job, or a stop with SIGTERM | Kept: nothing was listening, or `stop` left no marker |
+| `restart.skip_connection_check = false` (`GTUNNEL_RESTART_SKIP_CONNECTION_CHECK`) | Kept on every start |
+| A service-manager restart within 10 minutes of a run that listened | Skipped |
+
+A run that skipped the check still parks on an expired login: the first client that finds it
+logs the traceback, and the supervisor ends gcloud with the same exit and `run/<label>.auth`
+a failed check would have produced. A closed port (`4003`) or a missing IAM binding (`4033`)
+is not a credential failure, so that run keeps listening and refusing; the watchdog's probe
+sees it, and its restart is asked for, so it checks again. Without the watchdog the tunnel
+refuses until `gtunnel restart <name>`. See [decision 25](decisions.md#25-a-restart-of-a-tunnel-that-was-listening-skips-gclouds-connection-check).
+
 The first command after an upgrade compares each installed service definition with the one
 the new binary writes, and rewrites each that differs, such as one without `--crash-marker`.
 
@@ -466,6 +491,7 @@ precedence are under [Settings the environment can override](#settings-the-envir
 | `GTUNNEL_NOTIFICATIONS` | `GTUNNEL_NO_NOTIFY` | `notifications.enabled` | `false` | Whether desktop notifications are raised, by every command. For tests and diagnostics. See [Notifications](commands.md#notifications) |
 | `GTUNNEL_NOTIFICATION_STYLE` | | `notifications.style` | `plain` | `plain` or `rich`: how a notification looks. `rich` adds a glyph to the title, an urgency and category on Linux, and a subtitle and sound on macOS. See [Notifications](commands.md#notifications) |
 | `GTUNNEL_RESTART_TAKEOVER_FAILED` | | `restart.takeover_failed` | `false` | When true, a gcloud that IAP refused to resume after a network change (close code `4077`) is ended 30 seconds after the first refusal, so a fresh session starts at once instead of after gcloud's own 15 minutes of retries. The restart is not counted in the restart budget. Connections open at the time are lost either way. See [what the log says](troubleshooting.md#what-the-log-says-and-what-it-means) |
+| `GTUNNEL_RESTART_SKIP_CONNECTION_CHECK` | | `restart.skip_connection_check` | `true` | When true, a restart of a direct tunnel that nobody asked for, whose previous run was listening at most 10 minutes earlier, starts gcloud with `--iap-tunnel-disable-connection-check`, saving the IAP WebSocket gcloud opens and closes before it listens. `start`, `restart`, a login or a wake, and the watchdog's restarts keep the check. Set `false` to check on every start. See [Restarts that skip the connection check](#restarts-that-skip-the-connection-check) |
 | `GTUNNEL_NOTIFICATION_OSASCRIPT` | | `notifications.osascript` | `true` | macOS only. Whether `osascript` is tried after `terminal-notifier`. Off, a Mac without `terminal-notifier` shows nothing. See [decision 23](decisions.md#23-osascript-is-the-last-notifier-and-can-be-switched-off) |
 | `GTUNNEL_NOTIFICATION_BACKEND` | | `notifications.backend` | `auto` | `auto` or `terminal`. `terminal` asks the terminal the TUI is open in to show the notification first, by escape sequence, and falls back to the platform's notifiers when the TUI is closed or the terminal cannot. See [Notifications](commands.md#notifications) |
 | `GTUNNEL_EDITOR` | | `editor`, and `VISUAL` and `EDITOR` | none | The editor `e` opens in the TUI's config page |
