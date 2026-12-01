@@ -68,10 +68,12 @@ jobs:
       - name: Measure
         id: cov
         run: cargo llvm-cov nextest --profile ci --locked --summary-only --fail-under-lines 0 > coverage.txt 2>&1
-      # Runs when the floor fails too: that is the run whose numbers matter
+      # Runs when the floor fails too: that is the run whose numbers matter. The
+      # report goes to the log as well, where `gh run view --log` can read it.
       - name: Summary
         if: always()
         run: |
+          cat coverage.txt
           {
             echo '## Coverage'
             echo '```text'
