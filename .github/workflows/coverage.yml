@@ -65,9 +65,11 @@ jobs:
           cargo nextest --version
       # Redirected, not piped through tee: a pipe would report tee's status and
       # hide a failed floor. The summary step reads the file.
+      # baseline 91.57% lines on ubuntu-24.04, 2026-12-01; floor is 2 points under
+      # (the lower of two runs: a child process killed by a test writes no profile)
       - name: Measure
         id: cov
-        run: cargo llvm-cov nextest --profile ci --locked --summary-only --fail-under-lines 0 > coverage.txt 2>&1
+        run: cargo llvm-cov nextest --profile ci --locked --summary-only --fail-under-lines 89 > coverage.txt 2>&1
       # Runs when the floor fails too: that is the run whose numbers matter. The
       # report goes to the log as well, where `gh run view --log` can read it.
       - name: Summary
