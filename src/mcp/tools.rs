@@ -732,7 +732,7 @@ async fn run_status(run: &crate::ephemeral::EphemeralRecord) -> ToolCallResult {
 /// Whether a public expose is confirmed over `elicitation/create`. Only the
 /// handshake era asks this way: a stateless request has no connection to ask on,
 /// and its question is a result the client answers by retrying, not a request.
-fn asks_first(session: &Session, call: Option<&Value>) -> bool {
+pub(crate) fn asks_first(session: &Session, call: Option<&Value>) -> bool {
     matches!(modern_version(call), Ok(None))
         && session.supports_for(Capability::ElicitationForm, call)
 }
@@ -1359,14 +1359,13 @@ mod health_uri_tests {
     }
 
     #[test]
-    fn the_template_is_one_health_entry_whose_cells_are_counted() {
+    fn the_template_is_one_health_entry() {
         let t = all_resource_templates();
         assert_eq!(t.len(), 1);
         assert_eq!(
             t[0].uri_template,
             "gtunnel://tunnels/{account}/{name}/health"
         );
-        assert_eq!(t[0].uri_template.chars().count(), 41);
     }
 }
 

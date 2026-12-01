@@ -2713,6 +2713,12 @@ fn a_2024_session_is_sent_progress_without_a_message() {
 /// whole of `expose_tunnel` runs: a catch-all mock per verb, shaped like
 /// `src/expose/routes.rs`'s own.
 async fn mount_a_working_relay(gcp: &MockServer) {
+    mount_a_slow_relay(gcp, Duration::ZERO).await;
+}
+
+/// [`mount_a_working_relay`] with every write held for `delay`, so a client
+/// can leave while the build is between stages.
+async fn mount_a_slow_relay(gcp: &MockServer, delay: Duration) {
     use wiremock::matchers::{method, path_regex};
     use wiremock::{Mock, ResponseTemplate};
     let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
@@ -2746,7 +2752,7 @@ async fn mount_a_working_relay(gcp: &MockServer) {
     }
     for verb in ["POST", "PUT", "PATCH"] {
         Mock::given(method(verb))
-            .respond_with(ok(done.clone()))
+            .respond_with(ok(done.clone()).set_delay(delay))
             .mount(gcp)
             .await;
     }
@@ -2810,4 +2816,137 @@ async fn expose_reports_each_stage() {
     // Nothing follows the response
     assert!(s.next(Duration::from_millis(300)).is_none());
     assert!(s.close().status.success());
+}
+
+/// The responses to `calls` pairs of an expose then a ping, sent back to back
+/// without waiting, as the ids they arrive in.
+fn ids_of_expose_ping_pairs(s: &mut McpSession, calls: u64, public: bool) -> Vec<u64> {
+    for i in 0..calls {
+        s.send(serde_json::json!({
+            "jsonrpc": "2.0", "id": 100 + i, "method": "tools/call",
+            "params": {
+                "name": "gtunnel_expose_tunnel",
+                "arguments": {"name": "web", "target": "3000", "public": public},
+            },
+        }));
+        s.send(serde_json::json!({"jsonrpc": "2.0", "id": 200 + i, "method": "ping"}));
+    }
+    (0..calls * 2)
+        .map(|_| s.next(SOON).expect("a response")["id"].as_u64().unwrap())
+        .collect()
+}
+
+fn in_send_order(calls: u64) -> Vec<u64> {
+    (0..calls).flat_map(|i| [100 + i, 200 + i]).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_without_elicitation_gets_its_responses_in_the_order_it_asked() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), &[]);
+    assert_eq!(
+        ids_of_expose_ping_pairs(&mut s, 20, false),
+        in_send_order(20)
+    );
+    assert!(s.close().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_expose_by_a_client_that_can_elicit_keeps_its_place_in_the_queue() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    assert_eq!(
+        ids_of_expose_ping_pairs(&mut s, 20, false),
+        in_send_order(20)
+    );
+    assert!(s.close().status.success());
+}
+
+/// A client that reads one progress line and then closes its end of stdout
+/// must not cut the call short: the build ends committed, with no reservation
+/// left for `doctor` to clear.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expose_finishes_when_the_client_stops_reading_mid_call() {
+    use std::io::{BufRead, BufReader};
+    let gcp = MockServer::start().await;
+    mount_a_slow_relay(&gcp, Duration::from_millis(400)).await;
+    let h = Harness::build(
+        &[("gcloud", common::LOGGED_IN_STUB), SERVICE_MANAGER],
+        RELAY_CONFIG,
+        Some(TUNNELS),
+    )
+    .with_env("GTUNNEL_NO_DISCOVERY", "1")
+    .with_gcp(&gcp);
+    let mut child = h
+        .command(&["mcp"], &[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn gtunnel mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let init = serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "t", "version": "0"},
+        },
+    });
+    writeln!(stdin, "{init}").unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        tool_call_line(
+            EXPOSE_CALL_ID,
+            "gtunnel_expose_tunnel",
+            serde_json::json!({"name": "web", "target": "3000"}),
+            Some(serde_json::json!({"progressToken": 9})),
+        )
+    )
+    .unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.contains("notifications/progress"), "{line}");
+
+    // Gone, mid-call: the next frame the server writes has nowhere to go
+    drop(stdout);
+    drop(stdin);
+    let ended = common::poll(Duration::from_secs(20), || {
+        child.try_wait().unwrap().is_some()
+    });
+    if !ended {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    assert!(ended && status.success(), "{status:?}");
+
+    let saved = tunnels_toml(&h);
+    assert!(saved.contains("name = \"web\""), "{saved}");
+    assert!(!saved.contains("reservations"), "{saved}");
+    // The url map is written after the first progress line and the
+    // certificate is read last: both happened though no one was listening
+    let calls = gcp.received_requests().await.unwrap_or_default();
+    let seen = |verb: &str, part: &str| {
+        calls
+            .iter()
+            .any(|r| r.method.as_str() == verb && r.url.path().contains(part))
+    };
+    assert!(seen("PUT", "urlMaps"), "the route was never added");
+    assert!(seen("GET", "certificates"), "the last stage never ran");
 }

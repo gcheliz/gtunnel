@@ -298,16 +298,19 @@ async fn dispatch(
     }
 }
 
-/// The tool that may ask the client to confirm (a public expose). Only a call
-/// that can wait on the client leaves the in-order queue: everything else keeps
-/// today's strict response order, which clients and the pipe tests rely on.
-const MAY_ELICIT: &str = "gtunnel_expose_tunnel";
-
-fn may_elicit(line: &str) -> bool {
-    serde_json::from_str::<Value>(line.trim()).is_ok_and(|v| {
-        v.get("method").and_then(Value::as_str) == Some("tools/call")
-            && v.pointer("/params/name").and_then(Value::as_str) == Some(MAY_ELICIT)
-    })
+/// Whether this line is a call that will send `elicitation/create` and so must
+/// leave the in-order queue to wait for the answer. It asks the same predicate
+/// the expose tool does (`asks_first`), so the two cannot disagree: a call that
+/// never asks stays inline and keeps today's strict response order, which
+/// clients and the pipe tests rely on.
+fn may_elicit(session: &Session, line: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+        return false;
+    };
+    v.get("method").and_then(Value::as_str) == Some("tools/call")
+        && v.pointer("/params/name").and_then(Value::as_str) == Some("gtunnel_expose_tunnel")
+        && v.pointer("/params/arguments/public") == Some(&Value::Bool(true))
+        && super::tools::asks_first(session, v.get("params"))
 }
 
 /// A client's answer to a server request: an `id`, a `result` or `error`, and
@@ -341,7 +344,7 @@ fn reply(session: &Session, resp: Option<JsonRpcResponse>) -> Result<()> {
 pub async fn run() -> Result<()> {
     let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
     let session = Session::new(out_tx);
-    let mut writer = tokio::spawn(write_all(out_rx));
+    let writer = tokio::spawn(write_all(out_rx));
 
     let (queue_tx, queue_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let work = async {
@@ -350,13 +353,10 @@ pub async fn run() -> Result<()> {
         tokio::try_join!(reader, handler)
     };
 
-    let outcome = tokio::select! {
-        // The client closed its end: it has gone, which ends the session
-        // rather than failing it
-        done = &mut writer => return done.context("The writer task failed")?,
-        r = work => r,
-    };
-    outcome?;
+    // The writer outlives the work and never ends it: a client that stops
+    // reading must not abort a call midway, since an expose cut between its
+    // route and its commit leaves a half-built route behind
+    work.await?;
 
     // Every sender is gone once the tasks end, so the writer drains what is
     // queued and finishes; waiting for it is what flushes the last responses
@@ -399,7 +399,7 @@ async fn handle_all(session: Session, mut queue: mpsc::UnboundedReceiver<Vec<u8>
     let mut spawned = JoinSet::new();
     while let Some(raw) = queue.recv().await {
         match std::str::from_utf8(&raw) {
-            Ok(line) if may_elicit(line) => {
+            Ok(line) if may_elicit(&session, line) => {
                 let session = session.clone();
                 let line = line.to_string();
                 spawned.spawn(async move {
@@ -425,18 +425,34 @@ async fn handle_all(session: Session, mut queue: mpsc::UnboundedReceiver<Vec<u8>
     Ok(())
 }
 
+/// Once the client's end of stdout is gone the lines are discarded, not left
+/// to fail: the loop must keep draining so the senders never block on a call
+/// that is still running, and the call finishes whether or not anyone listens.
 async fn write_all(mut lines: mpsc::UnboundedReceiver<String>) -> Result<()> {
-    let mut stdout = tokio::io::stdout();
+    drain_to(&mut tokio::io::stdout(), &mut lines).await
+}
+
+async fn drain_to<W: tokio::io::AsyncWrite + Unpin>(
+    out: &mut W,
+    lines: &mut mpsc::UnboundedReceiver<String>,
+) -> Result<()> {
+    let mut open = true;
     while let Some(line) = lines.recv().await {
-        match write_line(&mut stdout, &line).await {
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+        if !open {
+            continue;
+        }
+        match write_line(out, &line).await {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => open = false,
             other => other?,
         }
     }
     Ok(())
 }
 
-async fn write_line(stdout: &mut tokio::io::Stdout, line: &str) -> std::io::Result<()> {
+async fn write_line<W: tokio::io::AsyncWrite + Unpin>(
+    stdout: &mut W,
+    line: &str,
+) -> std::io::Result<()> {
     stdout.write_all(line.as_bytes()).await?;
     stdout.write_all(b"\n").await?;
     stdout.flush().await
@@ -445,6 +461,45 @@ async fn write_line(stdout: &mut tokio::io::Stdout, line: &str) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A writer whose reader is gone: every write fails with a broken pipe.
+    struct Gone;
+
+    impl tokio::io::AsyncWrite for Gone {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_writer_keeps_draining_after_the_client_has_gone() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let drain = tokio::spawn(async move { drain_to(&mut Gone, &mut rx).await });
+        tx.send("first".into()).unwrap();
+        // Still taking lines after the first failed write, so a call that is
+        // running never finds the channel closed under it
+        tokio::task::yield_now().await;
+        assert!(!drain.is_finished());
+        tx.send("second".into()).unwrap();
+        drop(tx);
+        assert!(drain.await.unwrap().is_ok());
+    }
 
     #[test]
     fn two_hundred_nested_arrays_are_a_parse_error_not_a_crash() {
