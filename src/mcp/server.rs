@@ -3,9 +3,10 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::protocol::{
-    modern_version, stamp_modern, InitializeResult, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
-    ResourcesCapability, ServerCapabilities, ServerInfo, ToolsCapability, INSTRUCTIONS,
-    INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, MODERN_PROTOCOL_VERSIONS, PARSE_ERROR,
+    modern_version, stamp_cacheable, stamp_modern, InitializeResult, JsonRpcError, JsonRpcRequest,
+    JsonRpcResponse, ResourcesCapability, ServerCapabilities, ServerInfo, ToolsCapability,
+    INSTRUCTIONS, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, MODERN_PROTOCOL_VERSIONS,
+    PARSE_ERROR,
 };
 use super::tools::{all_resources, all_tools, execute_tool, read_resource};
 use super::validator::ToolValidator;
@@ -63,17 +64,23 @@ pub async fn handle_message(line: &str) -> Option<JsonRpcResponse> {
         }
         return Some(JsonRpcResponse::success(
             id,
-            stamp_modern(json!({
-                "supportedVersions": MODERN_PROTOCOL_VERSIONS,
-                "capabilities": capabilities(),
-                "instructions": INSTRUCTIONS,
-            })),
+            stamp_modern(stamp_cacheable(
+                "server/discover",
+                json!({
+                    "supportedVersions": MODERN_PROTOCOL_VERSIONS,
+                    "capabilities": capabilities(),
+                    "instructions": INSTRUCTIONS,
+                }),
+            )),
         ));
     }
 
+    let method = req.method.clone();
     let mut resp = dispatch(req, id).await?;
     if modern {
-        resp.result = resp.result.map(stamp_modern);
+        resp.result = resp
+            .result
+            .map(|r| stamp_modern(stamp_cacheable(&method, r)));
     }
     Some(resp)
 }

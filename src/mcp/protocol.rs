@@ -76,6 +76,32 @@ pub fn modern_version(params: Option<&Value>) -> Result<Option<&'static str>, Js
     Ok(Some(supported))
 }
 
+/// How long a client may reuse a modern result, in milliseconds, or `None`
+/// for a method whose result is not a `CacheableResult`.
+///
+/// The tool and resource lists and the discover document are fixed for a
+/// binary, so an hour is safe; `resources/read` serves live tunnel and account
+/// state, so it must never be reused. Every one is `private` (see
+/// [`stamp_cacheable`]) because that state belongs to one user.
+pub fn cache_ttl_ms(method: &str) -> Option<u64> {
+    match method {
+        "server/discover" | "tools/list" | "resources/list" => Some(3_600_000),
+        "resources/read" => Some(0),
+        _ => None,
+    }
+}
+
+/// Adds the required `ttlMs` and `cacheScope` of the 2026-07-28 schema to a
+/// success result of `method`. Legacy eras never call this: the fields do not
+/// exist before that version.
+pub fn stamp_cacheable(method: &str, mut result: Value) -> Value {
+    if let (Some(ttl), Some(obj)) = (cache_ttl_ms(method), result.as_object_mut()) {
+        obj.insert("ttlMs".into(), ttl.into());
+        obj.insert("cacheScope".into(), "private".into());
+    }
+    result
+}
+
 /// Stamps a modern result: `resultType` and the server identity, merged into
 /// any `_meta` the result already has.
 pub fn stamp_modern(mut result: Value) -> Value {
