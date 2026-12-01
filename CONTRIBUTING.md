@@ -16,8 +16,9 @@ cd gtunnel
 cargo test
 ```
 
-CI runs the suite with cargo-nextest (`cargo install cargo-nextest --locked --version 0.9.152`,
-then `cargo nextest run --profile ci`). `cargo test` remains the zero-install local command.
+CI runs the suite with cargo-nextest 0.9.152 (`cargo nextest run --profile ci`). To run it the same
+way, `cargo install cargo-nextest --locked --version 0.9.152`. `cargo test` remains the zero-install
+local command.
 
 The test suite needs no GCP project, no network and no credentials. If it needs any of
 those to pass on your machine, that is a bug worth reporting.

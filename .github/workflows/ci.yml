@@ -108,11 +108,35 @@ jobs:
       - name: Clippy
         if: matrix.check == 'test'
         run: cargo clippy --all-targets -- -D warnings
-      # Installed rather than wrapped in an action: one less third-party step
-      # with a token in scope, and the version is pinned here
+      # The prebuilt release, checked against a sha256 pinned here before it is
+      # extracted. Not `cargo install`: the cache key does not change with it, so
+      # every run compiled it again (3.5 min). Not an action: one less
+      # third-party step with a token in scope.
       - name: Install cargo-nextest
         if: matrix.check == 'test'
-        run: cargo install cargo-nextest --locked --version 0.9.152
+        run: |
+          set -euo pipefail
+          version=0.9.152
+          case "$RUNNER_OS" in
+            Linux)
+              target=x86_64-unknown-linux-gnu
+              sha=d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+              ;;
+            macOS)
+              target=universal-apple-darwin
+              sha=2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76
+              ;;
+            *)
+              echo "no cargo-nextest build is pinned for $RUNNER_OS" >&2
+              exit 1
+              ;;
+          esac
+          tarball="$RUNNER_TEMP/cargo-nextest-$version-$target.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-$target.tar.gz"
+          echo "$sha  $tarball" | shasum -a 256 -c -
+          tar -xzf "$tarball" -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-nextest
+          cargo nextest --version
       # One process per test; the ci profile is in .config/nextest.toml
       - name: Test
         if: matrix.check == 'test'
