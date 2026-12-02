@@ -258,10 +258,10 @@ that level on the tunnel's start at login.
 
 ## Settings the environment can override
 
-Every key in the table under [Environment](#environment) has a variable, each `[restart]` key
-included. Where they disagree the variable wins,
-always: there is no key that opts out, so a value edited in the file that has no effect has one
-cause, and `gtunnel doctor` names it.
+The table under [Environment](#environment) names, for each variable, the key of `config.toml`
+it overrides, each `[restart]` key included. Where they disagree the variable wins, always:
+there is no key that opts out, so a value edited in the file that has no effect has one cause,
+and `gtunnel doctor` names it.
 
 | Where | Beats |
 |---|---|
@@ -420,8 +420,8 @@ A run that dies of the network does not count at all: the supervisor waits with 
 Each key has a `GTUNNEL_RESTART_<KEY>` variable ([Environment](#environment)), resolved in the
 order of [Settings the environment can override](#settings-the-environment-can-override).
 `init` writes the budget keys, `max_restarts` to `max_backoff`, at their defaults; the three
-booleans are written only when set away from theirs. The rules run on the merged result, so a variable
-that makes the file's other keys inconsistent is refused like any bad value:
+booleans are written only when set away from theirs. The rules run on the merged result, so a
+variable that makes the file's other keys inconsistent is refused like any bad value:
 
 ```console
 $ GTUNNEL_RESTART_WINDOW=soon gtunnel list
