@@ -120,6 +120,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_zone_impersonate_and_jump_host_may_be_left_empty() {
+        for f in Field::ALL {
+            let expected = matches!(f, Field::Zone | Field::Impersonate | Field::JumpHost);
+            assert_eq!(f.optional(), expected, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn an_instance_is_found_with_gcloud_compute_instances_list() {
+        assert_eq!(
+            how_to_find(Field::Instance),
+            Some("gcloud compute instances list")
+        );
+        assert_eq!(how_to_find(Field::TunnelName), None);
+    }
+
+    #[test]
     fn every_field_has_help() {
         for f in Field::ALL {
             assert!(!help(f).is_empty(), "{f:?} has no help");
