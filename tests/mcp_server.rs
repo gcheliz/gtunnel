@@ -325,19 +325,50 @@ fn assert_conforms(schema: &Option<serde_json::Value>, result: &serde_json::Valu
 }
 
 #[test]
-fn list_accounts_structured_output_matches_its_schema() {
-    let h = Harness::new();
-    let (schema, result) = call_with_schema(&h, "gtunnel_list_accounts", serde_json::json!({}));
-    assert_conforms(&schema, &result);
-    assert_eq!(result["structuredContent"]["selected_account"], "demo");
-}
-
-#[test]
-fn list_tunnels_structured_output_matches_its_schema() {
-    let h = Harness::new();
-    let (schema, result) = call_with_schema(&h, "gtunnel_list_tunnels", serde_json::json!({}));
-    assert_conforms(&schema, &result);
-    assert_eq!(result["structuredContent"]["tunnels"][0]["name"], "db");
+fn each_json_tools_structured_output_matches_its_schema() {
+    type Check = fn(&serde_json::Value) -> bool;
+    let rows: [(&str, serde_json::Value, &str, Check); 4] = [
+        (
+            "gtunnel_list_accounts",
+            serde_json::json!({}),
+            "the selected account is demo",
+            |v| v["selected_account"] == "demo",
+        ),
+        (
+            "gtunnel_list_tunnels",
+            serde_json::json!({}),
+            "the first tunnel is db",
+            |v| v["tunnels"][0]["name"] == "db",
+        ),
+        (
+            "gtunnel_get_status",
+            serde_json::json!({"name": "db"}),
+            "a stopped tunnel has no probe latency",
+            |v| v["probe_latency_ms"].is_null(),
+        ),
+        (
+            "gtunnel_doctor",
+            serde_json::json!({}),
+            "the findings are an array",
+            |v| v["findings"].is_array(),
+        ),
+    ];
+    for (tool, args, what, check) in rows {
+        let h = Harness::new();
+        let (schema, result) = call_with_schema(&h, tool, args);
+        // `assert_conforms` is shared and names no tool, so the row is named here
+        let conforms = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_conforms(&schema, &result)
+        }));
+        assert!(
+            conforms.is_ok(),
+            "{tool}: the schema check failed: {result}"
+        );
+        assert!(
+            check(&result["structuredContent"]),
+            "{tool}: {what}: {result}"
+        );
+    }
 }
 
 #[test]
@@ -391,23 +422,6 @@ fn list_tunnels_with_no_tunnels_is_an_empty_array() {
         result["structuredContent"],
         serde_json::json!({"tunnels": []})
     );
-}
-
-#[test]
-fn get_status_of_a_stopped_tunnel_matches_its_schema() {
-    let h = Harness::new();
-    let (schema, result) =
-        call_with_schema(&h, "gtunnel_get_status", serde_json::json!({"name": "db"}));
-    assert_conforms(&schema, &result);
-    assert!(result["structuredContent"]["probe_latency_ms"].is_null());
-}
-
-#[test]
-fn doctor_structured_output_matches_its_schema() {
-    let h = Harness::new();
-    let (schema, result) = call_with_schema(&h, "gtunnel_doctor", serde_json::json!({}));
-    assert_conforms(&schema, &result);
-    assert!(result["structuredContent"]["findings"].is_array());
 }
 
 #[test]
@@ -473,56 +487,52 @@ fn text_tools_declare_no_output_schema() {
 }
 
 #[test]
-fn mcp_start_with_neither_a_name_nor_auth_expired_is_invalid_params() {
-    let h = Harness::new();
-    let req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"gtunnel_start_tunnel","arguments":{}}}"#;
-    let (stdout, stderr, success) = h.run_mcp_pipe(&format!("{req}\n"));
-    assert!(success, "stderr: {stderr}");
-    let line = stdout.lines().next().expect("response line");
-    let resp: serde_json::Value = serde_json::from_str(line).expect("valid json response");
-    assert_eq!(resp["error"]["code"], -32602);
-    assert!(resp["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("auth_expired"));
-}
+fn a_tool_call_with_missing_or_mistyped_arguments_is_invalid_params() {
+    for (id, tool, arguments, message) in [
+        (
+            None,
+            "gtunnel_start_tunnel",
+            serde_json::json!({}),
+            "auth_expired",
+        ),
+        // gtunnel_stop_tunnel requires "name"; start does not, since
+        // `auth_expired` takes its place
+        (
+            Some(3),
+            "gtunnel_stop_tunnel",
+            serde_json::json!({}),
+            "Missing required parameter 'name'",
+        ),
+        // name must be a string, pass integer instead
+        (
+            Some(4),
+            "gtunnel_start_tunnel",
+            serde_json::json!({"name": 12345}),
+            "Parameter 'name' must be of type string",
+        ),
+    ] {
+        let h = Harness::new();
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(4),
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        });
+        let (stdout, stderr, success) = h.run_mcp_pipe(&format!("{req}\n"));
+        assert!(success, "{tool} {arguments}: stderr: {stderr}");
 
-#[test]
-fn mcp_stdio_tool_call_missing_required_param_returns_invalid_params() {
-    let h = Harness::new();
-    // gtunnel_stop_tunnel requires "name"; start does not, since
-    // `auth_expired` takes its place
-    let req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gtunnel_stop_tunnel","arguments":{}}}"#;
-    let (stdout, stderr, success) = h.run_mcp_pipe(&format!("{req}\n"));
-    assert!(success, "stderr: {stderr}");
-
-    let line = stdout.lines().next().expect("response line");
-    let resp: serde_json::Value = serde_json::from_str(line).expect("valid json response");
-    assert_eq!(resp["id"], 3);
-    assert!(resp["error"].is_object());
-    assert_eq!(resp["error"]["code"], -32602); // INVALID_PARAMS
-    assert!(resp["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Missing required parameter 'name'"));
-}
-
-#[test]
-fn mcp_stdio_tool_call_invalid_param_type_returns_invalid_params() {
-    let h = Harness::new();
-    // name must be a string, pass integer instead
-    let req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"gtunnel_start_tunnel","arguments":{"name":12345}}}"#;
-    let (stdout, stderr, success) = h.run_mcp_pipe(&format!("{req}\n"));
-    assert!(success, "stderr: {stderr}");
-
-    let line = stdout.lines().next().expect("response line");
-    let resp: serde_json::Value = serde_json::from_str(line).expect("valid json response");
-    assert_eq!(resp["id"], 4);
-    assert_eq!(resp["error"]["code"], -32602); // INVALID_PARAMS
-    assert!(resp["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("Parameter 'name' must be of type string"));
+        let line = stdout.lines().next().expect("response line");
+        let resp: serde_json::Value = serde_json::from_str(line).expect("valid json response");
+        if let Some(id) = id {
+            assert_eq!(resp["id"], id, "{tool} {arguments}: {line}");
+            assert!(resp["error"].is_object(), "{tool} {arguments}: {line}");
+        }
+        assert_eq!(resp["error"]["code"], -32602, "{tool} {arguments}: {line}"); // INVALID_PARAMS
+        assert!(
+            resp["error"]["message"].as_str().unwrap().contains(message),
+            "{tool} {arguments}: {line}"
+        );
+    }
 }
 
 #[test]
@@ -610,41 +620,39 @@ fn mcp_stdio_resources_list_and_read() {
 }
 
 #[test]
-fn mcp_stdio_unknown_method_returns_method_not_found() {
-    let h = Harness::new();
-    let req = r#"{"jsonrpc":"2.0","id":8,"method":"unsupported/method"}"#;
-    let (stdout, stderr, success) = h.run_mcp_pipe(&format!("{req}\n"));
-    assert!(success, "stderr: {stderr}");
+fn a_malformed_or_unknown_request_gets_its_json_rpc_error_code() {
+    for (label, input, code, id) in [
+        (
+            "an unknown method",
+            r#"{"jsonrpc":"2.0","id":8,"method":"unsupported/method"}"#,
+            -32601, // METHOD_NOT_FOUND
+            Some(8),
+        ),
+        (
+            "text that is not JSON",
+            "not valid json at all",
+            -32700, // PARSE_ERROR
+            None,
+        ),
+        // Valid JSON with an id and no method: the text parsed, the request did not
+        (
+            "JSON that is not a request",
+            "{\"jsonrpc\":\"2.0\",\"id\":1}",
+            -32600, // INVALID_REQUEST
+            Some(1),
+        ),
+    ] {
+        let h = Harness::new();
+        let (stdout, stderr, success) = h.run_mcp_pipe(&format!("{input}\n"));
+        assert!(success, "{label}: stderr: {stderr}");
 
-    let line = stdout.lines().next().expect("response line");
-    let resp: serde_json::Value = serde_json::from_str(line).expect("valid json response");
-    assert_eq!(resp["id"], 8);
-    assert_eq!(resp["error"]["code"], -32601); // METHOD_NOT_FOUND
-}
-
-#[test]
-fn mcp_stdio_parse_error_returns_parse_error() {
-    let h = Harness::new();
-    let malformed = "not valid json at all";
-    let (stdout, stderr, success) = h.run_mcp_pipe(&format!("{malformed}\n"));
-    assert!(success, "stderr: {stderr}");
-
-    let line = stdout.lines().next().expect("response line");
-    let resp: serde_json::Value = serde_json::from_str(line).expect("valid json response");
-    assert_eq!(resp["error"]["code"], -32700); // PARSE_ERROR
-}
-
-#[test]
-fn mcp_stdio_valid_json_that_is_not_a_request_returns_invalid_request() {
-    let h = Harness::new();
-    // Valid JSON with an id and no method: the text parsed, the request did not
-    let (stdout, stderr, success) = h.run_mcp_pipe("{\"jsonrpc\":\"2.0\",\"id\":1}\n");
-    assert!(success, "stderr: {stderr}");
-
-    let line = stdout.lines().next().expect("response line");
-    let resp: serde_json::Value = serde_json::from_str(line).expect("valid json response");
-    assert_eq!(resp["error"]["code"], -32600); // INVALID_REQUEST
-    assert_eq!(resp["id"], 1);
+        let line = stdout.lines().next().expect("response line");
+        let resp: serde_json::Value = serde_json::from_str(line).expect("valid json response");
+        if let Some(id) = id {
+            assert_eq!(resp["id"], id, "{label}: {line}");
+        }
+        assert_eq!(resp["error"]["code"], code, "{label}: {line}");
+    }
 }
 
 // Every line of stdout is a frame: a stray `println!` from a command core would
@@ -1391,39 +1399,34 @@ fn expose_of_an_existing_name_is_refused() {
 }
 
 #[test]
-fn expose_of_a_remote_target_is_refused_and_changes_nothing() {
-    let h = Harness::configured(STUB, RELAY_CONFIG);
-    let before = tunnels_toml(&h);
-    let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gtunnel_expose_tunnel","arguments":{"name":"web","target":"169.254.169.254:80"}}}"#;
-    let (stdout, _, _) = h.run_mcp_pipe(&format!("{req}\n"));
-    let frames = frames(&stdout);
-    assert_eq!(frames[0]["error"]["code"], -32602, "{stdout}");
-    assert!(
-        frames[0]["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("only a service on this machine"),
-        "{stdout}"
-    );
-    assert_eq!(tunnels_toml(&h), before);
-}
-
-#[test]
-fn expose_of_port_zero_is_refused_and_changes_nothing() {
-    let h = Harness::configured(STUB, RELAY_CONFIG);
-    let before = tunnels_toml(&h);
-    let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gtunnel_expose_tunnel","arguments":{"name":"web","target":"localhost:0"}}}"#;
-    let (stdout, _, _) = h.run_mcp_pipe(&format!("{req}\n"));
-    let frames = frames(&stdout);
-    assert_eq!(frames[0]["error"]["code"], -32602, "{stdout}");
-    assert!(
-        frames[0]["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("port 0 is not a service"),
-        "{stdout}"
-    );
-    assert_eq!(tunnels_toml(&h), before);
+fn expose_of_a_target_that_is_not_a_local_service_is_refused_and_changes_nothing() {
+    for (target, message) in [
+        ("169.254.169.254:80", "only a service on this machine"),
+        ("localhost:0", "port 0 is not a service"),
+    ] {
+        let h = Harness::configured(STUB, RELAY_CONFIG);
+        let before = tunnels_toml(&h);
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "gtunnel_expose_tunnel",
+                "arguments": {"name": "web", "target": target},
+            },
+        });
+        let (stdout, _, _) = h.run_mcp_pipe(&format!("{req}\n"));
+        let frames = frames(&stdout);
+        assert_eq!(frames[0]["error"]["code"], -32602, "{target}: {stdout}");
+        assert!(
+            frames[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{target}: {stdout}"
+        );
+        assert_eq!(tunnels_toml(&h), before, "{target}");
+    }
 }
 
 #[test]
