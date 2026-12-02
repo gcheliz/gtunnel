@@ -198,7 +198,12 @@ pub fn watchdog_log() -> Result<PathBuf> {
 pub async fn install_watchdog(program: &std::path::Path) -> Result<()> {
     crate::state::ensure_logs_dir()?;
     let label = super::watchdog_label();
-    let text = render_watchdog_plist(program, &watchdog_log()?, watch_interval_secs());
+    let text = render_watchdog_plist(
+        program,
+        &watchdog_log()?,
+        watch_interval_secs(),
+        super::watchdog_config_dir().as_deref(),
+    );
     for path in [plist_path(label)?, agent_path(label)?] {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
@@ -248,7 +253,19 @@ pub fn render_watchdog_plist(
     program: &std::path::Path,
     log: &std::path::Path,
     interval_secs: u64,
+    config_dir: Option<&str>,
 ) -> String {
+    // Absent, not empty: an unset directory writes nothing, so a definition
+    // installed from the default one is the text it always was
+    let config_env = config_dir
+        .map(|dir| {
+            format!(
+                "        <key>{}</key>\n        <string>{}</string>\n",
+                super::CONFIG_DIR_VAR,
+                xml_escape(dir)
+            )
+        })
+        .unwrap_or_default();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -268,7 +285,7 @@ pub fn render_watchdog_plist(
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
         <key>{stamp_var}</key>
         <string>{stamp}</string>
-    </dict>
+{config_env}    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>StartInterval</key>

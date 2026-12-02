@@ -924,16 +924,17 @@ mod tests {
     fn a_watchdog_interval_from_another_shell_is_not_a_difference() {
         let program = std::path::Path::new("/opt/gtunnel");
         let log = std::path::Path::new("/tmp/watchdog.log");
-        let (service, timer) = super::super::systemd::render_watchdog_units(program, log, 30);
-        let (service_b, timer_b) = super::super::systemd::render_watchdog_units(program, log, 90);
+        let (service, timer) = super::super::systemd::render_watchdog_units(program, log, 30, None);
+        let (service_b, timer_b) =
+            super::super::systemd::render_watchdog_units(program, log, 90, None);
         assert_ne!(timer, timer_b);
         assert!(!is_stale(
             &format!("{service}\n{timer}"),
             &format!("{service_b}\n{timer_b}"),
             |_| true
         ));
-        let plist = super::super::launchd::render_watchdog_plist(program, log, 30);
-        let plist_b = super::super::launchd::render_watchdog_plist(program, log, 90);
+        let plist = super::super::launchd::render_watchdog_plist(program, log, 30, None);
+        let plist_b = super::super::launchd::render_watchdog_plist(program, log, 90, None);
         assert_ne!(plist, plist_b);
         assert!(!is_stale(&plist, &plist_b, |_| true));
         // but a flag does count, and so does a missing binary
@@ -1221,13 +1222,36 @@ mod tests {
         assert_eq!(parse_version(""), None);
     }
 
+    // The directory is a location, not a setting: a shell that moved to
+    // another one must not make the refresh rewrite and restart the watchdog,
+    // which is what the GTUNNEL_* masking is for
+    #[test]
+    fn a_watchdog_config_dir_is_not_a_difference() {
+        let program = std::path::Path::new("/opt/gtunnel");
+        let log = std::path::Path::new("/tmp/watchdog.log");
+        let dir = Some("/tmp/cfgdemo");
+        let plist =
+            |d: Option<&str>| super::super::launchd::render_watchdog_plist(program, log, 30, d);
+        let units = |d: Option<&str>| {
+            let (service, timer) =
+                super::super::systemd::render_watchdog_units(program, log, 30, d);
+            format!("{service}\n{timer}")
+        };
+        for render in [&plist as &dyn Fn(Option<&str>) -> String, &units] {
+            assert_ne!(render(dir), render(None));
+            assert!(!is_stale(&render(None), &render(dir), |_| true));
+            assert!(!is_stale(&render(dir), &render(None), |_| true));
+            assert!(!is_stale(&render(dir), &render(dir), |_| true));
+        }
+    }
+
     #[test]
     fn every_definition_this_binary_renders_carries_the_stamp() {
         use crate::daemon::{forwarded_in, DEFINITION_VERSION, DEFINITION_VERSION_VAR};
         let program = std::path::Path::new("/opt/gtunnel");
         let log = std::path::Path::new("/tmp/watchdog.log");
-        let plist = super::super::launchd::render_watchdog_plist(program, log, 30);
-        let (service, _) = super::super::systemd::render_watchdog_units(program, log, 30);
+        let plist = super::super::launchd::render_watchdog_plist(program, log, 30, None);
+        let (service, _) = super::super::systemd::render_watchdog_units(program, log, 30, None);
         for text in [&plist, &service] {
             assert_eq!(
                 forwarded_in(text, DEFINITION_VERSION_VAR).as_deref(),
