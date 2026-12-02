@@ -238,6 +238,71 @@ async fn a_single_dns_zone_is_taken_without_a_question() {
     assert!(stdout.contains("Cancelled"), "{stdout}");
 }
 
+/// A project where everything a domain needs already exists, for `domains add`
+async fn domain_server() -> MockServer {
+    let server = two_dns_zones().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "name": "existing",
+            "fingerprint": "fp-1",
+            "managed": {"state": "ACTIVE"},
+            "dnsResourceRecord": {
+                "name": "_acme-challenge.example.org.",
+                "type": "CNAME",
+                "data": "abc.authorize.certificatemanager.goog."
+            },
+            "rrsets": [{
+                "name": "_acme-challenge.example.org.",
+                "type": "CNAME",
+                "ttl": 300,
+                "rrdatas": ["abc.authorize.certificatemanager.goog."]
+            }]
+        })))
+        .mount(&server)
+        .await;
+    for verb in ["POST", "PATCH"] {
+        Mock::given(method(verb))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"name": "op-1", "status": "DONE"})),
+            )
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+fn registered_domains(h: &Harness) -> Vec<String> {
+    let config = std::fs::read_to_string(h.config_path("config.toml")).unwrap();
+    config
+        .lines()
+        .filter_map(|l| l.strip_prefix("domain = "))
+        .map(|d| d.trim_matches('"').to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_a_domain_registers_it_once_however_often_it_is_added() {
+    let server = domain_server().await;
+    let h = harness(&server, RELAY);
+    assert_eq!(registered_domains(&h), ["example.com", "example.org"]);
+    let stdout = ok(&h.run(&["domains", "add", "example-org-zone"]));
+    assert!(stdout.contains("Domain example.org registered"), "{stdout}");
+    assert_eq!(registered_domains(&h), ["example.com", "example.org"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_a_new_domain_puts_it_beside_the_ones_already_there() {
+    let server = domain_server().await;
+    let only_com = RELAY
+        .split("[[accounts.expose.domains]]\ndomain = \"example.org\"")
+        .next()
+        .unwrap();
+    let h = harness(&server, only_com);
+    assert_eq!(registered_domains(&h), ["example.com"]);
+    ok(&h.run(&["domains", "add", "example-org-zone"]));
+    assert_eq!(registered_domains(&h), ["example.com", "example.org"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_down_asks_first_and_keeps_the_relay() {
     let server = MockServer::start().await;
