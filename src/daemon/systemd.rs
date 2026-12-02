@@ -52,7 +52,12 @@ pub fn watchdog_log() -> Result<PathBuf> {
 pub async fn install_watchdog(program: &std::path::Path) -> Result<()> {
     crate::state::ensure_logs_dir()?;
     let label = super::watchdog_label();
-    let (service, timer) = render_watchdog_units(program, &watchdog_log()?, watch_interval_secs());
+    let (service, timer) = render_watchdog_units(
+        program,
+        &watchdog_log()?,
+        watch_interval_secs(),
+        super::watchdog_config_dir().as_deref(),
+    );
     for (name, text) in [
         (format!("{label}.service"), service),
         (format!("{label}.timer"), timer),
@@ -108,8 +113,14 @@ pub fn render_watchdog_units(
     program: &std::path::Path,
     log: &std::path::Path,
     interval_secs: u64,
+    config_dir: Option<&str>,
 ) -> (String, String) {
     let label = WATCHDOG_LABEL;
+    // Absent, not empty: an unset directory writes nothing, so a definition
+    // installed from the default one is the text it always was
+    let config_env = config_dir
+        .map(|dir| env_line(super::CONFIG_DIR_VAR, dir))
+        .unwrap_or_default();
     let service = format!(
         r#"[Unit]
 Description=gtunnel - restart tunnels that are refusing connections
@@ -117,7 +128,7 @@ Description=gtunnel - restart tunnels that are refusing connections
 [Service]
 Type=oneshot
 Environment={stamp_var}={stamp}
-ExecStart={program} watch --once
+{config_env}ExecStart={program} watch --once
 StandardOutput=append:{log}
 StandardError=append:{log}
 "#,

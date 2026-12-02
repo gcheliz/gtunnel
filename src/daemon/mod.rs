@@ -130,7 +130,7 @@ fn daemon_env_with(
         .chain([CONFIG_DIR_VAR])
         .chain(FORWARDED_ENV_VARS)
     {
-        if let Some(value) = get(name).filter(|v| !v.trim().is_empty()) {
+        if let Some(value) = shell_value(get, name) {
             // The definition outlives this shell's working directory, and the
             // service manager starts the supervisor from its own, so a
             // relative location would point somewhere else there.
@@ -145,6 +145,23 @@ fn daemon_env_with(
         }
     }
     env
+}
+
+/// A shell variable that is set and not blank. A blank value is the same as
+/// an unset one to every reader, so it is never written into a definition.
+fn shell_value(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    get(name).filter(|v| !v.trim().is_empty())
+}
+
+/// The directory the watchdog is told to watch. The watchdog is started with
+/// no shell, so it carries the directory it was rendered from, exactly as a
+/// tunnel's service does, and install and refresh read it the same way.
+fn watchdog_config_dir_with(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    shell_value(get, CONFIG_DIR_VAR)
+}
+
+fn watchdog_config_dir() -> Option<String> {
+    watchdog_config_dir_with(&|n| std::env::var(n).ok())
 }
 
 /// The value an installed definition, in either format, holds for `name`.
@@ -502,11 +519,18 @@ pub fn installed_watchdog_text() -> Option<String> {
 pub fn render_watchdog(program: &std::path::Path) -> Result<String> {
     let log = watchdog_log()?;
     let interval = watch_interval_secs();
+    let config_dir = watchdog_config_dir();
     #[cfg(target_os = "macos")]
-    return Ok(launchd::render_watchdog_plist(program, &log, interval));
+    return Ok(launchd::render_watchdog_plist(
+        program,
+        &log,
+        interval,
+        config_dir.as_deref(),
+    ));
     #[cfg(not(target_os = "macos"))]
     {
-        let (service, timer) = systemd::render_watchdog_units(program, &log, interval);
+        let (service, timer) =
+            systemd::render_watchdog_units(program, &log, interval, config_dir.as_deref());
         Ok(format!("{service}\n{timer}"))
     }
 }
@@ -1255,6 +1279,66 @@ mod tests {
         );
     }
 
+    // The service manager starts the watchdog with no shell, so a watchdog
+    // installed from another directory must carry that directory, or it
+    // watches `~/.gtunnel` instead of the tunnels it was installed for
+    #[test]
+    fn the_watchdog_carries_the_config_dir_it_was_rendered_from() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let text = render_watchdog(std::path::Path::new("/usr/local/bin/gtunnel")).unwrap();
+        let want = dir.path().to_string_lossy().to_string();
+        assert_eq!(
+            forwarded_in(&text, CONFIG_DIR_VAR).as_deref(),
+            Some(want.as_str()),
+            "{text}"
+        );
+    }
+
+    // Both formats quote differently (XML escaping, systemd's quoted
+    // assignment), so a directory with a space must read back equal on each
+    #[test]
+    fn a_watchdog_config_dir_reads_back_equal_in_both_formats() {
+        let program = std::path::Path::new("/usr/local/bin/gtunnel");
+        let log = std::path::Path::new("/tmp/watchdog.log");
+        for dir in ["/tmp/cfgdemo", "/tmp/with space"] {
+            let plist = launchd::render_watchdog_plist(program, log, 30, Some(dir));
+            let (service, _) = systemd::render_watchdog_units(program, log, 30, Some(dir));
+            for text in [&plist, &service] {
+                assert_eq!(
+                    forwarded_in(text, CONFIG_DIR_VAR).as_deref(),
+                    Some(dir),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    // Without a directory the definition is the one written before this
+    // entry existed, so no refresh sees a difference where there is none
+    #[test]
+    fn a_watchdog_without_a_config_dir_names_none() {
+        let program = std::path::Path::new("/usr/local/bin/gtunnel");
+        let log = std::path::Path::new("/tmp/watchdog.log");
+        let plist = launchd::render_watchdog_plist(program, log, 30, None);
+        let (service, _) = systemd::render_watchdog_units(program, log, 30, None);
+        for text in [&plist, &service] {
+            assert!(!text.contains(CONFIG_DIR_VAR), "{text}");
+        }
+    }
+
+    // A blank value is an unset one: writing it would pin the watchdog to
+    // an empty directory instead of the default
+    #[test]
+    fn the_watchdog_config_dir_ignores_unset_and_blank() {
+        assert_eq!(watchdog_config_dir_with(&|_| None), None);
+        assert_eq!(watchdog_config_dir_with(&|_| Some("  ".to_string())), None);
+        assert_eq!(
+            watchdog_config_dir_with(&|n| (n == CONFIG_DIR_VAR).then(|| "/tmp/cfgdemo".to_string()))
+                .as_deref(),
+            Some("/tmp/cfgdemo")
+        );
+    }
+
     // The watchdog is not a tunnel. It wakes, looks at every tunnel, and
     // exits; the interval is what makes it a watchdog at all
     #[test]
@@ -1263,6 +1347,7 @@ mod tests {
             std::path::Path::new("/usr/local/bin/gtunnel"),
             std::path::Path::new("/tmp/watchdog.log"),
             WATCHDOG_INTERVAL,
+            None,
         );
         assert!(
             plist.contains(&format!(
@@ -1279,9 +1364,9 @@ mod tests {
     fn the_watchdog_units_carry_the_interval_they_are_given() {
         let program = std::path::Path::new("/usr/local/bin/gtunnel");
         let log = std::path::Path::new("/tmp/watchdog.log");
-        let plist = launchd::render_watchdog_plist(program, log, 45);
+        let plist = launchd::render_watchdog_plist(program, log, 45, None);
         assert!(plist.contains("<integer>45</integer>"), "{plist}");
-        let (_, timer) = systemd::render_watchdog_units(program, log, 45);
+        let (_, timer) = systemd::render_watchdog_units(program, log, 45, None);
         assert!(timer.contains("OnBootSec=45s"), "{timer}");
         assert!(timer.contains("OnUnitActiveSec=45s"), "{timer}");
     }
@@ -1292,6 +1377,7 @@ mod tests {
             std::path::Path::new("/usr/local/bin/gtunnel"),
             std::path::Path::new("/tmp/watchdog.log"),
             WATCHDOG_INTERVAL,
+            None,
         );
         assert!(
             plist.contains("<string>/usr/local/bin/gtunnel</string>"),
@@ -1310,6 +1396,7 @@ mod tests {
             std::path::Path::new("/usr/local/bin/gtunnel"),
             std::path::Path::new("/tmp/watchdog.log"),
             WATCHDOG_INTERVAL,
+            None,
         );
         assert!(!plist.contains("KeepAlive"), "{plist}");
     }
@@ -1320,6 +1407,7 @@ mod tests {
             std::path::Path::new("/usr/local/bin/gtunnel"),
             std::path::Path::new("/tmp/watchdog.log"),
             WATCHDOG_INTERVAL,
+            None,
         );
         assert!(service.contains("Type=oneshot"), "{service}");
         assert!(service.contains("watch --once"), "{service}");
@@ -1340,13 +1428,13 @@ mod tests {
         let program = std::path::Path::new("/usr/local/bin/gtunnel");
         let log = std::path::Path::new("/tmp/watchdog.log");
 
-        let plist = launchd::render_watchdog_plist(program, log, WATCHDOG_INTERVAL);
+        let plist = launchd::render_watchdog_plist(program, log, WATCHDOG_INTERVAL, None);
         assert!(
             plist.contains("<string>com.gtunnel.watchdog</string>"),
             "{plist}"
         );
 
-        let (_, timer) = systemd::render_watchdog_units(program, log, WATCHDOG_INTERVAL);
+        let (_, timer) = systemd::render_watchdog_units(program, log, WATCHDOG_INTERVAL, None);
         assert!(timer.contains("Unit=gtunnel-watchdog.service"), "{timer}");
     }
 
