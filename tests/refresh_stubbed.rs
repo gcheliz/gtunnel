@@ -18,8 +18,9 @@ use std::process::Output;
 
 use common::{text, Harness, CONFIG, LOGGED_IN_STUB, TUNNELS};
 
-/// An account of its own, so a label can never be one the maintainer's real
-/// launchd domain holds: `daemon::platform_label("refresh", "db")`
+/// An account of its own, so a tunnel label is unlikely to be one a real
+/// launchd domain holds: `daemon::platform_label("refresh", "db")`. The
+/// watchdog's label is fixed, so for it the stub on PATH is the only guard.
 const LABEL: &str = "com.gtunnel.refresh.db";
 const WATCHDOG: &str = "com.gtunnel.watchdog";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -123,10 +124,19 @@ fn install(h: &Harness, label: &str, body: &str) {
 
 /// Every command refreshes first; `list` is the cheapest one that does
 fn list(h: &Harness, envs: &[(&str, &str)]) -> Output {
-    h.command(&["list"], envs)
+    let out = h
+        .command(&["list"], envs)
         .env_remove("GTUNNEL_CONFIG_DIR")
         .output()
-        .expect("run gtunnel")
+        .expect("run gtunnel");
+    // `list` always asks launchd about the tunnel, so a run with no `print`
+    // in the stub's record is a run the real launchctl answered
+    let record = std::fs::read_to_string(h.root().join("stub/launchctl.argv")).unwrap_or_default();
+    assert!(
+        record.lines().any(|l| l.starts_with("print")),
+        "the stub launchctl was not the one called: {record:?}"
+    );
+    out
 }
 
 fn running() -> [(&'static str, &'static str); 1] {
