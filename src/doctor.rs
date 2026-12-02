@@ -3067,87 +3067,37 @@ mod tests {
     }
 
     #[test]
-    fn doctor_names_the_list_probe_wait_the_environment_overrides() {
-        let findings = setting_override_findings(&Config::default(), &|name| {
-            (name == "GTUNNEL_LIST_PROBE_TIMEOUT").then(|| "2s".to_string())
-        });
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        let text = findings[0].describe();
-        for part in [
-            "list_probe_timeout",
-            "2s",
-            "'500ms'",
-            "Unset GTUNNEL_LIST_PROBE_TIMEOUT",
+    fn doctor_names_the_environment_override_of_every_key() {
+        for (variable, value, key, default) in [
+            (
+                "GTUNNEL_LIST_PROBE_TIMEOUT",
+                "2s",
+                "list_probe_timeout",
+                "'500ms'",
+            ),
+            (
+                "GTUNNEL_UPDATE_CHECK_INTERVAL",
+                "1h",
+                "update_check_interval",
+                "'6h'",
+            ),
+            ("GTUNNEL_WATCH_INTERVAL", "10s", "watch.interval", "'30s'"),
+            ("GTUNNEL_LOGS_MAX_SIZE", "4MiB", "logs.max_size", "'8MiB'"),
+            (
+                "GTUNNEL_GCP_HTTP_TIMEOUT",
+                "1m",
+                "gcp.http_timeout",
+                "'30s'",
+            ),
         ] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
-    }
-
-    #[test]
-    fn doctor_names_the_update_check_interval_the_environment_overrides() {
-        let findings = setting_override_findings(&Config::default(), &|name| {
-            (name == "GTUNNEL_UPDATE_CHECK_INTERVAL").then(|| "1h".to_string())
-        });
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        let text = findings[0].describe();
-        for part in [
-            "update_check_interval",
-            "1h",
-            "'6h'",
-            "Unset GTUNNEL_UPDATE_CHECK_INTERVAL",
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
-    }
-
-    #[test]
-    fn doctor_names_a_watch_key_the_environment_overrides() {
-        let findings = setting_override_findings(&Config::default(), &|name| {
-            (name == "GTUNNEL_WATCH_INTERVAL").then(|| "10s".to_string())
-        });
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        let text = findings[0].describe();
-        for part in [
-            "watch.interval",
-            "10s",
-            "'30s'",
-            "Unset GTUNNEL_WATCH_INTERVAL",
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
-    }
-
-    #[test]
-    fn doctor_names_a_logs_key_the_environment_overrides() {
-        let findings = setting_override_findings(&Config::default(), &|name| {
-            (name == "GTUNNEL_LOGS_MAX_SIZE").then(|| "4MiB".to_string())
-        });
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        let text = findings[0].describe();
-        for part in [
-            "logs.max_size",
-            "4MiB",
-            "'8MiB'",
-            "Unset GTUNNEL_LOGS_MAX_SIZE",
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
-    }
-
-    #[test]
-    fn doctor_names_a_gcp_key_the_environment_overrides() {
-        let findings = setting_override_findings(&Config::default(), &|name| {
-            (name == "GTUNNEL_GCP_HTTP_TIMEOUT").then(|| "1m".to_string())
-        });
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        let text = findings[0].describe();
-        for part in [
-            "gcp.http_timeout",
-            "1m",
-            "'30s'",
-            "Unset GTUNNEL_GCP_HTTP_TIMEOUT",
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
+            let findings = setting_override_findings(&Config::default(), &|name| {
+                (name == variable).then(|| value.to_string())
+            });
+            assert_eq!(findings.len(), 1, "{variable}: {findings:?}");
+            let text = findings[0].describe();
+            for part in [key, value, default, &format!("Unset {variable}")] {
+                assert!(text.contains(part), "{variable}: {part}: {text}");
+            }
         }
     }
 
