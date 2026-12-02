@@ -415,3 +415,32 @@ fn a_job_launchd_does_not_hold_has_no_pid_and_no_restarts() {
     assert!(status["pid"].is_null(), "{status}");
     assert_eq!(status["restarts"], 0, "{status}");
 }
+
+// Auto-start is the login copy in ~/Library/LaunchAgents: `--on` writes it,
+// `--off` removes it, and neither loads or unloads the job
+#[test]
+fn autostart_writes_the_login_copy_and_off_removes_it() {
+    let h = harness();
+    let [_, agent] = db_plists(&h);
+
+    let out = h.run(&["autostart", "db", "--on"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("db auto-start is on"));
+    let body =
+        std::fs::read_to_string(&agent).unwrap_or_else(|e| panic!("{}: {e}", agent.display()));
+    assert!(body.contains(&format!("<string>{DB}</string>")), "{body}");
+
+    let out = h.run(&["autostart", "db", "--off"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("db auto-start is off"));
+    assert!(!agent.exists(), "the login copy is gone");
+
+    let acted = calls(&h)
+        .into_iter()
+        .filter(|c| !c.starts_with("print"))
+        .collect::<Vec<_>>();
+    assert!(
+        acted.is_empty(),
+        "auto-start never loads or unloads: {acted:?}"
+    );
+}
