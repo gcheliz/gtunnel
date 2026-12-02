@@ -3902,3 +3902,356 @@ async fn the_sampler_runs_when_its_clock_is_due_and_a_port_is_on_screen() {
         "a sampler that was not due ran"
     );
 }
+
+// ---- The pickers and the accounts page, key by key ----
+
+fn press(app: &mut App, code: KeyCode) -> Option<Op> {
+    app.handle_key(key(code))
+}
+
+fn instance(name: &str, zone: &str, hidden: bool) -> InstanceChoice {
+    InstanceChoice {
+        name: name.to_string(),
+        zone: zone.to_string(),
+        hidden,
+        iap: true,
+    }
+}
+
+fn at_the_instance_picker() -> App {
+    let mut app = app_with_two();
+    app.instances = vec![
+        instance("bastion", "europe-west1-b", false),
+        instance("jump", "europe-west1-c", false),
+        instance("node-1", "europe-west1-d", true),
+    ];
+    app.input_mode = InputMode::AddInstance;
+    app
+}
+
+#[test]
+fn the_instance_picker_moves_filters_and_shows_what_is_hidden() {
+    let mut app = at_the_instance_picker();
+    assert_eq!(app.hidden_instances(), 1);
+    assert_eq!(
+        app.filtered_instances().len(),
+        2,
+        "a hidden row is not offered"
+    );
+
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.instance_selected, 1);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.instance_selected, 1, "stops on the last row");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.instance_selected, 0);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.instance_selected, 0);
+
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.input, "jx");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "j");
+    assert_eq!(
+        app.instance_selected, 0,
+        "a changed filter starts at the top"
+    );
+    assert_eq!(app.filtered_instances()[0].name, "jump");
+}
+
+#[test]
+fn the_name_of_a_hidden_instance_typed_whole_brings_it_back() {
+    let mut app = at_the_instance_picker();
+    app.input = "node-1".to_string();
+    let shown = app.filtered_instances();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].name, "node-1");
+}
+
+#[test]
+fn a_filter_that_matches_nothing_does_not_bring_back_every_hidden_instance() {
+    let mut app = at_the_instance_picker();
+    app.instances = vec![
+        instance("old-1", "europe-west1-b", true),
+        instance("old-2", "europe-west1-c", true),
+    ];
+    // No filter and nothing shown is an empty list, not the hidden ones
+    assert!(app.filtered_instances().is_empty());
+    assert_eq!(app.hidden_instances(), 2);
+    app.instances
+        .push(instance("live", "europe-west1-d", false));
+    assert_eq!(
+        app.hidden_instances(),
+        2,
+        "only the hidden ones are counted"
+    );
+    app.instances.clear();
+    assert_eq!(app.hidden_instances(), 0);
+}
+
+#[test]
+fn a_reload_keeps_the_selected_tunnel_and_otherwise_starts_at_the_top() {
+    let mut app = a_stopped_app();
+    let rows = || {
+        ["a", "b", "c"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                TunnelEntry::new(
+                    access(name, 15400 + i as u16),
+                    TunnelStatus::Running,
+                    TunnelKind::Managed,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    app.replace_entries(rows(), HashSet::new());
+    assert_eq!(app.selected, 0, "a first load starts at the top");
+    app.selected = 2;
+    app.replace_entries(rows(), HashSet::new());
+    assert_eq!(app.selected, 2, "the same tunnel stays selected");
+    app.selected = 1;
+    app.replace_entries(rows().into_iter().take(1).collect(), HashSet::new());
+    assert_eq!(app.selected, 0);
+}
+
+// ---- projects, zones and configurations ----
+
+fn project(id: &str, name: &str) -> ProjectChoice {
+    ProjectChoice {
+        project_id: id.to_string(),
+        name: name.to_string(),
+    }
+}
+
+#[test]
+fn a_project_filter_matches_the_id_or_the_name_alone() {
+    let mut app = app_with_two();
+    app.projects_list = vec![project("alpha-1", "Zed"), project("beta-2", "Gamma")];
+    app.input = "alp".to_string();
+    assert_eq!(app.filtered_projects().len(), 1, "the id alone");
+    app.input = "gam".to_string();
+    assert_eq!(app.filtered_projects().len(), 1, "the name alone");
+    app.input = "zzz".to_string();
+    assert!(app.filtered_projects().is_empty());
+    app.input.clear();
+    assert_eq!(app.filtered_projects().len(), 2);
+}
+
+#[test]
+fn the_project_picker_edits_moves_and_refuses_an_empty_choice() {
+    let mut app = app_with_two();
+    app.projects_list = vec![project("alpha-1", ""), project("beta-2", "")];
+    app.input_mode = InputMode::AccountProjectPick;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.project_selected, 1);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.project_selected, 0);
+    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('z'));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "b");
+
+    // Nothing matches and nothing is typed: Enter has nothing to take
+    let mut empty = app_with_two();
+    empty.input_mode = InputMode::AccountProjectPick;
+    empty.account_draft.project = "kept".to_string();
+    press(&mut empty, KeyCode::Enter);
+    assert_eq!(empty.input_mode, InputMode::AccountProjectPick);
+    assert_eq!(empty.account_draft.project, "kept");
+}
+
+#[test]
+fn the_zone_picker_leaves_edits_moves_and_refuses_an_empty_choice() {
+    let mut app = app_with_two();
+    app.zones_list = vec!["europe-west1-b".into(), "europe-west1-c".into()];
+    app.input_mode = InputMode::AccountZonePick;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.zone_selected, 1);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.zone_selected, 0);
+    press(&mut app, KeyCode::Char('c'));
+    press(&mut app, KeyCode::Char('9'));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "c");
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(
+        app.input_mode,
+        InputMode::Accounts,
+        "Esc goes back to the page"
+    );
+
+    let mut empty = app_with_two();
+    empty.input_mode = InputMode::AccountZonePick;
+    empty.draft_error = None;
+    press(&mut empty, KeyCode::Enter);
+    assert_eq!(empty.input_mode, InputMode::AccountZonePick);
+    assert!(empty.draft_error.is_none());
+}
+
+fn configuration(name: &str, project: Option<&str>) -> ConfigurationChoice {
+    ConfigurationChoice {
+        name: name.to_string(),
+        project: project.map(str::to_string),
+        is_active: false,
+    }
+}
+
+#[test]
+fn a_configuration_filter_matches_the_name_or_the_project_alone() {
+    let mut app = app_with_two();
+    app.configurations_list = vec![
+        configuration("work", Some("example-dev-1a2b")),
+        configuration("home", None),
+    ];
+    app.input = "wor".to_string();
+    assert_eq!(app.filtered_configurations().len(), 1, "the name alone");
+    app.input = "1a2b".to_string();
+    assert_eq!(app.filtered_configurations().len(), 1, "the project alone");
+    app.input = "zzz".to_string();
+    assert!(app.filtered_configurations().is_empty());
+}
+
+#[test]
+fn the_configuration_picker_moves_edits_and_takes_only_one_with_a_project() {
+    let mut app = app_with_two();
+    app.configurations_list = vec![
+        configuration("home", None),
+        configuration("work", Some("example-dev-1a2b")),
+    ];
+    app.input_mode = InputMode::AccountConfigurationPick;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.configuration_selected, 1);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.configuration_selected, 0);
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "");
+
+    // `home` has no project: refused, with the command that sets one
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.input_mode, InputMode::AccountConfigurationPick);
+    assert!(app
+        .draft_error
+        .as_deref()
+        .unwrap()
+        .contains("has no project"));
+
+    // `work` has one: taken
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.input_mode, InputMode::AccountName);
+    assert_eq!(app.account_draft.configuration, "work");
+    assert!(app.draft_error.is_none());
+
+    // Nothing listed, nothing typed: nothing to take
+    let mut empty = app_with_two();
+    empty.input_mode = InputMode::AccountConfigurationPick;
+    press(&mut empty, KeyCode::Enter);
+    assert_eq!(empty.input_mode, InputMode::AccountConfigurationPick);
+}
+
+#[test]
+fn the_domain_and_account_choosers_move_and_leave() {
+    let mut app = app_with_two();
+    app.domains = vec!["a.example.com".into(), "b.example.com".into()];
+    app.input_mode = InputMode::AddDomain;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.domain_selected, 1);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.domain_selected, 1);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.domain_selected, 0);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.input_mode, InputMode::Normal);
+
+    let mut app = app_with_two();
+    app.accounts = vec!["dev".into(), "prod".into(), "qa".into()];
+    app.input_mode = InputMode::MoveTo;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.move_selected, 1);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(
+        app.move_selected, 1,
+        "two other accounts, so row 1 is the last"
+    );
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.move_selected, 0);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.input_mode, InputMode::Normal);
+}
+
+#[test]
+fn escape_leaves_the_edit_chooser() {
+    let mut app = app_with_two();
+    app.input_mode = InputMode::ChooseEdit;
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.input_mode, InputMode::Normal);
+}
+
+#[test]
+fn the_accounts_page_closes_on_q_colon_or_escape_and_moves_with_k_and_up() {
+    for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char(':')] {
+        let mut app = app_with_two();
+        app.accounts = vec!["dev".into(), "prod".into()];
+        app.input_mode = InputMode::Accounts;
+        app.account_notice = Some(Notice {
+            text: "x".to_string(),
+            ok: true,
+        });
+        press(&mut app, code);
+        assert_eq!(app.input_mode, InputMode::Normal, "{code:?}");
+        assert!(app.account_notice.is_none(), "{code:?}");
+    }
+    for code in [KeyCode::Up, KeyCode::Char('k')] {
+        let mut app = app_with_two();
+        app.accounts = vec!["dev".into(), "prod".into()];
+        app.input_mode = InputMode::Accounts;
+        app.account_selected = 1;
+        press(&mut app, code);
+        assert_eq!(app.account_selected, 0, "{code:?}");
+    }
+}
+
+#[test]
+fn a_confirmation_with_no_account_named_removes_nothing() {
+    let mut app = app_with_two();
+    app.input_mode = InputMode::AccountConfirm;
+    assert!(app.account_draft.name.is_empty());
+    assert_eq!(press(&mut app, KeyCode::Char('y')), None);
+    assert_eq!(app.input_mode, InputMode::Accounts);
+
+    app.account_draft.name = "prod".to_string();
+    app.input_mode = InputMode::AccountConfirm;
+    assert_eq!(
+        press(&mut app, KeyCode::Char('y')),
+        Some(Op::AccountRemove("prod".to_string()))
+    );
+}
+
+#[test]
+fn only_a_list_failure_in_the_error_slot_is_cleared_by_typing_a_name() {
+    let mut app = at_the_instance_picker();
+    // An error that is not the list's stays
+    app.set_error("Could not start db");
+    app.input = "bastion".to_string();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.status.as_deref(), Some("Could not start db"));
+
+    // A status that reads like the list's, but is not an error, stays
+    let mut app = at_the_instance_picker();
+    app.set_status("Could not list instances: timed out");
+    app.input = "bastion".to_string();
+    press(&mut app, KeyCode::Enter);
+    assert!(app.status.is_some());
+
+    // The list's own error goes
+    let mut app = at_the_instance_picker();
+    app.set_error("Could not list instances: timed out");
+    app.input = "bastion".to_string();
+    press(&mut app, KeyCode::Enter);
+    assert!(app.status.is_none());
+    assert!(!app.status_error);
+}
