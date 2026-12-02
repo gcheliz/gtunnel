@@ -666,10 +666,31 @@ pub fn watchdog_dir_finding(
     let value = crate::daemon::forwarded_in(installed, "GTUNNEL_CONFIG_DIR")
         .filter(|v| !v.trim().is_empty());
     let watched = value.as_deref().map_or(default, std::path::Path::new);
-    (watched != current).then(|| Finding::WatchdogConfigDir {
+    // Two spellings of one directory (`/tmp` and `/private/tmp` on macOS) are
+    // the same directory; a path that does not resolve is compared as written
+    let resolved = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    (resolved(watched) != resolved(current)).then(|| Finding::WatchdogConfigDir {
         watched: watched.display().to_string(),
         current: current.display().to_string(),
     })
+}
+
+/// Where the machine-wide watchdog's definition is read from on macOS: the
+/// `~/Library/LaunchAgents` copy every install writes. The copy under
+/// `config_dir()/agents` was written from this same directory, so it can never
+/// disagree with it.
+#[cfg(target_os = "macos")]
+fn watchdog_definition_path() -> Result<std::path::PathBuf> {
+    crate::daemon::launchd::agent_path(crate::daemon::watchdog_label())
+}
+
+/// The watchdog definition the whole machine runs, whichever directory it was
+/// installed from.
+fn machine_watchdog_text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return std::fs::read_to_string(watchdog_definition_path().ok()?).ok();
+    #[cfg(not(target_os = "macos"))]
+    crate::daemon::installed_watchdog_text()
 }
 
 /// Asked only with notifications on: off, a machine with no notifier is fine.
@@ -1107,7 +1128,7 @@ pub async fn run_doctor(
 
     // Nothing to watch, nothing to report; an unresolvable path skips the check
     if !state.tunnels.is_empty()
-        && let Some(installed) = crate::daemon::installed_watchdog_text()
+        && let Some(installed) = machine_watchdog_text()
         && let (Ok(current), Ok(default)) = (
             crate::config::config_dir(),
             crate::config::default_config_dir(),
@@ -2758,8 +2779,35 @@ mod tests {
         }
     }
 
+    // install_watchdog writes a copy into the agents/ of the directory it ran
+    // from, so the copy under this shell's directory always agrees with it.
+    // The definition that tells the directories apart is the home-keyed one,
+    // the same for every directory. Only the path is asked: nothing is read
+    #[cfg(target_os = "macos")]
     #[test]
-    fn a_watchdog_that_watches_this_config_dir_is_not_reported() {
+    fn doctor_reads_the_watchdog_definition_outside_the_config_dir() {
+        let temp = crate::config::testing::TempConfigDir::new();
+        let path = watchdog_definition_path().unwrap();
+        assert!(!path.starts_with(temp.path()), "{}", path.display());
+    }
+
+    #[test]
+    fn a_symlinked_spelling_of_this_config_dir_is_not_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("cfg");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let installed = format!(
+            "<key>GTUNNEL_CONFIG_DIR</key>\n<string>{}</string>\n",
+            link.display()
+        );
+        let default = std::path::Path::new("/home/you/.gtunnel");
+        assert_eq!(watchdog_dir_finding(&installed, &real, default), None);
+    }
+
+    #[test]
+    fn a_watchdog_is_reported_only_when_its_directory_differs_from_this_one() {
         let default = std::path::Path::new("/home/you/.gtunnel");
         let throwaway = std::path::Path::new("/tmp/cfgdemo");
         let with_dir = "<key>GTUNNEL_CONFIG_DIR</key>\n<string>/tmp/cfgdemo</string>\n";
