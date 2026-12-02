@@ -690,9 +690,11 @@ pub fn config_dir() -> Result<PathBuf> {
         // A service manager resolves a relative path against its own working
         // directory (`/` for launchd), so every path built from here, and the
         // value written into a service definition, must already be absolute.
-        // An empty value keeps its old meaning and is left alone.
-        if dir.is_empty() {
-            return Ok(PathBuf::new());
+        // A blank value is refused, not read as unset: the supervisor drops a
+        // blank value and would read `~/.gtunnel`, so treating it as unset
+        // would point a throwaway run at the real configuration.
+        if dir.trim().is_empty() {
+            bail!("GTUNNEL_CONFIG_DIR is set but empty: unset it, or set it to a directory");
         }
         return std::path::absolute(&dir)
             .with_context(|| format!("Could not resolve GTUNNEL_CONFIG_DIR={dir:?}"));
@@ -2045,6 +2047,35 @@ mod tests {
         let got = got.unwrap();
         assert!(got.is_absolute(), "{} is relative", got.display());
         assert_eq!(got, std::env::current_dir().unwrap().join("relative-cfg"));
+    }
+
+    #[test]
+    fn a_blank_config_dir_variable_is_refused() {
+        let _guard = testing::CONFIG_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("GTUNNEL_CONFIG_DIR");
+        let mut got = Vec::new();
+        for blank in ["", "  "] {
+            // SAFETY: CONFIG_DIR_LOCK is held through the guard above.
+            unsafe { std::env::set_var("GTUNNEL_CONFIG_DIR", blank) };
+            got.push((blank, config_dir()));
+        }
+        // SAFETY: CONFIG_DIR_LOCK is still held.
+        unsafe {
+            match prev {
+                Some(p) => std::env::set_var("GTUNNEL_CONFIG_DIR", p),
+                None => std::env::remove_var("GTUNNEL_CONFIG_DIR"),
+            }
+        }
+        for (blank, result) in got {
+            let err = result.expect_err(&format!("{blank:?} must be refused"));
+            assert!(
+                err.to_string()
+                    .contains("GTUNNEL_CONFIG_DIR is set but empty"),
+                "{blank:?}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -1673,6 +1673,16 @@ mod tests {
             "the supervisor reads the directory it was installed from\n{env:?}"
         );
 
+        let relative =
+            |name: &str| (name == "GTUNNEL_CONFIG_DIR").then(|| "relative-cfg".to_string());
+        let env = daemon_env_with(gcloud, &relative);
+        let want = std::env::current_dir().unwrap().join("relative-cfg");
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "GTUNNEL_CONFIG_DIR" && std::path::Path::new(v) == want),
+            "a relative value is written as an absolute path\n{env:?}"
+        );
+
         let unset = |_: &str| None;
         let blank = |name: &str| (name == "GTUNNEL_CONFIG_DIR").then(|| "  ".to_string());
         for get in [&unset as &dyn Fn(&str) -> Option<String>, &blank] {
