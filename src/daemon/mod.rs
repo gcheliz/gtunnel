@@ -31,18 +31,21 @@ pub struct RuntimeInfo {
     pub restarts: u32,
 }
 
-/// The restart budget is read by the supervisor, which a service manager
-/// starts with none of the installing shell's variables. Whatever
-/// `GTUNNEL_RESTART_*` is set when the service is written is written into it,
-/// the way the log level rides on the command line, so the override a person
-/// exported is the one the supervisor sees.
-const RESTART_VARS: [&str; 6] = [
+/// The restart budget and the `[restart]` switches are read by the supervisor,
+/// which a service manager starts with none of the installing shell's
+/// variables. Whatever `GTUNNEL_RESTART_*` is set when the service is written
+/// is written into it, the way the log level rides on the command line, so the
+/// override a person exported is the one the supervisor sees. A test holds this
+/// list to every `[restart]` key, so a new one cannot be left out.
+const RESTART_VARS: [&str; 8] = [
     "GTUNNEL_RESTART_MAX_RESTARTS",
     "GTUNNEL_RESTART_WINDOW",
     "GTUNNEL_RESTART_MIN_UPTIME",
     "GTUNNEL_RESTART_BASE_BACKOFF",
     "GTUNNEL_RESTART_MAX_BACKOFF",
     "GTUNNEL_RESTART_NETWORK_CHANGE",
+    "GTUNNEL_RESTART_TAKEOVER_FAILED",
+    "GTUNNEL_RESTART_SKIP_CONNECTION_CHECK",
 ];
 
 /// The gcloud, proxy and CA variables a supervised gcloud needs and a service
@@ -1535,6 +1538,78 @@ mod tests {
                 .any(|(k, v)| k == "GTUNNEL_RESTART_NETWORK_CHANGE" && v == "off"),
             "the supervisor reads it, and a service starts with no shell\n{env:?}"
         );
+    }
+
+    #[test]
+    fn the_connection_check_and_takeover_switches_reach_the_service() {
+        let get = |name: &str| match name {
+            "GTUNNEL_RESTART_SKIP_CONNECTION_CHECK" => Some("false".to_string()),
+            "GTUNNEL_RESTART_TAKEOVER_FAILED" => Some("true".to_string()),
+            _ => None,
+        };
+        let env = daemon_env_with(std::path::Path::new("/opt/homebrew/bin/gcloud"), &get);
+        let has = |k: &str, v: &str| env.iter().any(|(ek, ev)| ek == k && ev == v);
+        assert!(
+            has("GTUNNEL_RESTART_SKIP_CONNECTION_CHECK", "false"),
+            "GTUNNEL_RESTART_SKIP_CONNECTION_CHECK missing from the service env\n{env:?}"
+        );
+        assert!(
+            has("GTUNNEL_RESTART_TAKEOVER_FAILED", "true"),
+            "GTUNNEL_RESTART_TAKEOVER_FAILED missing from the service env\n{env:?}"
+        );
+    }
+
+    #[test]
+    fn every_restart_setting_has_its_variable_forwarded_to_the_service() {
+        use std::collections::BTreeSet;
+        // A switch at its default is not serialised, so flip the three that
+        // are skipped when default; every field then appears as a key.
+        let restart = crate::config::RestartConfig {
+            takeover_failed: true,
+            network_change: false,
+            skip_connection_check: false,
+            ..Default::default()
+        };
+        let table = toml::Value::try_from(&restart).expect("serialise [restart]");
+        let from_config: BTreeSet<String> = table
+            .as_table()
+            .expect("[restart] is a table")
+            .keys()
+            .map(|k| format!("GTUNNEL_RESTART_{}", k.to_uppercase()))
+            .collect();
+
+        // `settings` names its restart keys one by one, so count them in the
+        // source: a key added there without joining the list fails here.
+        let declared = include_str!("../settings.rs")
+            .matches("name: \"restart.")
+            .count();
+        let keys = crate::settings::restart_key_vars();
+        assert_eq!(
+            keys.len(),
+            declared,
+            "a restart.* Key in settings.rs is missing from restart_key_vars"
+        );
+        let mut from_settings = BTreeSet::new();
+        for (name, var) in keys {
+            let suffix = name.strip_prefix("restart.").expect("restart.* key");
+            assert_eq!(var, format!("GTUNNEL_RESTART_{}", suffix.to_uppercase()));
+            from_settings.insert(var.to_string());
+        }
+
+        let forwarded: BTreeSet<String> = RESTART_VARS.iter().map(|v| v.to_string()).collect();
+        for var in from_config.iter().chain(&from_settings) {
+            assert!(
+                forwarded.contains(var),
+                "{var} is a restart setting but is missing from RESTART_VARS"
+            );
+        }
+        for var in &forwarded {
+            assert!(
+                from_config.contains(var),
+                "{var} is in RESTART_VARS but is no [restart] field"
+            );
+        }
+        assert_eq!(forwarded.len(), RESTART_VARS.len(), "RESTART_VARS repeats");
     }
 
     #[test]

@@ -240,6 +240,28 @@ const RESTART_SKIP_CONNECTION_CHECK_KEY: Key = Key {
     var: "GTUNNEL_RESTART_SKIP_CONNECTION_CHECK",
     legacy: None,
 };
+/// Every `restart.*` key with its variable, for the test that the service
+/// definition forwards each of them. Test-only: `resolve` names its keys one by
+/// one, so the test counts the `restart.` keys in this file's source, and a
+/// fourth key missing from this list fails it instead of escaping.
+#[cfg(test)]
+pub(crate) fn restart_key_vars() -> [(&'static str, &'static str); 3] {
+    [
+        (
+            RESTART_TAKEOVER_FAILED_KEY.name,
+            RESTART_TAKEOVER_FAILED_KEY.var,
+        ),
+        (
+            RESTART_NETWORK_CHANGE_KEY.name,
+            RESTART_NETWORK_CHANGE_KEY.var,
+        ),
+        (
+            RESTART_SKIP_CONNECTION_CHECK_KEY.name,
+            RESTART_SKIP_CONNECTION_CHECK_KEY.var,
+        ),
+    ]
+}
+
 const NOTIFICATION_BACKEND_KEY: Key = Key {
     name: "notifications.backend",
     var: "GTUNNEL_NOTIFICATION_BACKEND",
