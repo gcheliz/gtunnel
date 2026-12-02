@@ -53,6 +53,54 @@ instance = "postgres-1"
 zone = "europe-west1-b"
 "#;
 
+/// A `systemctl` that logs every call to `$STUB_DIR/systemctl.argv` and answers
+/// as the test asks, so nothing reaches the real service manager. `$1` is
+/// always `--user` and `$2` the verb. A verb named by SYSTEMCTL_FAIL exits 1
+/// with SYSTEMCTL_MSG on stderr; `show` and `is-active` answer from
+/// SYSTEMCTL_SHOW and SYSTEMCTL_ACTIVE. A `start` writes what the supervisor
+/// would write after it: the ready file for SYSTEMCTL_READY, the auth marker
+/// for SYSTEMCTL_AUTH, and SYSTEMCTL_LOG_LINES into the tunnel's `demo-db` log.
+pub const SYSTEMCTL_STUB: &str = r#"#!/bin/sh
+echo "$@" >> "$STUB_DIR/systemctl.argv"
+verb="$2"
+if [ -n "$SYSTEMCTL_FAIL" ] && [ "$SYSTEMCTL_FAIL" = "$verb" ]; then
+  echo "${SYSTEMCTL_MSG:-stub refused}" >&2
+  exit 1
+fi
+case "$verb" in
+  show)
+    if [ -n "$SYSTEMCTL_SHOW" ]; then
+      printf '%s\n' "$SYSTEMCTL_SHOW"
+    else
+      echo "ActiveState=inactive"
+    fi
+    ;;
+  is-active)
+    if [ -n "$SYSTEMCTL_ACTIVE" ]; then
+      echo active
+    else
+      echo inactive
+      exit 3
+    fi
+    ;;
+  start)
+    if [ -n "$SYSTEMCTL_READY" ]; then
+      mkdir -p "$GTUNNEL_CONFIG_DIR/run"
+      : > "$GTUNNEL_CONFIG_DIR/run/$3.ready"
+    fi
+    if [ -n "$SYSTEMCTL_LOG_LINES" ]; then
+      mkdir -p "$GTUNNEL_CONFIG_DIR/logs"
+      printf '%b' "$SYSTEMCTL_LOG_LINES" >> "$GTUNNEL_CONFIG_DIR/logs/demo-db.log"
+    fi
+    if [ -n "$SYSTEMCTL_AUTH" ]; then
+      mkdir -p "$GTUNNEL_CONFIG_DIR/run"
+      echo "$SYSTEMCTL_AUTH" > "$GTUNNEL_CONFIG_DIR/run/$3.auth"
+    fi
+    ;;
+esac
+exit 0
+"#;
+
 pub const BOUND: Duration = Duration::from_secs(15);
 
 /// Calls `done` every 50 ms until it holds or `bound` passes. A sleep never
