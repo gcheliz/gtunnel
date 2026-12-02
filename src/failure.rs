@@ -346,6 +346,11 @@ impl Failure {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_408_with_no_reason_is_a_timeout() {
+        assert_eq!(Failure::from_gcp(408, None), Failure::Timeout);
+    }
     use super::*;
 
     #[test]
