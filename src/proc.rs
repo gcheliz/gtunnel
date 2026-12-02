@@ -607,11 +607,16 @@ mod tests {
             // The leader exits on TERM at once; its child ignores TERM
             let dir = tempfile::tempdir().unwrap();
             let pidfile = dir.path().join("child");
+            let staging = dir.path().join("child.tmp");
+            // The child reports its own pid only after its trap is in place, so
+            // the file means "TERM is ignored": a TERM that lands earlier would
+            // kill it without the sweep and the test would prove nothing. The
+            // rename keeps a half-written pid from ever being read.
             let (mut child, pgid) = spawn_sh(&format!(
-                "(trap '' TERM; exec sleep 30) & echo $! > {}; wait",
-                pidfile.display()
+                "sh -c 'trap \"\" TERM; echo $$ > {tmp}; mv {tmp} {out}; exec sleep 30' & wait",
+                tmp = staging.display(),
+                out = pidfile.display()
             ));
-            // The shell writes the pid once its subshell has forked; wait for it
             let mut grandchild = 0;
             for _ in 0..100 {
                 if let Ok(text) = std::fs::read_to_string(&pidfile)
@@ -623,6 +628,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             assert!(grandchild > 0, "the grandchild never reported its pid");
+            // SAFETY: getpgid only reads; the pid is positive
+            let group = unsafe { libc::getpgid(grandchild) };
+            assert_eq!(Some(group), pgid, "the pid is not in the child's group");
             let started = std::time::Instant::now();
             stop_group(&mut child, pgid, SHORT).await.expect("stop");
             assert!(
