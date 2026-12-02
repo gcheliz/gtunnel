@@ -1389,4 +1389,258 @@ mod tests {
         let scopes: Vec<&str> = got.iter().map(|(s, _)| s.as_str()).collect();
         assert_eq!(scopes, vec!["zones/a", "zones/b"]);
     }
+
+    // A mutant that stops a retry loop from ending would hang its test until
+    // the mutation run's own timeout; a bound here makes it a failure instead
+    async fn bounded<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .unwrap_or_else(|_| panic!("{what} did not finish: a retry loop that never ends"))
+    }
+
+    // A listener that resets every connection after reading the request, and
+    // counts them: how many times the client went back is what it reports
+    async fn resetting() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (base, count)
+    }
+
+    #[test]
+    fn a_query_value_keeps_unreserved_bytes_and_escapes_every_other() {
+        assert_eq!(encode_query_value("Az09-_.~"), "Az09-_.~");
+        assert_eq!(encode_query_value("a+b/c="), "a%2Bb%2Fc%3D");
+        assert_eq!(encode_query_value("x y"), "x%20y");
+        assert_eq!(encode_query_value(""), "");
+    }
+
+    #[tokio::test]
+    async fn the_client_polls_and_waits_as_its_settings_say() {
+        let mut settings = crate::settings::current();
+        settings.gcp_operation_timeout = Duration::from_secs(7);
+        let client = GcpClient::with_settings(
+            TokenSource::Static("tok".to_string()),
+            Endpoints::single("http://127.0.0.1:1"),
+            &settings,
+        );
+        assert_eq!(client.operation_timeout(), Duration::from_secs(7));
+        // The test build polls fast so a mock never makes a test wait
+        assert_eq!(client.poll_interval(), Duration::from_millis(10));
+    }
+
+    #[tokio::test]
+    async fn a_static_token_is_handed_out_without_being_cached() {
+        let client = GcpClient::new(
+            TokenSource::Static("tok".to_string()),
+            Endpoints::single("http://127.0.0.1:1"),
+        );
+        assert_eq!(client.token().await.expect("token"), "tok");
+        assert!(
+            client.cached.lock().await.is_none(),
+            "a fixed token has nothing to expire, so nothing is held"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_operation_that_never_finishes_fails_after_its_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/op"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "op-1", "status": "RUNNING"
+            })))
+            .mount(&server)
+            .await;
+        let mut settings = crate::settings::current();
+        settings.gcp_operation_timeout = Duration::from_millis(150);
+        let client = GcpClient::with_settings(
+            TokenSource::Static("tok".to_string()),
+            Endpoints::single(&server.uri()),
+            &settings,
+        );
+        let op = Operation {
+            name: Some("op-1".to_string()),
+            status: Some("RUNNING".to_string()),
+            self_link: Some(format!("{}/op", server.uri())),
+            error: None,
+            done: None,
+        };
+        let err = bounded("the wait", client.wait_operation(&op))
+            .await
+            .expect_err("a running operation past its timeout is an error");
+        let text = format!("{err:#}");
+        assert!(text.contains("did not finish within 0 seconds"), "{text}");
+        assert!(text.contains("/op"), "{text}");
+        // It polled, so the wait was the timeout and not a refusal to look
+        assert!(requests_to(&server).await >= 2);
+    }
+
+    #[tokio::test]
+    async fn a_200_is_taken_at_once_and_not_sent_again() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(thing())
+            .mount(&server)
+            .await;
+        let client = GcpClient::for_mock(&server);
+        let got: Thing = bounded(
+            "a GET answered 200",
+            client.get(&format!("{}/thing", server.uri())),
+        )
+        .await
+        .expect("get");
+        assert_eq!(got.name, "gt-dev-relay");
+        assert_eq!(requests_to(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_403_is_final_on_the_first_answer() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(status(403, "denied"))
+            .mount(&server)
+            .await;
+        let client = GcpClient::for_mock(&server);
+        bounded(
+            "a GET answered 403",
+            client.get::<Thing>(&format!("{}/thing", server.uri())),
+        )
+        .await
+        .expect_err("a 403 is not transient");
+        assert_eq!(requests_to(&server).await, 1, "a 403 is not retried");
+    }
+
+    #[tokio::test]
+    async fn a_persistent_503_ends_after_four_attempts_for_a_get_and_one_for_a_post() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(status(503, "unavailable").insert_header("retry-after", "0"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(status(503, "unavailable").insert_header("retry-after", "0"))
+            .mount(&server)
+            .await;
+        let client = GcpClient::for_mock(&server);
+        let url = format!("{}/thing", server.uri());
+        bounded("a GET answered 503", client.get::<Thing>(&url))
+            .await
+            .expect_err("four 503s are a failure");
+        assert_eq!(requests_to(&server).await, 4);
+        bounded(
+            "a POST answered 503",
+            client.post::<_, Thing>(&url, &serde_json::json!({})),
+        )
+        .await
+        .expect_err("a create is not repeated");
+        assert_eq!(requests_to(&server).await, 5, "the POST was sent once");
+    }
+
+    #[tokio::test]
+    async fn a_get_whose_connection_keeps_resetting_is_tried_four_times() {
+        let (base, count) = resetting().await;
+        let client = GcpClient::new(
+            TokenSource::Static("tok".to_string()),
+            Endpoints::single(&base),
+        );
+        let err = bounded(
+            "a GET on a resetting connection",
+            client.get::<Thing>(&format!("{base}/thing")),
+        )
+        .await
+        .expect_err("a connection that always resets is a failure");
+        assert!(format!("{err:#}").contains("failed"), "{err:#}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_post_whose_connection_resets_is_sent_once() {
+        let (base, count) = resetting().await;
+        let client = GcpClient::new(
+            TokenSource::Static("tok".to_string()),
+            Endpoints::single(&base),
+        );
+        bounded(
+            "a POST on a resetting connection",
+            client.post::<_, Thing>(&format!("{base}/thing"), &serde_json::json!({})),
+        )
+        .await
+        .expect_err("the request may have been applied, so it is not repeated");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_error_carries_the_api_s_message_and_not_the_raw_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/json"))
+            .respond_with(status(403, "denied"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/text"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("  bad gateway  "))
+            .up_to_n_times(4)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/empty"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        let client = GcpClient::for_mock(&server);
+        let message = |err: anyhow::Error| match err.downcast_ref::<GcpError>() {
+            Some(GcpError::Api { message, .. }) => message.clone(),
+            other => panic!("not an API error: {other:?}"),
+        };
+        let json = client
+            .get::<Thing>(&format!("{}/json", server.uri()))
+            .await
+            .expect_err("403");
+        assert_eq!(message(json), "denied");
+        let text = client
+            .get::<Thing>(&format!("{}/text", server.uri()))
+            .await
+            .expect_err("502");
+        assert_eq!(message(text), "bad gateway");
+        let empty = client
+            .get::<Thing>(&format!("{}/empty", server.uri()))
+            .await
+            .expect_err("403");
+        assert_eq!(message(empty), "403 Forbidden");
+    }
+
+    #[test]
+    fn an_operation_error_names_every_message_or_falls_back_to_the_top_one() {
+        let text = |v: serde_json::Value| format!("{:#}", operation_error(&v));
+        assert_eq!(
+            text(serde_json::json!({"errors": [{"message": "a"}, {"message": "b"}]})),
+            "Operation failed: a; b"
+        );
+        assert_eq!(
+            text(serde_json::json!({"errors": [], "message": "top"})),
+            "Operation failed: top"
+        );
+        assert_eq!(
+            text(serde_json::json!({"errors": [{"code": "X"}], "message": "top"})),
+            "Operation failed: top"
+        );
+        assert_eq!(
+            text(serde_json::json!({"code": 9})),
+            "Operation failed: {\"code\":9}"
+        );
+    }
 }
