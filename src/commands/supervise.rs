@@ -102,7 +102,8 @@ pub async fn run(
 /// streams have drained.
 ///
 /// That is the child's own, except when it died of expired credentials on its
-/// own: restarting gcloud cannot fix a login, so the exit is the one the
+/// own, or the supervisor stopped it because a client found the credentials
+/// refused: restarting gcloud cannot fix a login, so the exit is the one the
 /// service manager leaves alone, and a marker records why the job is down. A
 /// stop the user asked for is not that, whatever the log says.
 pub async fn supervise(
