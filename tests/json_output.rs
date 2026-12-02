@@ -438,3 +438,80 @@ fn a_stopped_tunnel_carries_its_local_port_and_stopped_health() {
     assert_eq!(db["local_port"], 15432, "{db}");
     assert_eq!(db["health"], "stopped", "{db}");
 }
+
+/// A process `ps` shows as a gcloud IAP tunnel gtunnel never started. It is a
+/// `sleep` under another name; the `60` it must be given is read as the value
+/// of the last flag, so it adds no positional to the command line.
+fn foreign_iap_tunnel(local_port: u16) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    Command::new("/bin/sleep")
+        .arg0(format!(
+            "gcloud compute start-iap-tunnel example-vm 22 --local-host-port=localhost:{local_port} \
+             --zone=europe-west1-b --iap-tunnel-url-override"
+        ))
+        .arg("60")
+        .spawn()
+        .expect("spawn the stand-in")
+}
+
+fn discovery_on() -> [(&'static str, &'static str); 2] {
+    [("GTUNNEL_DISCOVERY", "true"), ("GTUNNEL_NO_DISCOVERY", "0")]
+}
+
+#[test]
+fn a_tunnel_started_outside_gtunnel_is_listed_as_unmanaged_in_json() {
+    let h = Harness::new();
+    let mut foreign = foreign_iap_tunnel(18080);
+    let out = h.run_env(&["list", "--json"], &discovery_on());
+    let _ = foreign.kill();
+    let _ = foreign.wait();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let val: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("json");
+    let row = val
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == format!("pid {}", foreign.id()))
+        .unwrap_or_else(|| panic!("the stand-in is not listed: {val}"));
+    assert_eq!(row["unmanaged"], true, "{row}");
+    assert_eq!(row["status"], "running", "{row}");
+    assert_eq!(row["account"], "demo", "{row}");
+    assert_eq!(row["url"], "localhost:18080", "{row}");
+    assert_eq!(row["local_port"], 18080, "{row}");
+    assert_eq!(row["target"], "example-vm:22 (europe-west1-b)", "{row}");
+    assert_eq!(row["auto_start"], false, "{row}");
+    assert_eq!(row["health"], "unknown", "{row}");
+}
+
+#[test]
+fn a_tunnel_started_outside_gtunnel_is_named_in_the_text_list() {
+    let h = Harness::new();
+    let mut foreign = foreign_iap_tunnel(18081);
+    let out = h.run_env(&["list"], &discovery_on());
+    let _ = foreign.kill();
+    let _ = foreign.wait();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let line = stdout(&out)
+        .lines()
+        .find(|l| l.contains(&format!("pid {}", foreign.id())))
+        .unwrap_or_else(|| panic!("the stand-in is not listed:\n{}", stdout(&out)))
+        .to_string();
+    assert!(line.contains("localhost:18081"), "{line}");
+    assert!(line.contains("example-vm:22 (europe-west1-b)"), "{line}");
+    assert!(line.contains("[not managed by gtunnel]"), "{line}");
+}
+
+#[test]
+fn discovery_switched_off_lists_no_tunnel_it_did_not_start() {
+    let h = Harness::new();
+    let mut foreign = foreign_iap_tunnel(18082);
+    let json = h.run(&["list", "--json"]);
+    let text = h.run(&["list"]);
+    let _ = foreign.kill();
+    let _ = foreign.wait();
+    let pid = format!("pid {}", foreign.id());
+    assert!(!stdout(&json).contains(&pid), "{}", stdout(&json));
+    assert!(!stdout(&text).contains(&pid), "{}", stdout(&text));
+}
