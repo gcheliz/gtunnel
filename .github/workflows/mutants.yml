@@ -97,6 +97,13 @@ jobs:
           # rust-cache exports 0; every mutant rebuilds the crate, and nothing
           # here saves a cache for incremental artifacts to bloat
           CARGO_INCREMENTAL: 1
+          # A mutant that never ends a loop (`i * 1` in wrap_words) grows a
+          # test by about 300 MB/s until the runner runs out of memory and
+          # loses its job with no artifact. Each test binary runs through
+          # prlimit, so its allocation fails at 2 GiB, the test aborts and the
+          # mutant counts as caught. Only test processes are bounded: rustc
+          # does not fit under such a limit. The suite passes at 1 GiB.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: prlimit --as=2147483648
         run: |
           status=0
           cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --in-place --no-shuffle --timeout 120 || status=$?
@@ -175,6 +182,8 @@ jobs:
         id: mutate
         env:
           CARGO_INCREMENTAL: 1
+          # The same 2 GiB bound on each test process as mutants-diff
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: prlimit --as=2147483648
           SHARD: ${{ matrix.shard }}
         run: |
           status=0
