@@ -131,6 +131,16 @@ fn daemon_env_with(
         .chain(FORWARDED_ENV_VARS)
     {
         if let Some(value) = get(name).filter(|v| !v.trim().is_empty()) {
+            // The definition outlives this shell's working directory, and the
+            // service manager starts the supervisor from its own, so a
+            // relative location would point somewhere else there.
+            let value = if name == CONFIG_DIR_VAR {
+                std::path::absolute(&value)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(value)
+            } else {
+                value
+            };
             env.push((name.to_string(), value));
         }
     }
@@ -1824,6 +1834,82 @@ mod tests {
             got.env
                 .iter()
                 .any(|(k, v)| k == "HTTPS_PROXY" && v == "http://proxy.example:3128"),
+            "{:?}",
+            got.env
+        );
+    }
+
+    // A service manager resolves a relative path against its own working
+    // directory (`/` under launchd), not the installing shell's
+    #[test]
+    fn a_relative_config_dir_is_written_into_the_service_as_an_absolute_one() {
+        if crate::gcp::gcloud::require_gcloud().is_err() {
+            eprintln!("no gcloud on this machine; skipping");
+            return;
+        }
+        let tunnel = crate::state::PersistentTunnel {
+            name: "db".to_string(),
+            account_name: "dev".to_string(),
+            auto_start: false,
+            spec: TunnelSpec::Access {
+                target: crate::state::AccessTarget::Instance {
+                    instance: "bastion".to_string(),
+                    zone: "europe-west1-b".to_string(),
+                },
+                remote_port: 5432,
+                local_port: 15432,
+            },
+        };
+        let cfg = Config {
+            selected_account: "dev".to_string(),
+            accounts: vec![crate::config::Account {
+                name: "dev".to_string(),
+                gcloud_configuration: "work".to_string(),
+                project: "example-dev-1a2b".to_string(),
+                default_zone: "europe-west1-b".to_string(),
+                impersonate_service_account: None,
+                credential_file: None,
+                expose: None,
+            }],
+            ..Config::default()
+        };
+        let got = {
+            let _guard = crate::config::testing::CONFIG_DIR_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var_os("GTUNNEL_CONFIG_DIR");
+            // SAFETY: CONFIG_DIR_LOCK is held through the guard above.
+            unsafe { std::env::set_var("GTUNNEL_CONFIG_DIR", "relative-cfg") };
+            let got = service_spec_with(&cfg, &tunnel, &|n| std::env::var(n).ok());
+            // SAFETY: CONFIG_DIR_LOCK is still held.
+            unsafe {
+                match prev {
+                    Some(p) => std::env::set_var("GTUNNEL_CONFIG_DIR", p),
+                    None => std::env::remove_var("GTUNNEL_CONFIG_DIR"),
+                }
+            }
+            got.expect("spec")
+        };
+        let cwd = std::env::current_dir().expect("cwd");
+        let resolved = cwd.join("relative-cfg");
+        for flag in ["--ready-file", "--auth-marker", "--crash-marker"] {
+            let i = got.args.iter().position(|a| a == flag).expect(flag);
+            let path = std::path::Path::new(&got.args[i + 1]);
+            assert!(path.starts_with(&resolved), "{flag} {path:?}");
+        }
+        assert!(
+            got.log_path.starts_with(&resolved),
+            "log {:?}",
+            got.log_path
+        );
+        let dir = got
+            .env
+            .iter()
+            .find(|(k, _)| k == "GTUNNEL_CONFIG_DIR")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            dir,
+            Some(resolved.to_str().expect("utf-8")),
             "{:?}",
             got.env
         );
