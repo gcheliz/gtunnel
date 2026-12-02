@@ -745,4 +745,83 @@ pub(crate) mod tests {
         assert_eq!(crate::error::kind_of(&err), crate::error::ErrorKind::Auth);
         assert!(format!("{err:#}").contains("gcloud auth login"));
     }
+
+    // The login's own exit is what run_login reports, and the argv it sends is
+    // the one `login_argv` builds
+    #[tokio::test]
+    async fn run_login_runs_the_login_argv_and_reports_how_it_ended() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let argv = dir.path().join("argv");
+        {
+            let _fake =
+                FakeGcloudOnPath::new(&format!("echo \"$@\" > '{}'; exit 0", argv.display()));
+            run_login(&account(None))
+                .await
+                .expect("a login that exits 0");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&argv).expect("argv").trim(),
+            "auth login --configuration=__gtunnel_test_nonexistent__"
+        );
+        let _fake = FakeGcloudOnPath::new("exit 3");
+        let err = run_login(&account(None))
+            .await
+            .expect_err("a login that exits 3 did not complete");
+        assert!(
+            format!("{err:#}").contains("`gcloud auth login` did not complete"),
+            "{err:#}"
+        );
+    }
+
+    // gcloud that mints a token only once its login has run, and says how the
+    // login ended; `marker` is where the login leaves its mark
+    fn gcloud_logging_in(marker: &std::path::Path, login_exit: i32) -> FakeGcloudOnPath {
+        FakeGcloudOnPath::new(&format!(
+            r#"case "$1 $2" in
+  "auth print-access-token")
+    if [ -f '{m}' ]; then echo tok; exit 0; fi
+    echo 'ERROR: Reauthentication required.' >&2; exit 1 ;;
+  "auth login") touch '{m}'; exit {login_exit} ;;
+esac
+exit 0"#,
+            m = marker.display()
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_login_that_works_ends_the_check_in_success() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _fake = gcloud_logging_in(&dir.path().join("in"), 0);
+        ensure_logged_in_with(&account(None), true, |_| Ok(true))
+            .await
+            .expect("the second probe finds the token");
+    }
+
+    // Only a second probe proves a login; the exit status of the login alone
+    // is not enough, and a token that appears does not excuse a failed login
+    #[tokio::test]
+    async fn a_login_that_exits_non_zero_is_a_failure_even_if_a_token_appears() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _fake = gcloud_logging_in(&dir.path().join("in"), 1);
+        let err = ensure_logged_in_with(&account(None), true, |_| Ok(true))
+            .await
+            .expect_err("a login that failed is not a login");
+        assert!(
+            err.to_string().contains("needs a logged-in Google account"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_login_that_leaves_no_token_is_a_failure() {
+        let _fake = FakeGcloudOnPath::new(
+            r#"case "$1 $2" in
+  "auth login") exit 0 ;;
+  *) echo 'ERROR: Reauthentication required.' >&2; exit 1 ;;
+esac"#,
+        );
+        ensure_logged_in_with(&account(None), true, |_| Ok(true))
+            .await
+            .expect_err("a login that mints nothing is not a login");
+    }
 }
