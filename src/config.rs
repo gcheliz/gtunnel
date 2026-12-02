@@ -1442,6 +1442,12 @@ mod tests {
             let was = perms.clone();
             std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
             std::fs::set_permissions(dir, perms).expect("chmod");
+            // root ignores the mode, and so would make this prove nothing
+            if std::fs::write(dir.join(".probe"), b"x").is_ok() {
+                std::fs::set_permissions(dir, was).expect("restore");
+                let _ = std::fs::remove_file(dir.join(".probe"));
+                return;
+            }
             let loaded = load_config();
             std::fs::set_permissions(dir, was).expect("restore");
             let loaded = loaded.expect("a failed save must not fail the load");
