@@ -102,7 +102,8 @@ jobs:
           # loses its job with no artifact. Each test binary runs through
           # prlimit, so its allocation fails at 2 GiB, the test aborts and the
           # mutant counts as caught. Only test processes are bounded: rustc
-          # does not fit under such a limit. The suite passes at 1 GiB.
+          # does not fit under such a limit. The suite passed at 1 GiB in an
+          # aarch64 Linux container, so 2 GiB leaves twice that.
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: prlimit --as=2147483648
         run: |
           status=0
