@@ -139,6 +139,9 @@ fn deliver_with(
 mod tests {
     use super::*;
 
+    /// The queue is the process's, so a test that opens or drains it holds this
+    static QUEUE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn env_of<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| {
             pairs
@@ -204,7 +207,7 @@ mod tests {
 
     #[test]
     fn delivery_queues_for_the_tui_and_says_why_when_it_cannot() {
-        // One test, because the queue is the process's: parallel tests would share it
+        let _held = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         close();
         let kitty = env_of(&[("KITTY_WINDOW_ID", "1")]);
         assert_eq!(
@@ -231,5 +234,79 @@ mod tests {
         assert!(drain()[0].starts_with(b"\x1bPtmux;"));
         close();
         assert!(drain().is_empty());
+    }
+
+    // The queue and the variables a terminal sets belong to the process
+    #[test]
+    fn the_terminal_is_what_the_process_environment_says_and_open_only_while_the_tui_has_it() {
+        let _held = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        const SET_BY_TERMINALS: [&str; 7] = [
+            "KITTY_WINDOW_ID",
+            "ITERM_SESSION_ID",
+            "GHOSTTY_RESOURCES_DIR",
+            "WEZTERM_EXECUTABLE",
+            "TERM_PROGRAM",
+            "TERM",
+            "TMUX",
+        ];
+        let before: Vec<_> = SET_BY_TERMINALS
+            .iter()
+            .map(|name| (*name, std::env::var_os(name)))
+            .collect();
+        // SAFETY: this is the only test that touches these variables, and it
+        // puts every one back before it returns
+        unsafe {
+            for name in SET_BY_TERMINALS {
+                std::env::remove_var(name);
+            }
+            std::env::set_var("TERM", "xterm-256color");
+        }
+
+        assert_eq!(from_process_env("TERM").as_deref(), Some("xterm-256color"));
+        assert_eq!(from_process_env("GTUNNEL_TEST_NO_SUCH_VARIABLE"), None);
+
+        crate::notify::close_terminal();
+        assert!(!is_open());
+        assert_eq!(
+            deliver("t", "b"),
+            Err("the TUI is not open".to_string()),
+            "no TUI, nothing to queue for"
+        );
+
+        crate::notify::open_terminal();
+        assert!(is_open(), "the TUI took the terminal");
+        assert_eq!(
+            deliver("t", "b"),
+            Err("this terminal is not known to show notifications".to_string())
+        );
+        assert!(crate::notify::take_terminal_output().is_empty());
+
+        // SAFETY: as above
+        unsafe { std::env::set_var("KITTY_WINDOW_ID", "1") };
+        assert_eq!(deliver("t", "b"), Ok(()));
+        let queued = crate::notify::take_terminal_output();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0],
+            encode(Protocol::Osc99, "t", "b", false),
+            "what the TUI is handed is what the terminal documents"
+        );
+        assert!(
+            crate::notify::take_terminal_output().is_empty(),
+            "taken once"
+        );
+
+        crate::notify::close_terminal();
+        assert!(!is_open(), "the TUI gave the terminal back");
+
+        // SAFETY: as above
+        unsafe {
+            for (name, value) in before {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
     }
 }
