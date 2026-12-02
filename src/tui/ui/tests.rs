@@ -3281,18 +3281,48 @@ fn a_prompt_shows_how_to_cancel_at_the_sizes_a_terminal_starts_at() {
     }
 }
 
-// `Target private host (Enter for the instance itself):` is 52 cells and the
-// dialog was 60 percent of the width, so the end of the question, the part
-// that says what Enter does, was cut at every width under 83.
+// Which phrases of a dialog case must survive the wrap, so each row checks
+// exactly what it did as a test of its own.
+enum Phrases {
+    Fixed(&'static str),
+    AllWords,
+    FirstWord,
+}
+
+// (case name, terminal sizes, phrases that must survive the wrap)
+type WrapCase = (&'static str, &'static [(u16, u16)], Phrases);
+
+// Each row is a dialog whose text was cut at a narrow terminal; it must now
+// wrap inside the box and show the phrases it names at every size listed.
 #[test]
-fn a_long_prompt_wraps_inside_the_dialog_instead_of_being_clipped() {
-    for (width, height) in [(40, 12), (48, 20), (60, 24)] {
-        let (app, _) = dialog_case("host");
-        let text = dialog_text(&screen(&app, width, height));
-        assert!(
-            text.contains("Target private host (Enter for the instance itself):"),
-            "{width}x{height}: {text}"
-        );
+fn a_dialog_wraps_its_text_whole_at_the_widths_it_was_clipped() {
+    let cases: [WrapCase; 3] = [
+        // `Target private host (Enter for the instance itself):` is 52 cells and
+        // the dialog was 60 percent of the width, so the end of the question, the
+        // part that says what Enter does, was cut at every width under 83.
+        (
+            "host",
+            &[(40, 12), (48, 20), (60, 24)],
+            Phrases::Fixed("Target private host (Enter for the instance itself):"),
+        ),
+        // Two options of fifty cells each, in a dialog that was 60 percent wide
+        ("choose", &[(40, 12), (48, 20), (60, 24)], Phrases::AllWords),
+        // Half of 48 columns is 24, and the question is 43 cells with its answer keys
+        ("confirm", &[(40, 12), (48, 20)], Phrases::FirstWord),
+    ];
+    for (name, sizes, phrases) in cases {
+        for &(w, h) in sizes {
+            let (app, words) = dialog_case(name);
+            let text = dialog_text(&screen(&app, w, h));
+            let wanted: Vec<&str> = match phrases {
+                Phrases::Fixed(p) => vec![p],
+                Phrases::AllWords => words,
+                Phrases::FirstWord => vec![words[0]],
+            };
+            for p in wanted {
+                assert!(text.contains(p), "{name} {w}x{h}: {p:?} in {text}");
+            }
+        }
     }
 }
 
@@ -3305,31 +3335,6 @@ fn a_long_value_keeps_the_end_of_it_and_the_cursor_on_screen() {
     for (width, height) in [(40, 12), (60, 24), (120, 40)] {
         let text = dialog_text(&screen(&app, width, height));
         assert!(text.contains("-tail_"), "{width}x{height}: {text}");
-    }
-}
-
-// Two options of fifty cells each, in a dialog that was 60 percent wide
-#[test]
-fn the_mode_dialog_wraps_its_options_and_keeps_its_cancel_row() {
-    for (width, height) in [(40, 12), (48, 20), (60, 24)] {
-        let (app, words) = dialog_case("choose");
-        let text = dialog_text(&screen(&app, width, height));
-        for phrase in words {
-            assert!(
-                text.contains(phrase),
-                "{width}x{height}: {phrase:?} in {text}"
-            );
-        }
-    }
-}
-
-// Half of 48 columns is 24, and the question is 43 cells with its answer keys
-#[test]
-fn the_delete_question_is_asked_whole_at_the_widths_it_was_clipped() {
-    for (width, height) in [(40, 12), (48, 20)] {
-        let (app, words) = dialog_case("confirm");
-        let text = dialog_text(&screen(&app, width, height));
-        assert!(text.contains(words[0]), "{width}x{height}: {text}");
     }
 }
 
