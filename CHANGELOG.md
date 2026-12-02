@@ -3,6 +3,31 @@
 Notable changes per release. Dates are the release date; an unreleased section is
 what is on `main` and not yet tagged.
 
+## [0.3.54](https://github.com/gcheliz/gtunnel/compare/v0.3.53...v0.3.54) - 2026-12-02
+
+### Added
+
+- *(mcp)* subscribe to tunnel health, report progress and confirm public exposes ([#545](https://github.com/gcheliz/gtunnel/pull/545))
+- retry at once when the network changes during an outage wait ([#534](https://github.com/gcheliz/gtunnel/pull/534))
+
+### Documentation
+
+- *(configuration)* say where the overridable keys are listed, re-wrap ([#560](https://github.com/gcheliz/gtunnel/pull/560))
+- *(configuration)* list every [restart] key and drop the stale count ([#550](https://github.com/gcheliz/gtunnel/pull/550))
+- *(daemon)* give the live launchd test a run command that works ([#526](https://github.com/gcheliz/gtunnel/pull/526))
+
+### Fixed
+
+- *(supervise)* park a tunnel stopped for an expired login whatever gcloud exits with ([#561](https://github.com/gcheliz/gtunnel/pull/561))
+- *(daemon)* write GTUNNEL_CONFIG_DIR into the service when it is set ([#558](https://github.com/gcheliz/gtunnel/pull/558))
+- *(daemon)* keep the installed restart settings across a refresh ([#559](https://github.com/gcheliz/gtunnel/pull/559))
+- *(daemon)* forward every restart switch to the service ([#554](https://github.com/gcheliz/gtunnel/pull/554))
+- *(mcp)* add ttlMs and cacheScope to 2026-07-28 results ([#540](https://github.com/gcheliz/gtunnel/pull/540))
+
+### Performance
+
+- skip gcloud's connection check when restarting a tunnel that was listening ([#532](https://github.com/gcheliz/gtunnel/pull/532))
+
 ## [0.3.53](https://github.com/gcheliz/gtunnel/compare/v0.3.52...v0.3.53) - 2026-11-28
 
 ### Added
