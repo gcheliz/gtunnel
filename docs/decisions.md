@@ -578,7 +578,8 @@ appear](troubleshooting.md#notifications-do-not-appear).
 
 ## 24. Tunnels to one relay or bastion may share one SSH session
 
-**Status:** Proposed, 2026-11-25. Not built: the numbers below that would justify it are missing.
+**Status:** Proposed, 2026-11-25; amended 2026-12-02 (baseline measured, #533). Not built: the
+saving it would bring is still unmeasured.
 
 Every tunnel that goes through an instance by SSH, an exposed URL's reverse forward and a jump
 tunnel's local forward, is a `gcloud compute ssh` of its own. On one machine that was three
@@ -599,7 +600,7 @@ What was checked, and what was not.
 | Question | Answer |
 |---|---|
 | Does a control socket path fit? | Not always. This macOS refuses a Unix socket path over 103 bytes, and the configuration directory here is already 56, before `run/` and a label that carries the account and the tunnel's name. The socket has to live in a short directory of its own, such as `/tmp/gtunnel-<uid>/` with a hashed name, mode 0700 |
-| Does it use less? | Not measured. `scripts/measure-tunnels.py` is the tool and nothing has run it on real tunnels |
+| Does it use less? | Today's cost is measured: a jump tunnel runs 3 processes, about 82 MiB below its listening `ssh` plus about 121 MiB in the `gcloud compute ssh` above it, read once with NumPy installed ([Measured baseline](architecture.md#measured-baseline)). The saving is not measured |
 | Is it faster or slower per connection? | Not measured, and it cannot be known without a relay: forwards on one session share one IAP WebSocket |
 | What does one failure cost? | By construction every forward on a master. A network change that drops the session drops all of them at once, where today each tunnel fails and recovers alone, and the supervisor, breaker and watchdog assume that each does |
 
@@ -619,6 +620,22 @@ auto` gives the sharing for a hand-run `ssh` already and needs nothing from gtun
 The costs, if it is built. The one shared fate above; a service per relay where there was one per
 tunnel, so `list`, `doctor`, `delete` and the lifecycle ledger all learn that a tunnel can be a
 forward and not a process; and a socket that can outlive its master and must be swept.
+
+### Amendment: the baseline is measured
+
+The "before" half of the gate is in [Measured baseline](architecture.md#measured-baseline), with
+gtunnel 0.3.53 and gcloud 594.0.1, without NumPy.
+
+| Shape | Tunnels | Processes | Resident memory, MiB |
+|---|---|---|---|
+| Jump, counted below the listening `ssh` | 1 | 2 | 81.9 |
+| Jump, counted below the listening `ssh` | 5 | 10 | 411.2 |
+| Jump, with the `gcloud compute ssh` above it, NumPy installed, one tunnel checked | 1 | 3 | 210.9 |
+| Direct, for comparison | 1 / 5 / 10 | 1 / 5 / 10 | 80.9 / 402.6 / 808.5 |
+
+Ten jump and expose tunnels were not measured: six jump tunnels and no exposed URL were available.
+The "after" half needs the shared session built, so the gate stays open. The native-IAP
+alternative now has its own measures, in [When gcloud is the cost](architecture.md#when-gcloud-is-the-cost).
 
 ## 25. A restart of a tunnel that was listening skips gcloud's connection check
 

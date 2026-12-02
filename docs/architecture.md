@@ -267,13 +267,12 @@ A relay serves one laptop per account. The relay ports are handed out from the l
 holds, and `relay down` from either would remove the shared load balancer under the other's
 URLs. A second laptop on the same account is not supported.
 
-Measuring a machine's own cost is one command, `scripts/measure-tunnels.py PORT [PORT ...]` (and
-`--start NAME PORT` for the time from `gtunnel start` to a listening port). It reports, per local
-port, how many processes hold the tunnel and what resident memory they add up to, and the median,
-95th percentile and worst time to connect. A direct tunnel's connect is one IAP connection, so it
-takes `--samples` of them (20 by default). It measures what this machine runs and not what IAP
-allows, and the numbers below this paragraph are still missing: run it against 1, 5 and 10
-tunnels of each shape and keep the output with the gtunnel and gcloud versions it came from.
+Measuring a machine's own cost is one command, `scripts/measure-tunnels.py PORT [PORT ...]`. It
+reports, per local port, the processes a tunnel runs and their resident memory, and the time to
+the local accept (loopback, not IAP). `--first-byte` times a connect to the far end's first byte
+instead, `--start NAME PORT` the time from `gtunnel start` to a listening port, and
+`--time-listening -- CMD` the time until gcloud prints `Listening on port`. It measures what this
+machine runs, not what IAP allows. One run is recorded under [Measured baseline](#measured-baseline).
 
 Capacity is unmeasured. No test has recorded how many concurrent visitor connections one exposed
 URL carries, or what a large transfer does to the rest: every connection of a tunnel shares one
@@ -303,6 +302,105 @@ What to do about it:
 When gcloud reconnects, the log keeps the `4004` close and the `Reconnecting with URL` line,
 and a tunnel that gave up logs `Unable to reconnect within`
 ([what the log says](troubleshooting.md#what-the-log-says-and-what-it-means)).
+
+### Measured baseline
+
+One run of `scripts/measure-tunnels.py` on 2026-12-02. Compare a later run only against the
+same gtunnel and gcloud versions.
+
+| Run | Value |
+|---|---|
+| Machine | macOS 27.2.1, Apple M5, 32 GiB |
+| Versions | gtunnel 0.3.53, gcloud 594.0.1 on Python 3.14, without NumPy |
+| Far end | sshd on port 22 of one bastion for direct tunnels; Redis behind the same kind of bastion for jump tunnels |
+
+Processes and memory. gtunnel's own supervisor, about 9 MiB per tunnel, is not counted in any row.
+
+| Shape | Tunnels | Processes | RSS total, MiB | RSS per tunnel, MiB | First byte p50 / p95, ms | Versions |
+|---|---|---|---|---|---|---|
+| Direct, port 22 | 1 | 1 | 80.9 | 80.9 | 166.5 / 219.3 | 0.3.53, 594.0.1 |
+| Direct, port 22 | 5 | 5 | 402.6 | 80.5 | 158-171 / 181-239 | 0.3.53, 594.0.1 |
+| Direct, port 22 | 10 | 10 | 808.5 | 80.8 | 155-193 / 186-298 | 0.3.53, 594.0.1 |
+| Jump (`--via`) | 1 | 2 counted, 3 run | 81.9 counted | 81.9 counted | not measured | 0.3.53, 594.0.1 |
+| Jump (`--via`) | 5 | 10 counted, 15 run | 411.2 counted | 82.2 counted | not measured | 0.3.53, 594.0.1 |
+| SOCKS | 1 | 2 counted, 3 run | 82.2 counted | 82.2 counted | not measured | 0.3.53, 594.0.1 |
+| Expose | - | not measured | - | - | - | - |
+
+| Note | Detail |
+|---|---|
+| First byte with 5 and 10 tunnels | The range of the per-tunnel medians and 95th percentiles, 20 connects each |
+| Jump and SOCKS memory | The run counted the listening `ssh` and the gcloud proxy below it, not the `gcloud compute ssh` above it; the script counts it now. One jump tunnel checked afterwards, with NumPy installed, ran 3 processes in 210.9 MiB |
+| Jump first byte | Redis waits for the client to speak, so every connect would count as `silent` |
+| Jump with 10 | Six jump tunnels were available, so the row stops at 5 |
+| Expose | No exposed URL on the machine |
+
+Time to a listening port, without NumPy:
+
+| Measure | p50, s | Max, s | Runs | Versions |
+|---|---|---|---|---|
+| `gtunnel start` of a direct tunnel to listening | 1.38 | 1.50 | 5 | 0.3.53, 594.0.1 |
+| `gtunnel start` of a jump tunnel to listening | 2.53 | 2.65 | 5 | 0.3.53, 594.0.1 |
+| `gcloud --version`, wall time (min 0.32) | 0.33 | 0.41 | 5 | 594.0.1 |
+| `start-iap-tunnel` to `Listening on port`, connection check on | 0.45 | 1.42 | 5 | 594.0.1 |
+| The same with `--iap-tunnel-disable-connection-check` | 0.33 | 0.50 | 5 | 594.0.1 |
+| The same to a port nothing listens on | failed 5 of 5 | - | 5 | 594.0.1 |
+
+The closed port failed during the connection check, `4003: 'failed to connect to backend'`, before
+any listener opened; how long the failure took was not recorded.
+
+Not measured, and why:
+
+| Measure | Why |
+|---|---|
+| Everything above with NumPy | A second run would send another burst of connection checks to the prod bastion |
+| Throughput | IAP is not for bulk transfer, and measuring it needs a far-end server gtunnel does not ship |
+| Visitor connections on one exposed URL | Unmeasured, as the paragraph on capacity above says |
+
+Observed, cause unconfirmed. When the run restarted its jump tunnels for a second pass, every one
+failed for about two minutes (13:07 to 13:09 local) with `not listening after 20s`, while gcloud
+alone still connected to the same bastion; a plain `gtunnel start` worked again after that. It
+followed a burst of 5 stop-and-starts and 10 connection checks, each of which opens an sshd
+connection and drops it before logging in. sshd throttling unauthenticated connections from IAP's
+shared source range would fit; it was not confirmed.
+
+How the run was made, with placeholders:
+
+```
+S=scripts/measure-tunnels.py
+python3 -I $S --first-byte --samples 20 2221 [2222 ...]  # direct tunnels to bastion:22: 1, 5, 10
+python3 -I $S --samples 20 3380 [3381 ...]               # jump tunnels: 1, 5
+python3 -I $S --samples 0 1081                           # SOCKS: processes and memory only
+python3 -I $S --start db 3380 --repeat 5 [--account dev] # stop, start and time it, 5 times
+python3 -I $S --time-listening -- gcloud compute start-iap-tunnel bastion 22 \
+  --local-host-port=localhost:0 --zone=europe-west1-b --project=example-dev-1a2b \
+  [--iap-tunnel-disable-connection-check]                 # 5 runs each, and against port 1
+```
+
+Without NumPy meant `pip uninstall numpy` in gcloud's virtualenv: gcloud's launcher activates an
+enabled virtualenv under its config directory and loads its site-packages without
+`CLOUDSDK_PYTHON_SITEPACKAGES`. Each JSON output carries a `versions` block that says which it was.
+
+### When gcloud is the cost
+
+The measures that would reopen a native IAP client in place of gcloud
+([decision 24](decisions.md#24-tunnels-to-one-relay-or-bastion-may-share-one-ssh-session),
+Alternatives). They are stated with NumPy installed and on what gcloud still does after any change
+that removes some of its work. Native IAP is reconsidered when any one holds; otherwise it stays
+rejected.
+
+| Measure | Threshold | Why this line |
+|---|---|---|
+| gcloud resident memory per direct tunnel | 40 MiB or more, or 400 MiB or more across 10 tunnels | decision 24's own 41 MB proxy figure; at 10 tunnels it is a browser tab's worth |
+| `gtunnel start` to listening, p50 | 3 s or more on a warm machine | a person waiting on `gtunnel start`; gcloud's startup alone was 0.32-0.41 s |
+| First byte through a direct tunnel to port 22, p95 | 1 s or more, and 3 times the first byte over a jump tunnel's open session | separates the per-connection WebSocket and Python cost from the network |
+
+Checked against the baseline: not measured. The thresholds are stated with NumPy, and the
+baseline has none, because a second run would send another burst of connection checks to the prod
+bastion. For reference only, without NumPy: 80.8 MiB per direct tunnel, 1.38 s and 2.53 s to
+listening, and a direct first byte at a p95 of 181-298 ms.
+
+A pass on these still needs a decision that accepts the cost decision 24 names: an unpublished
+protocol gtunnel would own.
 
 ## MCP server
 
