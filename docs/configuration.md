@@ -549,7 +549,8 @@ error.
 
 Every `GTUNNEL_RESTART_*` variable of the [restart budget](#the-restart-budget) and the
 `[restart]` switches is written into the definition the same way, because the supervisor reads
-them. What follows about the upgrade rewrite and `doctor` covers only the variables in the table.
+them, and the upgrade rewrite below keeps them the same way. The `doctor` check below compares
+only the variables in the table.
 
 A variable that is unset or blank is not written. The values are captured only when you write
 the definition yourself: `add`, `start` and `restart`. To pick up a new proxy, a new gcloud

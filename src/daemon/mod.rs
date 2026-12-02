@@ -320,8 +320,10 @@ pub fn service_spec(cfg: &Config, t: &PersistentTunnel) -> Result<ServiceSpec> {
 /// the current shell supplied, and drops the forwarded ones it lacks. The
 /// refresh rewrites a definition for a reason that has nothing to do with the
 /// proxy or with where this shell finds gcloud, and must not carry the
-/// refreshing shell's into a job that was set up with others. `gtunnel
-/// restart` is how a new value is taken.
+/// refreshing shell's into a job that was set up with others. The
+/// `GTUNNEL_RESTART_*` settings are held to the same rule: they are written
+/// from the shell too, so a refresh run without the export would drop them.
+/// `gtunnel restart` is how a new value is taken.
 ///
 /// The installed gcloud path and the `PATH` built from its directory travel
 /// together, and only while that gcloud still exists: when it is gone the
@@ -332,9 +334,9 @@ pub fn keep_installed_forwarded(
     installed: &str,
     exists: impl Fn(&str) -> bool,
 ) {
-    spec.env
-        .retain(|(k, _)| !FORWARDED_ENV_VARS.contains(&k.as_str()));
-    for name in FORWARDED_ENV_VARS {
+    let carried = || RESTART_VARS.into_iter().chain(FORWARDED_ENV_VARS);
+    spec.env.retain(|(k, _)| !carried().any(|n| n == k));
+    for name in carried() {
         if let Some(value) = forwarded_in(installed, name) {
             spec.env.push((name.to_string(), value));
         }
@@ -1788,6 +1790,61 @@ mod tests {
             "{:?}",
             got.env
         );
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_restart_settings_the_tunnel_was_installed_with() {
+        let spec_with = |env: Vec<(&str, &str)>| ServiceSpec {
+            label: "com.gtunnel.dev.k8s".to_string(),
+            program: PathBuf::from("gtunnel"),
+            args: vec!["__supervise".to_string()],
+            log_path: PathBuf::from("/tmp/k8s.log"),
+            env: env
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            auto_start: false,
+            description: "k8s".to_string(),
+        };
+        let installed = spec_with(vec![
+            ("GTUNNEL_RESTART_SKIP_CONNECTION_CHECK", "false"),
+            ("GTUNNEL_RESTART_WINDOW", "20m"),
+        ]);
+        #[cfg(target_os = "macos")]
+        let text = launchd::render_plist(&installed);
+        #[cfg(not(target_os = "macos"))]
+        let text = systemd::render_unit(&installed);
+        let value = |spec: &ServiceSpec, name: &str| {
+            spec.env
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        };
+
+        // A shell with neither export, and one with another window
+        let mut bare = spec_with(vec![("PATH", "/usr/bin")]);
+        keep_installed_forwarded(&mut bare, &text, |_| true);
+        let mut other = spec_with(vec![
+            ("GTUNNEL_RESTART_WINDOW", "5m"),
+            ("GTUNNEL_RESTART_MAX_RESTARTS", "99"),
+        ]);
+        keep_installed_forwarded(&mut other, &text, |_| true);
+
+        for spec in [&bare, &other] {
+            assert_eq!(
+                value(spec, "GTUNNEL_RESTART_SKIP_CONNECTION_CHECK").as_deref(),
+                Some("false"),
+                "{:?}",
+                spec.env
+            );
+            assert_eq!(
+                value(spec, "GTUNNEL_RESTART_WINDOW").as_deref(),
+                Some("20m"),
+                "{:?}",
+                spec.env
+            );
+        }
+        assert_eq!(value(&other, "GTUNNEL_RESTART_MAX_RESTARTS"), None);
     }
 
     #[test]
