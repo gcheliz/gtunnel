@@ -699,6 +699,12 @@ pub fn config_dir() -> Result<PathBuf> {
         return std::path::absolute(&dir)
             .with_context(|| format!("Could not resolve GTUNNEL_CONFIG_DIR={dir:?}"));
     }
+    default_config_dir()
+}
+
+/// The directory `config_dir` returns with `GTUNNEL_CONFIG_DIR` unset: what a
+/// definition written without that variable ends up watching.
+pub fn default_config_dir() -> Result<PathBuf> {
     // A unit test that holds no TempConfigDir would otherwise read and write
     // the developer's real configuration; as in expose/lock.rs, it gets one
     // private directory per process under the temp dir instead

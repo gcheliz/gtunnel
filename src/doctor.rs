@@ -208,6 +208,15 @@ pub enum Finding {
         tunnel: String,
         variable: String,
     },
+    // The one machine-wide watchdog watches another config directory than the
+    // one this shell uses, so these tunnels have no wedge recovery. Report
+    // only: reinstalling from here would take the watchdog away from the
+    // directory it watches now, and which one should have it is the person's
+    // call. Directories only, never another environment value.
+    WatchdogConfigDir {
+        watched: String,
+        current: String,
+    },
     // Notifications are on and this machine cannot show one. Report only: the
     // missing piece is the desktop's, never gtunnel's to install.
     NotifierUnavailable {
@@ -435,6 +444,11 @@ impl Finding {
                  notices. Run `gtunnel watch install` to check every {}s",
                 crate::settings::current().watch_interval.as_secs()
             ),
+            Finding::WatchdogConfigDir { watched, current } => format!(
+                "The watchdog watches the tunnels in {watched}, not the ones in {current}, \
+                 so a tunnel here that wedges stays wedged. Run `gtunnel watch install` \
+                 from this shell to watch {current} instead"
+            ),
             Finding::NotifierUnavailable { reason } => {
                 format!("Desktop notifications are on but cannot be shown: {reason}")
             }
@@ -638,6 +652,45 @@ fn unreadable_record_findings(
 
 pub fn watchdog_finding(installed: bool, tunnels: usize) -> Option<Finding> {
     (!installed && tunnels > 0).then_some(Finding::WatchdogMissing)
+}
+
+/// The installed watchdog definition `installed` against `current`, the
+/// directory this shell uses. A definition without `GTUNNEL_CONFIG_DIR` was
+/// written from the default directory, `default`.
+pub fn watchdog_dir_finding(
+    installed: &str,
+    current: &std::path::Path,
+    default: &std::path::Path,
+) -> Option<Finding> {
+    // A blank value is dropped by the supervisor, which then reads the default
+    let value = crate::daemon::forwarded_in(installed, "GTUNNEL_CONFIG_DIR")
+        .filter(|v| !v.trim().is_empty());
+    let watched = value.as_deref().map_or(default, std::path::Path::new);
+    // Two spellings of one directory (`/tmp` and `/private/tmp` on macOS) are
+    // the same directory; a path that does not resolve is compared as written
+    let resolved = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    (resolved(watched) != resolved(current)).then(|| Finding::WatchdogConfigDir {
+        watched: watched.display().to_string(),
+        current: current.display().to_string(),
+    })
+}
+
+/// Where the machine-wide watchdog's definition is read from on macOS: the
+/// `~/Library/LaunchAgents` copy every install writes. The copy under
+/// `config_dir()/agents` was written from this same directory, so it can never
+/// disagree with it.
+#[cfg(target_os = "macos")]
+fn watchdog_definition_path() -> Result<std::path::PathBuf> {
+    crate::daemon::launchd::agent_path(crate::daemon::watchdog_label())
+}
+
+/// The watchdog definition the whole machine runs, whichever directory it was
+/// installed from.
+fn machine_watchdog_text() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return std::fs::read_to_string(watchdog_definition_path().ok()?).ok();
+    #[cfg(not(target_os = "macos"))]
+    crate::daemon::installed_watchdog_text()
 }
 
 /// Asked only with notifications on: off, a machine with no notifier is fine.
@@ -1070,6 +1123,18 @@ pub async fn run_doctor(
         crate::daemon::watchdog_installed().await,
         state.tunnels.len(),
     ) {
+        out.push((String::new(), finding));
+    }
+
+    // Nothing to watch, nothing to report; an unresolvable path skips the check
+    if !state.tunnels.is_empty()
+        && let Some(installed) = machine_watchdog_text()
+        && let (Ok(current), Ok(default)) = (
+            crate::config::config_dir(),
+            crate::config::default_config_dir(),
+        )
+        && let Some(finding) = watchdog_dir_finding(&installed, &current, &default)
+    {
         out.push((String::new(), finding));
     }
 
@@ -2669,6 +2734,97 @@ mod tests {
         // No tunnels, nothing to watch: an install with nothing in it yet is
         // not a machine missing its watchdog
         assert_eq!(watchdog_finding(false, 0), None);
+    }
+
+    // One watchdog serves the whole machine, and since it carries
+    // GTUNNEL_CONFIG_DIR it watches the directory it was installed from. A
+    // definition in each format, so the plist and the unit are both read
+    #[test]
+    fn doctor_reports_a_watchdog_that_watches_another_config_dir() {
+        let plist = |dir: &str| {
+            format!(
+                "<dict>\n<key>EnvironmentVariables</key>\n<dict>\n\
+                 <key>PATH</key>\n<string>/usr/bin</string>\n\
+                 <key>GTUNNEL_CONFIG_DIR</key>\n<string>{dir}</string>\n</dict>\n</dict>\n"
+            )
+        };
+        let unit = |dir: &str| {
+            format!(
+                "[Service]\nEnvironment=PATH=/usr/bin\nEnvironment=GTUNNEL_CONFIG_DIR={dir}\n\
+                 \n[Timer]\nOnUnitActiveSec=60\n"
+            )
+        };
+        let default = std::path::Path::new("/home/you/.gtunnel");
+        let current = std::path::Path::new("/home/you/.gtunnel");
+        let other = "/tmp/cfgdemo";
+        for installed in [plist(other), unit(other)] {
+            let finding = watchdog_dir_finding(&installed, current, default);
+            assert_eq!(
+                finding,
+                Some(Finding::WatchdogConfigDir {
+                    watched: other.to_string(),
+                    current: current.display().to_string(),
+                }),
+                "{installed}"
+            );
+            let text = finding.unwrap().describe();
+            assert!(
+                text.contains(other)
+                    && text.contains("/home/you/.gtunnel")
+                    && text.contains("gtunnel watch install"),
+                "{text}"
+            );
+            // Directories only: no other value of the definition is printed
+            assert!(!text.contains("/usr/bin"), "{text}");
+        }
+    }
+
+    // install_watchdog writes a copy into the agents/ of the directory it ran
+    // from, so the copy under this shell's directory always agrees with it.
+    // The definition that tells the directories apart is the home-keyed one,
+    // the same for every directory. Only the path is asked: nothing is read
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn doctor_reads_the_watchdog_definition_outside_the_config_dir() {
+        let temp = crate::config::testing::TempConfigDir::new();
+        let path = watchdog_definition_path().unwrap();
+        assert!(!path.starts_with(temp.path()), "{}", path.display());
+    }
+
+    #[test]
+    fn a_symlinked_spelling_of_this_config_dir_is_not_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("cfg");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let installed = format!(
+            "<key>GTUNNEL_CONFIG_DIR</key>\n<string>{}</string>\n",
+            link.display()
+        );
+        let default = std::path::Path::new("/home/you/.gtunnel");
+        assert_eq!(watchdog_dir_finding(&installed, &real, default), None);
+    }
+
+    #[test]
+    fn a_watchdog_is_reported_only_when_its_directory_differs_from_this_one() {
+        let default = std::path::Path::new("/home/you/.gtunnel");
+        let throwaway = std::path::Path::new("/tmp/cfgdemo");
+        let with_dir = "<key>GTUNNEL_CONFIG_DIR</key>\n<string>/tmp/cfgdemo</string>\n";
+        let without = "<key>PATH</key>\n<string>/usr/bin</string>\n";
+        let cases: [(&str, &str, &std::path::Path, bool); 4] = [
+            ("same directory", with_dir, throwaway, false),
+            ("no value, default directory", without, default, false),
+            ("no value, another directory", without, throwaway, true),
+            ("a value, default directory", with_dir, default, true),
+        ];
+        for (case, installed, current, reported) in cases {
+            assert_eq!(
+                watchdog_dir_finding(installed, current, default).is_some(),
+                reported,
+                "{case}"
+            );
+        }
     }
 
     #[test]
