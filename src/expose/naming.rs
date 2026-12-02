@@ -166,6 +166,21 @@ mod tests {
     }
 
     #[test]
+    fn a_certificate_and_its_dns_authorization_are_named_for_the_account_and_domain() {
+        let n = Names::new("dev");
+        assert_eq!(n.certificate("dev.example.com"), "gt-dev-dev-example-com");
+        assert_eq!(n.dns_auth("dev.example.com"), "gt-dev-dev-example-com-auth");
+        assert_eq!(
+            n.cert_map_entry("dev.example.com", true),
+            "gt-dev-example-com-wild"
+        );
+        assert_eq!(
+            n.cert_map_entry("dev.example.com", false),
+            "gt-dev-example-com-apex"
+        );
+    }
+
+    #[test]
     fn wildcard_and_apex_entries_differ() {
         let n = Names::new("dev");
         assert_ne!(
