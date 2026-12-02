@@ -704,13 +704,33 @@ pub fn config_dir() -> Result<PathBuf> {
     // private directory per process under the temp dir instead
     #[cfg(test)]
     {
-        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        let dir = DIR.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("gtunnel-test-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("create the per-process test config dir");
-            dir
-        });
-        Ok(dir.clone())
+        test_config_dir()
+    }
+    #[cfg(not(test))]
+    {
+        let home = dirs::home_dir().context("Could not determine home directory")?;
+        Ok(resolve_config_dir(&home, dirs::config_dir().as_deref()))
+    }
+}
+
+#[cfg(test)]
+fn test_config_dir() -> Result<PathBuf> {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("gtunnel-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the per-process test config dir");
+        dir
+    });
+    Ok(dir.clone())
+}
+
+/// The directory `config_dir` returns with `GTUNNEL_CONFIG_DIR` unset: what a
+/// definition written without that variable ends up watching.
+pub fn default_config_dir() -> Result<PathBuf> {
+    // As in `config_dir`, a unit test must not reach the real home
+    #[cfg(test)]
+    {
+        test_config_dir()
     }
     #[cfg(not(test))]
     {
