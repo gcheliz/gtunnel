@@ -903,6 +903,43 @@ mod tests {
         assert!(stale_tunnels(&[&a], &same, files).is_empty());
     }
 
+    // The same file named before and after is no change, whether or not the
+    // installed service still carries it
+    #[test]
+    fn a_credential_file_set_to_what_it_already_was_makes_nothing_stale() {
+        let a = tunnel("db", "ci");
+        let carries = |_: &str| Some("--credential-file-override=/secrets/same.json".to_string());
+        let same_file = ServiceChange {
+            project: None,
+            credential_file: Some((
+                Some("/secrets/same.json".into()),
+                Some("/secrets/same.json".into()),
+            )),
+        };
+        assert!(stale_tunnels(&[&a], &same_file, carries).is_empty());
+        let carries_none = |_: &str| Some("--project=example-dev-1a2b".to_string());
+        let neither = ServiceChange {
+            project: None,
+            credential_file: Some((None, None)),
+        };
+        assert!(stale_tunnels(&[&a], &neither, carries_none).is_empty());
+    }
+
+    #[test]
+    fn a_required_prompt_shows_no_hint_and_an_optional_one_says_it_can_be_skipped() {
+        assert_eq!(field_hint(Field::AccountName, None), "");
+        assert_eq!(field_hint(Field::AccountName, Some("")), "");
+        assert_eq!(field_hint(Field::Project, None), "");
+        assert_eq!(field_hint(Field::Zone, Some("")), "optional, Enter to skip");
+    }
+
+    #[test]
+    fn a_failure_is_shown_by_the_first_line_of_its_root_cause() {
+        let err = anyhow::anyhow!("quota exceeded\nsecond line")
+            .context("GET https://example.invalid failed");
+        assert_eq!(short_cause(&err), "quota exceeded");
+    }
+
     #[test]
     fn an_edit_that_touches_neither_project_nor_credential_names_nothing() {
         let a = tunnel("db", "ci");
