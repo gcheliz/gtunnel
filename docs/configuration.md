@@ -486,7 +486,7 @@ precedence are under [Settings the environment can override](#settings-the-envir
 
 | Variable | Older spelling | Beats | Default | What it does, and when to set it |
 |---|---|---|---|---|
-| `GTUNNEL_CONFIG_DIR` | | nothing: it locates `config.toml`, so the file cannot hold it | `~/.gtunnel` ([Where the files live](#where-the-files-live)) | Keeps every file in another directory, for a throwaway configuration or a CI runner: `config.toml`, `tunnels.toml`, `lifecycle.json`, `run/` (the watchdog heartbeat included), `agents/` and `logs/`. Read by every command. Also turns off the automatic reinstall of out-of-date service definitions, because the label is shared with the live job. See the warning below |
+| `GTUNNEL_CONFIG_DIR` | | nothing: it locates `config.toml`, so the file cannot hold it | `~/.gtunnel` ([Where the files live](#where-the-files-live)) | Keeps every file in another directory, for a throwaway configuration or a CI runner: `config.toml`, `tunnels.toml`, `lifecycle.json`, `run/` (the watchdog heartbeat included), `agents/` and `logs/`. Read by every command. A tunnel's service is written with the directory it was installed from, so its supervisor reads that `config.toml`. Also turns off the automatic reinstall of out-of-date service definitions, because the label is shared with the live job. See the warning below |
 | `GTUNNEL_LOG_LEVEL` | | `log_level`; beaten by `--log-level` | `info` | `quiet`, `info` or `debug` for every command, without a flag. See [The log level](#the-log-level) |
 | `GTUNNEL_START_DEADLINE` | `GTUNNEL_START_DEADLINE_MS` | `start_deadline` | `20s` | How long an Access tunnel is given to report it is listening before `start`, `restart` or `add -s` counts the start as failed, e.g. `45s` for a slow tunnel. Public tunnels use a fixed 3-second settle instead. See [start](commands.md#start-stop-restart-autostart-logs-list-delete) |
 | `GTUNNEL_LIST_PROBE_TIMEOUT` | | `list_probe_timeout` | `500ms` | How long `list` and the MCP list and status tools wait for one probe of a running tunnel's local port, e.g. `1s` when a healthy tunnel shows `unknown` over a slow link. Not `GTUNNEL_WATCH_PROBE_TIMEOUT`, the watchdog's wait |
@@ -571,7 +571,9 @@ The values are stored in clear text in the service file, under `~/Library/Launch
 
 **`GTUNNEL_CONFIG_DIR` does not move the service label.** The label is still
 `com.gtunnel.<account>.<name>`, so give a throwaway configuration an account name of its own,
-or `install` restarts the live job that shares the label.
+or `install` restarts the live job that shares the label. The definition it writes also
+carries the directory, so a live job overwritten from a throwaway configuration reads the
+throwaway files until `gtunnel restart <name>` rewrites it from the default shell.
 
 The older spellings exist for tests: the integration tests set `GTUNNEL_NO_NOTIFY`, so
 `cargo test` never posts a banner, and `GTUNNEL_NO_DISCOVERY`, so a tunnel running on the host

@@ -75,6 +75,17 @@ pub const FORWARDED_ENV_VARS: [&str; 12] = [
     "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE",
 ];
 
+/// The directory a service's supervisor reads its configuration from.
+///
+/// launchd and `systemd --user` start the supervisor with no shell, so without
+/// this entry it falls back to `~/.gtunnel` while the definition was written
+/// from another directory: the supervisor reads its restart budget through
+/// `load_config`, and a throwaway or CI configuration silently loses to the
+/// default one. Kept apart from `FORWARDED_ENV_VARS` because that list feeds
+/// the drift findings of `doctor` and the refresh, which compare it with the
+/// shell; this value is a location, not a setting to keep in step.
+const CONFIG_DIR_VAR: &str = "GTUNNEL_CONFIG_DIR";
+
 /// The environment entry that says which gtunnel wrote a definition.
 ///
 /// The refresh cannot tell an older definition from a newer one by reading its
@@ -114,7 +125,11 @@ fn daemon_env_with(
             DEFINITION_VERSION.to_string(),
         ),
     ];
-    for name in RESTART_VARS.into_iter().chain(FORWARDED_ENV_VARS) {
+    for name in RESTART_VARS
+        .into_iter()
+        .chain([CONFIG_DIR_VAR])
+        .chain(FORWARDED_ENV_VARS)
+    {
         if let Some(value) = get(name).filter(|v| !v.trim().is_empty()) {
             env.push((name.to_string(), value));
         }
@@ -1635,6 +1650,28 @@ mod tests {
             !env.iter().any(|(k, _)| k == "GTUNNEL_LOG_LEVEL"),
             "only the restart variables travel"
         );
+    }
+
+    #[test]
+    fn the_config_directory_set_at_install_time_reaches_the_service() {
+        let gcloud = std::path::Path::new("/opt/homebrew/bin/gcloud");
+        let set = |name: &str| (name == "GTUNNEL_CONFIG_DIR").then(|| "/tmp/cfgdemo".to_string());
+        let env = daemon_env_with(gcloud, &set);
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "GTUNNEL_CONFIG_DIR" && v == "/tmp/cfgdemo"),
+            "the supervisor reads the directory it was installed from\n{env:?}"
+        );
+
+        let unset = |_: &str| None;
+        let blank = |name: &str| (name == "GTUNNEL_CONFIG_DIR").then(|| "  ".to_string());
+        for get in [&unset as &dyn Fn(&str) -> Option<String>, &blank] {
+            let env = daemon_env_with(gcloud, get);
+            assert!(
+                !env.iter().any(|(k, _)| k == "GTUNNEL_CONFIG_DIR"),
+                "a definition written without it is unchanged\n{env:?}"
+            );
+        }
     }
 
     // Names only, never values: a proxy URL can carry a password.
