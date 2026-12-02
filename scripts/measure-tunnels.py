@@ -12,8 +12,9 @@
                                                             `Listening on port [` (or ssh's
                                                             `Local forwarding listening on`)
 
-For each local port it finds the processes holding it (one `lsof` listing) and the
-processes below them (one `ps` snapshot), and adds up their resident memory. It then
+For each local port it finds the processes holding it (one `lsof` listing), the processes
+below them and the ones above them up to gtunnel's supervisor (one `ps` snapshot), and adds
+up their resident memory. The supervisor is not counted. It then
 connects `--samples` times. `connect_ms` is the local accept (loopback), not IAP: the
 kernel completes that handshake from gcloud's listen backlog before gcloud opens its
 WebSocket. Still, each connect to a direct tunnel costs one IAP connection to the instance
@@ -133,6 +134,23 @@ def tree(roots, table):
     return seen
 
 
+def is_supervisor(command):
+    return "gtunnel" in command.split()[0].rsplit("/", 1)[-1]
+
+
+def tunnel_pids(listeners, table):
+    """The processes one tunnel runs: each listener, the processes below it, and the ones
+    above it up to gtunnel's supervisor (a jump tunnel's `gcloud compute ssh` sits above the
+    `ssh` that listens). The supervisor itself and launchd are not counted."""
+    roots = set(listeners)
+    for pid in listeners:
+        parent = table.get(pid, (1, 0, ""))[0]
+        while parent > 1 and parent in table and not is_supervisor(table[parent][2]):
+            roots.add(parent)
+            parent = table[parent][0]
+    return tree(roots, table)
+
+
 def connect_times(port, samples):
     """Milliseconds to the local accept (loopback, not IAP), and whether the port refused."""
     times = []
@@ -190,7 +208,7 @@ def summary(values, count="samples"):
 
 
 def measure(port, samples, table, first_byte=False, wait=5.0):
-    pids = tree(holders(port), table)
+    pids = tunnel_pids(holders(port), table)
     row = {
         "port": port,
         "processes": len(pids),

@@ -218,6 +218,29 @@ class Versions(unittest.TestCase):
         self.assertEqual(v["python"], ".".join(map(str, sys.version_info[:3])))
 
 
+class ProcessTree(unittest.TestCase):
+    # pid -> (ppid, rss KiB, command): launchd 1, a supervisor, then a jump tunnel's chain:
+    # gcloud compute ssh, the ssh that listens, and the gcloud proxy below it.
+    TABLE = {
+        10: (1, 8000, "/opt/homebrew/opt/gtunnel/bin/gtunnel __supervise --port 3380"),
+        11: (10, 120000, "/usr/bin/python3 gcloud.py compute ssh bastion"),
+        12: (11, 3500, "/usr/bin/ssh -N -L 3380:db.internal:5432"),
+        13: (12, 80000, "/usr/bin/python3 gcloud.py compute start-iap-tunnel bastion 22"),
+        20: (1, 9000, "/opt/homebrew/opt/gtunnel/bin/gtunnel __supervise --port 2221"),
+        21: (20, 80000, "/usr/bin/python3 gcloud.py compute start-iap-tunnel bastion 22"),
+    }
+
+    def test_a_jump_tunnel_counts_the_gcloud_above_its_ssh(self):
+        self.assertEqual(m.tunnel_pids([12], self.TABLE), {11, 12, 13})
+
+    def test_a_direct_tunnel_stops_at_the_supervisor(self):
+        self.assertEqual(m.tunnel_pids([21], self.TABLE), {21})
+
+    def test_a_listener_without_a_supervisor_stops_below_launchd(self):
+        table = {30: (1, 100, "nc -l 9000")}
+        self.assertEqual(m.tunnel_pids([30], table), {30})
+
+
 class GtunnelArgv(unittest.TestCase):
     def test_the_account_goes_to_gtunnel_when_given(self):
         self.assertEqual(m.gtunnel_argv("start", "db", "dev"), ["gtunnel", "--account", "dev", "start", "db"])
