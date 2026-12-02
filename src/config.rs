@@ -2662,4 +2662,227 @@ mod tests {
             }
         }
     }
+
+    // ---- migration, merge and notification-line edits ----
+
+    #[test]
+    fn a_file_with_no_marker_reads_as_version_zero() {
+        let config: Config = toml::from_str("selected_account = \"dev\"\n").expect("parse");
+        assert_eq!(config.config_version, 0);
+    }
+
+    #[test]
+    fn a_migration_is_reported_once_and_then_not_again() {
+        with_temp_dir(|| {
+            let _ = take_migration();
+            std::fs::write(config_path().expect("path"), UNMARKED_ON).expect("write");
+            load_config().expect("loads");
+            assert_eq!(take_migration(), MigrationOutcome::Migrated);
+            assert_eq!(take_migration(), MigrationOutcome::None);
+            load_config().expect("loads again");
+            assert_eq!(take_migration(), MigrationOutcome::None);
+        });
+    }
+
+    #[test]
+    fn a_migration_that_cannot_be_saved_is_reported_as_not_saved() {
+        with_temp_dir(|| {
+            let _ = take_migration();
+            let path = config_path().expect("path");
+            std::fs::write(&path, UNMARKED_ON).expect("write");
+            // Another writer holding the lock makes the save give up at once
+            let dir = path.parent().expect("dir").to_path_buf();
+            let _held =
+                crate::fsutil::lock_exclusive(&dir.join("config.lock"), std::time::Duration::ZERO)
+                    .expect("lock");
+            let loaded = load_config().expect("loads");
+            assert!(!loaded.notifications.enabled);
+            assert_eq!(take_migration(), MigrationOutcome::NotSaved);
+            assert_eq!(config_text(), UNMARKED_ON, "the file is untouched");
+        });
+    }
+
+    #[test]
+    fn a_file_already_at_the_current_version_is_not_overwritten_by_a_migration() {
+        with_temp_dir(|| {
+            let path = config_path().expect("path");
+            let current = format!("config_version = {CONFIG_VERSION}\n{UNMARKED_ON}");
+            std::fs::write(&path, &current).expect("write");
+            let mut stale: Config = toml::from_str(UNMARKED_ON).expect("parse");
+            stale.notifications.enabled = false;
+            assert!(!save_migration(&stale));
+            assert_eq!(config_text(), current);
+        });
+    }
+
+    #[test]
+    fn the_notification_options_are_written_back_only_when_they_differ_from_the_default() {
+        let plain = toml::to_string(&NotifyConfig::default()).expect("serialise");
+        assert!(!plain.contains("style"), "{plain}");
+        assert!(!plain.contains("backend"), "{plain}");
+        let set = NotifyConfig {
+            style: NotifyStyle::Rich,
+            backend: NotifyBackend::Terminal,
+            ..NotifyConfig::default()
+        };
+        let text = toml::to_string(&set).expect("serialise");
+        assert!(text.contains("style = \"rich\""), "{text}");
+        assert!(text.contains("backend = \"terminal\""), "{text}");
+    }
+
+    #[test]
+    fn restart_windows_equal_to_the_backoff_are_accepted() {
+        let b = budget_of(
+            "[restart]\nwindow = \"10s\"\nbase_backoff = \"10s\"\nmax_backoff = \"10s\"\n",
+        )
+        .expect("equal is not shorter");
+        assert_eq!(b.window, Duration::from_secs(10));
+        assert_eq!(b.max_backoff, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_restart_errors_say_both_durations() {
+        let err =
+            budget_of("[restart]\nwindow = \"5s\"\nbase_backoff = \"10s\"\n").expect_err("window");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("5s is shorter than base_backoff 10s"),
+            "{text}"
+        );
+        let err = budget_of("[restart]\nmax_backoff = \"20s\"\nbase_backoff = \"30s\"\n")
+            .expect_err("max backoff");
+        let text = format!("{err:#}");
+        assert!(text.contains("max_backoff"), "{text}");
+        assert!(
+            text.contains("20s is shorter than base_backoff 30s"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_restart_count_beyond_u32_is_out_of_range() {
+        let err = budget_of("[restart]\nmax_restarts = 4294967296\n").expect_err("too big");
+        let text = format!("{err:#}");
+        assert!(text.contains("out of range, use 0 to 4294967295"), "{text}");
+        let err = with_env("", &[("GTUNNEL_RESTART_MAX_RESTARTS", "abc")]).expect_err("nan");
+        assert!(format!("{err:#}").contains("'abc' is not a whole number"));
+        assert_eq!(
+            with_env("", &[("GTUNNEL_RESTART_MAX_RESTARTS", "4294967295")])
+                .expect("max")
+                .max_restarts,
+            u32::MAX
+        );
+    }
+
+    fn merged(old: &str, new: &str) -> String {
+        let mut doc: toml_edit::DocumentMut = old.parse().expect("old");
+        let new: toml_edit::DocumentMut = new.parse().expect("new");
+        merge_table(doc.as_table_mut(), new.as_table());
+        doc.to_string()
+    }
+
+    #[test]
+    fn a_merge_keeps_the_comments_and_spelling_of_values_that_did_not_change() {
+        let old = "a = 1   # keep me\nb = \"x\"\n[t]\nc = 2 # and me\n";
+        let new = "a = 1\nb = \"x\"\n[t]\nc = 2\n";
+        assert_eq!(merged(old, new), old);
+    }
+
+    #[test]
+    fn a_merge_replaces_changed_values_adds_new_keys_and_drops_unset_optional_ones() {
+        let old = "a = 1\nexpose = \"x\"\nzzz = 5\n[t]\nc = 2\n";
+        let new = "a = 2\nnew = true\n[t]\nc = 3\nd = 4\n";
+        let out = merged(old, new);
+        assert!(out.contains("a = 2"), "{out}");
+        assert!(out.contains("new = true"), "{out}");
+        assert!(out.contains("c = 3"), "{out}");
+        assert!(out.contains("d = 4"), "{out}");
+        assert!(!out.contains("expose"), "{out}");
+        assert!(out.contains("zzz = 5"), "an unknown key survives: {out}");
+    }
+
+    #[test]
+    fn an_optional_key_still_set_is_kept() {
+        let old = "expose = \"x\"\n";
+        assert_eq!(merged(old, "expose = \"x\"\n"), old);
+    }
+
+    #[test]
+    fn values_that_differ_only_in_decoration_are_the_same() {
+        let a: toml_edit::DocumentMut = "k =   1 # c\n".parse().expect("a");
+        let b: toml_edit::DocumentMut = "k = 1\n".parse().expect("b");
+        let c: toml_edit::DocumentMut = "k = 2\n".parse().expect("c");
+        let v = |d: &toml_edit::DocumentMut| d["k"].as_value().expect("value").clone();
+        assert!(same_value(&v(&a), &v(&b)));
+        assert!(!same_value(&v(&a), &v(&c)));
+    }
+
+    #[test]
+    fn the_notifications_line_is_replaced_in_place_keeping_its_indent() {
+        let text = "[notifications]\n  enabled = false\nup = true\n";
+        let out = with_notifications_enabled(text, true, CONFIG_VERSION);
+        assert_eq!(out, "[notifications]\n  enabled = true\nup = true\n");
+    }
+
+    #[test]
+    fn a_key_in_another_section_is_not_the_notifications_switch() {
+        let text = "[notifications]\nup = true\n[other]\nenabled = false\n";
+        let out = with_notifications_enabled(text, true, CONFIG_VERSION);
+        assert_eq!(
+            out,
+            "[notifications]\nenabled = true\nup = true\n[other]\nenabled = false\n"
+        );
+    }
+
+    #[test]
+    fn a_key_that_only_starts_with_enabled_is_not_the_switch() {
+        let text = "[notifications]\nenabled_later = 1\n";
+        let out = with_notifications_enabled(text, true, CONFIG_VERSION);
+        assert_eq!(out, "[notifications]\nenabled = true\nenabled_later = 1\n");
+    }
+
+    #[test]
+    fn the_section_is_appended_when_the_file_has_none() {
+        let out = with_notifications_enabled("selected_account = \"dev\"\n", true, CONFIG_VERSION);
+        assert_eq!(
+            out,
+            "selected_account = \"dev\"\n\n[notifications]\nenabled = true\n"
+        );
+    }
+
+    #[test]
+    fn an_old_file_gets_the_marker_on_top_and_a_top_level_marker_is_rewritten() {
+        let out = with_notifications_enabled("selected_account = \"dev\"\n", true, 0);
+        assert!(
+            out.starts_with("config_version = 2\nselected_account"),
+            "{out}"
+        );
+        let out = with_notifications_enabled("config_version = 1\nx = 1\n", true, 1);
+        assert!(out.starts_with("config_version = 2\nx = 1\n"), "{out}");
+        assert_eq!(out.matches("config_version").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn a_marker_inside_a_table_is_not_the_top_level_one() {
+        let text = "x = 1\n[t]\nconfig_version = 7\n";
+        let out = with_notifications_enabled(text, false, 0);
+        assert!(out.starts_with("config_version = 2\nx = 1\n"), "{out}");
+        assert!(out.contains("[t]\nconfig_version = 7"), "{out}");
+    }
+
+    #[test]
+    fn a_current_file_keeps_its_marker_untouched() {
+        let text = "config_version = 2\n[notifications]\nenabled = false\n";
+        let out = with_notifications_enabled(text, true, CONFIG_VERSION);
+        assert_eq!(out, "config_version = 2\n[notifications]\nenabled = true\n");
+    }
+
+    #[test]
+    fn keys_the_structs_drop_are_reported_with_their_path_once() {
+        let found = unknown_keys::<Config>(
+            "selected_account = \"dev\"\n\n[[accounts]]\nname = \"dev\"\ngcloud_configuration = \"w\"\nproject = \"p\"\ndefault_zone = \"z\"\nbogus = 1\n",
+        )
+        .expect("parses");
+        assert_eq!(found, ["accounts[0].bogus"]);
+    }
 }
