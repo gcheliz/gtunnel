@@ -130,17 +130,12 @@ fn daemon_env_with(
         .chain([CONFIG_DIR_VAR])
         .chain(FORWARDED_ENV_VARS)
     {
-        if let Some(value) = shell_value(get, name) {
-            // The definition outlives this shell's working directory, and the
-            // service manager starts the supervisor from its own, so a
-            // relative location would point somewhere else there.
-            let value = if name == CONFIG_DIR_VAR {
-                std::path::absolute(&value)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or(value)
-            } else {
-                value
-            };
+        let value = if name == CONFIG_DIR_VAR {
+            config_dir_value(get)
+        } else {
+            shell_value(get, name)
+        };
+        if let Some(value) = value {
             env.push((name.to_string(), value));
         }
     }
@@ -153,11 +148,23 @@ fn shell_value(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<Strin
     get(name).filter(|v| !v.trim().is_empty())
 }
 
+/// The config directory a definition is written with, for a tunnel's service
+/// and the watchdog alike. The definition outlives this shell's working
+/// directory, and the service manager starts the job from its own, so a
+/// relative location is resolved here or it would point somewhere else there.
+fn config_dir_value(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    shell_value(get, CONFIG_DIR_VAR).map(|value| {
+        std::path::absolute(&value)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(value)
+    })
+}
+
 /// The directory the watchdog is told to watch. The watchdog is started with
 /// no shell, so it carries the directory it was rendered from, exactly as a
 /// tunnel's service does, and install and refresh read it the same way.
 fn watchdog_config_dir_with(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    shell_value(get, CONFIG_DIR_VAR)
+    config_dir_value(get)
 }
 
 fn watchdog_config_dir() -> Option<String> {
@@ -1337,6 +1344,16 @@ mod tests {
                 .as_deref(),
             Some("/tmp/cfgdemo")
         );
+    }
+
+    // launchd and systemd start the watchdog from their own directory, so a
+    // relative `./cfg` must be written as the directory it named at install
+    #[test]
+    fn a_relative_watchdog_config_dir_is_written_absolute() {
+        let got = watchdog_config_dir_with(&|n| (n == CONFIG_DIR_VAR).then(|| "cfg".to_string()))
+            .expect("set");
+        let want = std::env::current_dir().unwrap().join("cfg");
+        assert_eq!(std::path::Path::new(&got), want);
     }
 
     // The watchdog is not a tunnel. It wakes, looks at every tunnel, and
