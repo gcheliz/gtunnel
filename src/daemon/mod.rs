@@ -2189,6 +2189,18 @@ mod tests {
         ));
     }
 
+    // The label every command asks the host's service manager about; the
+    // backend's own spelling is pinned above, this pins that the host uses it
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_host_label_off_macos_is_the_systemd_unit_name() {
+        assert_eq!(platform_label("dev", "db"), "gtunnel-dev-db.service");
+        assert_eq!(
+            platform_label("prod-eu", "api"),
+            "gtunnel-prod-eu-api.service"
+        );
+    }
+
     // The joined "<account>-<name>" label cannot be split back apart
     // ("prod-eu-api" is ambiguous), so both parts stay separate
     #[test]
@@ -2517,6 +2529,228 @@ mod tests {
         let path = dir.path().join("dev-db.log");
         std::fs::write(&path, "one\ntwo\n").expect("write");
         assert_eq!(read_tail(&path, 512), "one\ntwo\n");
+    }
+
+    // What every pane that shows a log's end hands to `read_tail`: a quarter of
+    // a MiB. A smaller window shows too little of a chatty tunnel to diagnose.
+    #[test]
+    fn the_window_a_log_pane_reads_is_a_quarter_of_a_mebibyte() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dev-db.log");
+        let line = "x".repeat(99) + "\n";
+        std::fs::write(&path, line.repeat(4000)).expect("write");
+
+        let tail = read_tail(&path, TAIL_WINDOW);
+
+        assert_eq!(TAIL_WINDOW, 262_144);
+        assert!(tail.len() as u64 <= TAIL_WINDOW, "{} bytes", tail.len());
+        assert!(
+            tail.len() as u64 > TAIL_WINDOW - 100,
+            "the window is filled to the last whole line, not cut short: {} bytes",
+            tail.len()
+        );
+    }
+
+    // A character that has begun but not finished must wait for its other
+    // bytes, whatever its length, or each half prints as a replacement mark
+    #[test]
+    fn a_three_and_a_four_byte_character_cut_anywhere_waits_for_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.log");
+        // U+20AC is three bytes, U+1F600 is four
+        for (whole, kept) in [
+            (&b"\xE2\x82\xAC"[..], 1),
+            (&b"\xE2\x82\xAC"[..], 2),
+            (&b"\xF0\x9F\x98\x80"[..], 1),
+            (&b"\xF0\x9F\x98\x80"[..], 2),
+            (&b"\xF0\x9F\x98\x80"[..], 3),
+        ] {
+            std::fs::write(&path, b"ab").unwrap();
+            append(&path, &whole[..kept]);
+            let (text, offset) = read_follow(&path, 0);
+            assert_eq!(
+                (text.as_str(), offset),
+                ("ab", 2),
+                "{whole:?} cut at {kept}"
+            );
+
+            append(&path, &whole[kept..]);
+            let (text, offset) = read_follow(&path, offset);
+            assert_eq!(text.chars().count(), 1, "{whole:?} cut at {kept}: {text:?}");
+            assert!(!text.contains('\u{fffd}'), "{whole:?} cut at {kept}");
+            assert_eq!(offset, 2 + whole.len() as u64);
+        }
+    }
+
+    // A finished character at the very end is printed now, not held back
+    #[test]
+    fn a_finished_character_at_the_end_of_a_log_is_not_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.log");
+        append(&path, "caf\u{e9}".as_bytes());
+        let (text, offset) = read_follow(&path, 0);
+        assert_eq!((text.as_str(), offset), ("caf\u{e9}", 5));
+
+        append(&path, "\u{20ac}".as_bytes());
+        let (text, offset) = read_follow(&path, offset);
+        assert_eq!((text.as_str(), offset), ("\u{20ac}", 8));
+    }
+
+    // The line a reader sees at the top of a trimmed log names the cap that
+    // was passed, in KiB
+    #[test]
+    fn a_trimmed_log_names_the_cap_it_passed_in_kibibytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dev-db.log");
+        std::fs::write(&path, "line aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".repeat(400)).expect("w");
+
+        trim_log(&path, 8192, 1024).expect("trim");
+
+        let after = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(
+            after.lines().next(),
+            Some("gtunnel: earlier lines dropped here, the log passed 8 KiB"),
+            "{after}"
+        );
+    }
+
+    // No log yet is not a failure, but a log that cannot be opened is one the
+    // caller must hear about; a directory in its place cannot be opened to write
+    #[test]
+    fn trimming_forgives_a_missing_log_but_not_one_that_cannot_be_opened() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        trim_log(&dir.path().join("never-written.log"), 10, 5).expect("missing is fine");
+        let err = trim_log(dir.path(), 10, 5).expect_err("a directory is not a log");
+        assert!(
+            err.to_string().contains("Failed to open"),
+            "the error names what failed: {err:#}"
+        );
+    }
+
+    #[test]
+    fn removing_a_log_that_cannot_be_removed_says_so() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = remove_log(dir.path()).expect_err("a directory is not a log");
+        assert!(
+            err.to_string().contains("Failed to remove"),
+            "the error names what failed: {err:#}"
+        );
+    }
+
+    // The run markers a tunnel's supervisor and `list` both find are named for
+    // the config directory in force and the tunnel's label
+    #[test]
+    fn the_markers_of_a_tunnel_live_in_run_under_the_config_directory() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let run = dir.path().join("run");
+        assert_eq!(
+            auth_marker_path("com.gtunnel.dev.db").unwrap(),
+            run.join("com.gtunnel.dev.db.auth")
+        );
+        assert_eq!(
+            crash_marker_path("com.gtunnel.dev.db").unwrap(),
+            run.join("com.gtunnel.dev.db.crash")
+        );
+        assert_eq!(
+            restart_pending_in(dir.path(), "com.gtunnel.dev.db"),
+            run.join("com.gtunnel.dev.db.restart-pending")
+        );
+    }
+
+    // `start` leaves this file for the supervisor it produces to find
+    #[test]
+    fn asking_for_a_start_leaves_the_marker_the_supervisor_looks_for() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let marker = asked_file_in(dir.path(), "com.gtunnel.dev.db");
+        assert!(!marker.exists());
+
+        note_asked("com.gtunnel.dev.db");
+
+        assert!(marker.exists(), "{} was not written", marker.display());
+    }
+
+    #[test]
+    fn a_crash_reason_reads_back_trimmed_and_a_blank_one_reads_unknown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let label = "com.gtunnel.dev.db";
+        assert_eq!(crash_reason_in(dir.path(), label), None, "not parked");
+
+        let marker = crash_marker_in(dir.path(), label);
+        std::fs::create_dir_all(marker.parent().unwrap()).expect("run dir");
+        std::fs::write(&marker, "  exited 255 six times in a row\n").expect("write");
+        assert_eq!(
+            crash_reason_in(dir.path(), label).as_deref(),
+            Some("exited 255 six times in a row")
+        );
+
+        std::fs::write(&marker, "\n").expect("write");
+        assert_eq!(
+            crash_reason_in(dir.path(), label).as_deref(),
+            Some("unknown")
+        );
+    }
+
+    // The interval the watchdog is installed with is the one the config says
+    #[test]
+    fn the_watchdog_interval_is_the_one_the_config_sets() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[watch]\ninterval = \"45s\"\n",
+        )
+        .expect("write config");
+        assert_eq!(watch_interval_secs(), 45);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_watchdog_and_a_tunnel_are_named_for_the_host_service_manager() {
+        assert_eq!(watchdog_label(), "com.gtunnel.watchdog");
+        assert_eq!(platform_label("dev", "db"), "com.gtunnel.dev.db");
+    }
+
+    // `refresh` compares what is installed with what would be installed now;
+    // both are read from the config directory, never from the real home
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_installed_definition_is_read_back_from_the_config_directory() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        assert_eq!(installed_service_text("com.gtunnel.dev.db"), None);
+        assert_eq!(installed_watchdog_text(), None);
+
+        let agents = dir.path().join("agents");
+        std::fs::create_dir_all(&agents).expect("agents dir");
+        std::fs::write(agents.join("com.gtunnel.dev.db.plist"), "tunnel plist").expect("w");
+        std::fs::write(agents.join("com.gtunnel.watchdog.plist"), "watchdog plist").expect("w");
+
+        assert_eq!(
+            installed_service_text("com.gtunnel.dev.db").as_deref(),
+            Some("tunnel plist")
+        );
+        assert_eq!(installed_watchdog_text().as_deref(), Some("watchdog plist"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_watchdog_rendered_for_install_names_its_program_log_and_interval() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[watch]\ninterval = \"45s\"\n",
+        )
+        .expect("write config");
+        let program = std::path::Path::new("/usr/local/bin/gtunnel");
+
+        let text = render_watchdog(program).expect("render");
+
+        assert!(
+            text.contains("<string>com.gtunnel.watchdog</string>"),
+            "{text}"
+        );
+        assert!(text.contains("/usr/local/bin/gtunnel"), "{text}");
+        assert!(text.contains("<integer>45</integer>"), "{text}");
+        let log = dir.path().join("logs/watchdog.log");
+        assert!(text.contains(&*log.to_string_lossy()), "{text}");
     }
 }
 

@@ -1,7 +1,9 @@
 // The watchdog's install and `doctor --fix`'s orphan removal against a stub
 // `launchctl`, so the launchd glue runs as a person runs it and never reaches
 // the real service manager. The stub records every call and answers `print`
-// the way the test asks through LAUNCHCTL_PRINT.
+// the way the test asks through LAUNCHCTL_PRINT (`running` is a job with pid
+// 4242 on its third run), and fails `bootout` with the words in
+// LAUNCHCTL_BOOTOUT_FAILS.
 #![cfg(target_os = "macos")]
 
 mod common;
@@ -29,11 +31,21 @@ case "$1" in
         echo "Operation not permitted" >&2
         exit 1
         ;;
+      running)
+        printf '\tstate = running\n\tpid = 4242\n\truns = 3\n'
+        exit 0
+        ;;
       *)
         echo "Could not find service" >&2
         exit 113
         ;;
     esac
+    ;;
+  bootout)
+    if [ -n "$LAUNCHCTL_BOOTOUT_FAILS" ]; then
+      echo "$LAUNCHCTL_BOOTOUT_FAILS" >&2
+      exit 3
+    fi
     ;;
   bootstrap)
     if [ -n "$LAUNCHCTL_BOOTSTRAP_FAILS" ]; then
@@ -224,4 +236,211 @@ async fn an_unreadable_launchd_answer_removes_nothing() {
     assert!(all.contains("whether it is loaded is unknown"), "{all}");
     assert!(plist.exists(), "{all}");
     assert!(!booted_out_ghost(&h), "{:?}", calls(&h));
+}
+
+/// The plist `daemon::plist_path("demo", "db")` and the login copy of it
+const DB: &str = "com.gtunnel.demo.db";
+
+fn db_plists(h: &Harness) -> [std::path::PathBuf; 2] {
+    [
+        h.config_path(&format!("agents/{DB}.plist")),
+        h.root().join(format!("Library/LaunchAgents/{DB}.plist")),
+    ]
+}
+
+fn write_db_plists(h: &Harness) {
+    for plist in db_plists(h) {
+        std::fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        std::fs::write(&plist, "<plist/>").unwrap();
+    }
+}
+
+fn booted_out(h: &Harness, label: &str) -> bool {
+    calls(h)
+        .iter()
+        .any(|c| c.starts_with("bootout") && c.ends_with(&format!("/{label}")))
+}
+
+#[test]
+fn watch_status_reports_a_loaded_watchdog_and_its_log_under_the_config_dir() {
+    let h = harness();
+    let out = h.run_with_env(&["watch", "status"], &[("LAUNCHCTL_PRINT", "running")]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.contains("Watchdog installed, looking"), "{stdout}");
+    let log = h.config_path("logs/watchdog.log");
+    assert!(
+        stdout.contains(&format!("Log: {}\n", log.display())),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn watch_status_reports_a_watchdog_launchd_does_not_hold_as_not_installed() {
+    let h = harness();
+    let out = h.run(&["watch", "status"]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.contains("Watchdog not installed"), "{stdout}");
+    assert!(!stdout.contains("Log: "), "{stdout}");
+}
+
+#[test]
+fn watch_uninstall_removes_both_plists_and_boots_the_watchdog_out() {
+    let h = harness();
+    let install = h.run(&["watch", "install"]);
+    assert_eq!(install.status.code(), Some(0), "{}", text(&install.stderr));
+    let plists = [
+        h.config_path(&format!("agents/{WATCHDOG}.plist")),
+        h.root()
+            .join(format!("Library/LaunchAgents/{WATCHDOG}.plist")),
+    ];
+    assert!(plists.iter().all(|p| p.exists()), "install wrote them");
+
+    let out = h.run(&["watch", "uninstall"]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.contains("Watchdog removed"), "{stdout}");
+    for plist in &plists {
+        assert!(!plist.exists(), "{} was left behind", plist.display());
+    }
+    // Install's own reload is a bootout too, so look at what came after it
+    let after_install = calls(&h)
+        .into_iter()
+        .skip_while(|c| !c.starts_with("bootstrap"));
+    assert!(
+        after_install
+            .into_iter()
+            .any(|c| c.starts_with("bootout") && c.ends_with(&format!("/{WATCHDOG}"))),
+        "{:?}",
+        calls(&h)
+    );
+}
+
+#[test]
+fn delete_removes_the_definition_and_its_login_copy_and_boots_the_job_out() {
+    let h = harness();
+    write_db_plists(&h);
+    let out = h.run(&["delete", "db"]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{}", text(&out.stderr));
+    assert!(stdout.contains("Deleted db"), "{stdout}");
+    for plist in db_plists(&h) {
+        assert!(!plist.exists(), "{} was left behind", plist.display());
+    }
+    assert!(booted_out(&h, DB), "{:?}", calls(&h));
+}
+
+#[test]
+fn stop_treats_a_job_launchd_cannot_find_as_already_stopped() {
+    let h = harness();
+    let out = h.run_with_env(
+        &["stop", "db"],
+        &[("LAUNCHCTL_BOOTOUT_FAILS", "Could not find service")],
+    );
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert!(all.contains("db stopped"), "{all}");
+}
+
+#[test]
+fn stop_treats_a_process_that_is_already_gone_as_stopped() {
+    let h = harness();
+    let out = h.run_with_env(
+        &["stop", "db"],
+        &[(
+            "LAUNCHCTL_BOOTOUT_FAILS",
+            "Boot-out failed: 3: No such process",
+        )],
+    );
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{all}");
+}
+
+#[test]
+fn stop_reports_launchds_words_when_the_bootout_fails_for_another_reason() {
+    let h = harness();
+    let out = h.run_with_env(
+        &["stop", "db"],
+        &[("LAUNCHCTL_BOOTOUT_FAILS", "Operation not permitted")],
+    );
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("launchctl bootout failed: Operation not permitted"),
+        "{stderr}"
+    );
+}
+
+/// One `tools/call` of the MCP server, the `structuredContent` of its answer
+fn mcp_status(h: &Harness, envs: &[(&str, &str)]) -> serde_json::Value {
+    use std::io::Write;
+    use std::process::Stdio;
+    let call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "gtunnel_get_status", "arguments": {"name": "db"}},
+    });
+    let mut child = h
+        .command(&["mcp"], envs)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gtunnel mcp");
+    writeln!(child.stdin.take().unwrap(), "{call}").unwrap();
+    let out = child.wait_with_output().expect("wait on mcp");
+    let line = text(&out.stdout);
+    let answer: serde_json::Value = serde_json::from_str(line.lines().next().unwrap_or("{}"))
+        .unwrap_or_else(|e| panic!("{e}: {line}{}", text(&out.stderr)));
+    answer["result"]["structuredContent"].clone()
+}
+
+#[test]
+fn a_running_job_reports_its_pid_and_how_often_launchd_restarted_it() {
+    let h = harness();
+    let status = mcp_status(&h, &[("LAUNCHCTL_PRINT", "running")]);
+    assert_eq!(status["status"], "running", "{status}");
+    assert_eq!(status["pid"], 4242, "{status}");
+    // Three runs is two restarts
+    assert_eq!(status["restarts"], 2, "{status}");
+}
+
+#[test]
+fn a_job_launchd_does_not_hold_has_no_pid_and_no_restarts() {
+    let h = harness();
+    let status = mcp_status(&h, &[]);
+    assert_eq!(status["status"], "stopped", "{status}");
+    assert!(status["pid"].is_null(), "{status}");
+    assert_eq!(status["restarts"], 0, "{status}");
+}
+
+// Auto-start is the login copy in ~/Library/LaunchAgents: `--on` writes it,
+// `--off` removes it, and neither loads or unloads the job
+#[test]
+fn autostart_writes_the_login_copy_and_off_removes_it() {
+    let h = harness();
+    let [_, agent] = db_plists(&h);
+
+    let out = h.run(&["autostart", "db", "--on"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("db auto-start is on"));
+    let body =
+        std::fs::read_to_string(&agent).unwrap_or_else(|e| panic!("{}: {e}", agent.display()));
+    assert!(body.contains(&format!("<string>{DB}</string>")), "{body}");
+
+    let out = h.run(&["autostart", "db", "--off"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("db auto-start is off"));
+    assert!(!agent.exists(), "the login copy is gone");
+
+    let acted = calls(&h)
+        .into_iter()
+        .filter(|c| !c.starts_with("print"))
+        .collect::<Vec<_>>();
+    assert!(
+        acted.is_empty(),
+        "auto-start never loads or unloads: {acted:?}"
+    );
 }

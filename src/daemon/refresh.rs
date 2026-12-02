@@ -1808,4 +1808,317 @@ mod tests {
         assert!(lines[0].contains("2 services"));
         assert!(lines[0].contains("com.gtunnel.dev.a") && lines[0].contains("com.gtunnel.dev.b"));
     }
+
+    // A definition's stamp in each of the two formats, so a verdict is held to
+    // both and a Linux run covers what a macOS one does
+    fn unit_stamped(version: &str) -> String {
+        format!("ExecStart=gtunnel\nEnvironment=GTUNNEL_DEFINITION_VERSION={version}\n")
+    }
+
+    fn plist_stamped(version: &str) -> String {
+        format!(
+            "<key>GTUNNEL_DEFINITION_VERSION</key>\n<string>{version}</string>\n<key>Label</key>\n"
+        )
+    }
+
+    #[test]
+    fn a_stamp_is_newer_only_when_it_is_strictly_ahead_of_this_binary() {
+        let ours = Some((1, 2, 3));
+        for stamped in [unit_stamped, plist_stamped] {
+            // The same version is not another binary's work: it is behind, so
+            // it is rewritten, and no notice about a newer install is printed
+            assert_eq!(judge(&stamped("1.2.3"), true, ours), Verdict::Behind);
+            assert_eq!(judge(&stamped("1.2.0"), true, ours), Verdict::Behind);
+            assert_eq!(
+                judge(&stamped("1.2.4"), true, ours),
+                Verdict::Newer("1.2.4".to_string())
+            );
+            // A binary that cannot read its own version never defers
+            assert_eq!(judge(&stamped("9.9.9"), true, None), Verdict::Behind);
+            // Without a difference the stamp changes nothing, whichever way it points
+            assert_eq!(judge(&stamped("9.9.9"), false, ours), Verdict::Current);
+            assert_eq!(judge(&stamped("1.0.0"), false, ours), Verdict::Current);
+        }
+        assert_eq!(
+            judge("ExecStart=gtunnel\n", false, ours),
+            Verdict::Unstamped
+        );
+        assert_eq!(judge("ExecStart=gtunnel\n", true, ours), Verdict::Behind);
+    }
+
+    #[tokio::test]
+    async fn a_definition_behind_and_stamped_with_this_very_version_is_rewritten() {
+        let text = format!("{OLD}{}", stamped(VERSION));
+        let host = Fake::with(LABEL, &text, TunnelStatus::Stopped);
+        let out = refresh(&host, &[tunnel("k8s")]).await;
+        assert_eq!(out.reinstalled, vec![LABEL.to_string()], "{out:?}");
+        assert!(out.newer.is_none(), "{out:?}");
+        assert!(host.calls.borrow().contains(&format!("write {LABEL}")));
+    }
+
+    #[test]
+    fn the_newest_version_seen_is_kept_and_a_tie_keeps_the_first() {
+        let mut newest = None;
+        remember_newest(&mut newest, "main".to_string());
+        assert_eq!(newest, None, "an unreadable stamp is not a version");
+        remember_newest(&mut newest, "1.3.0".to_string());
+        assert_eq!(newest, Some(((1, 3, 0), "1.3.0".to_string())));
+        remember_newest(&mut newest, "1.4.0".to_string());
+        assert_eq!(newest, Some(((1, 4, 0), "1.4.0".to_string())));
+        // Older does not replace it
+        remember_newest(&mut newest, "1.3.9".to_string());
+        assert_eq!(newest, Some(((1, 4, 0), "1.4.0".to_string())));
+        // The same number written another way is not news: the notice names
+        // the first one it found
+        remember_newest(&mut newest, "v1.4.0".to_string());
+        assert_eq!(newest, Some(((1, 4, 0), "1.4.0".to_string())));
+    }
+
+    #[tokio::test]
+    async fn a_pending_restart_on_a_busy_tunnel_is_not_deferred_and_never_counts_clients() {
+        // Behind as well as pending: the rewrite branch is where the clients
+        // are counted, and a pending restart must skip the count
+        let mut host = Fake::with(LABEL, OLD, TunnelStatus::Running);
+        host.busy.insert(2222, 3);
+        host.pending.borrow_mut().insert(LABEL.to_string());
+        let out = refresh(&host, &[tunnel("k8s")]).await;
+        assert!(out.deferred.is_empty(), "{out:?}");
+        assert_eq!(out.reinstalled, vec![LABEL.to_string()], "{out:?}");
+        let calls = host.calls.borrow().clone();
+        assert!(calls.contains(&format!("restart {LABEL}")), "{calls:?}");
+        assert!(
+            calls.iter().all(|c| !c.starts_with("connections ")),
+            "{calls:?}"
+        );
+        assert!(!host.restart_pending(LABEL));
+    }
+
+    #[test]
+    fn a_log_level_and_a_start_interval_are_masked_wherever_they_appear() {
+        assert_eq!(
+            shape("a --log-level debug b"),
+            ["a", "--log-level", "*", "b"]
+        );
+        assert_eq!(
+            shape("<key>StartInterval</key> <integer>30</integer> <key>X</key>"),
+            ["<key>StartInterval</key>", "*", "<key>X</key>"]
+        );
+    }
+
+    #[test]
+    fn only_the_program_array_of_a_plist_loses_its_first_element() {
+        let text = "<key>ProgramArguments</key>\n<array>\n<string>/bin/gtunnel</string>\n\
+                    <string>list</string>\n</array>\n<key>Other</key>\n<array>\n\
+                    <string>x</string>\n</array>\n";
+        assert_eq!(
+            shape(text),
+            [
+                "<key>ProgramArguments</key>",
+                "<array>",
+                "*",
+                "list",
+                "</array>",
+                "<key>Other</key>",
+                "<array>",
+                "x",
+                "</array>",
+            ]
+        );
+        assert_eq!(shape("ExecStart=/opt/gtunnel run"), ["ExecStart=*", "run"]);
+    }
+
+    #[test]
+    fn a_plist_loses_the_entries_the_shell_decides_and_keeps_the_rest() {
+        let text = [
+            "<key>Label</key>",
+            "<string>x</string>",
+            "<key>PATH</key>",
+            "<string>/a</string>",
+            "<key>GTUNNEL_RESTART_WINDOW</key>",
+            "<string>5m</string>",
+            "<key>HTTPS_PROXY</key>",
+            "<string>http://p</string>",
+            "<key>KEEP</key>",
+            "<string>1</string>",
+            "<string>--</string>",
+            "<string>/g/gcloud</string>",
+            "<string>--</string>",
+            "<string>ssh</string>",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(
+            without_shell_values(&text),
+            [
+                "<key>Label</key>",
+                "<string>x</string>",
+                "<key>KEEP</key>",
+                "<string>1</string>",
+                "<string>--</string>",
+                "<string>*</string>",
+                "<string>--</string>",
+                "<string>ssh</string>",
+                "",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_unit_loses_the_entries_the_shell_decides_and_masks_only_the_first_gcloud() {
+        let text = [
+            "Environment=GTUNNEL_X=1",
+            "Environment=PATH=/a",
+            "Environment=\"HTTPS_PROXY=http://p\"",
+            "Environment=KEEP=1",
+            "ExecStart=/opt/gtunnel s -- \"/Users/you/Application Support/g/gcloud\" compute -- ssh",
+            "ExecStart=/opt/other -- /z tail",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(
+            without_shell_values(&text),
+            [
+                "Environment=KEEP=1",
+                "ExecStart=/opt/gtunnel s -- * compute -- ssh",
+                "ExecStart=/opt/other -- /z tail",
+                "",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_quoted_argument_is_unescaped_and_an_unquoted_one_ends_at_a_space() {
+        assert_eq!(
+            split_arg(r#""/a b/g\"x\\y" tail"#),
+            ("/a b/g\"x\\y".to_string(), " tail")
+        );
+        assert_eq!(split_arg("g rest"), ("g".to_string(), " rest"));
+        assert_eq!(split_arg(r#""open"#), ("open".to_string(), ""));
+    }
+
+    // The live host's own state lives under the config directory, which a
+    // unit test points at a temporary one. Its service-manager calls (`write`,
+    // `restart`, `watchdog_install`) are never made here: they reach the real
+    // launchd or systemd, and tests/refresh_stubbed.rs drives them against a
+    // stub.
+    fn live() -> Live {
+        Live {
+            config: toml::from_str("selected_account = \"dev\"\n").expect("a config"),
+        }
+    }
+
+    #[test]
+    fn the_live_host_names_a_tunnel_by_its_account_and_name() {
+        let label = live().label(&tunnel("k8s"));
+        assert!(label.contains("dev") && label.contains("k8s"), "{label}");
+        assert_ne!(label, live().label(&tunnel("db")));
+    }
+
+    #[test]
+    fn the_live_host_renders_the_definition_it_would_write() {
+        let spec = Fake::default().spec_for(&tunnel("k8s")).unwrap();
+        let text = live().render(&spec);
+        assert!(text.contains(&spec.label), "{text}");
+        assert!(text.contains("--crash-marker"), "{text}");
+        assert!(text.contains(VERSION), "{text}");
+    }
+
+    #[test]
+    fn the_live_host_finds_a_program_by_its_path() {
+        let me = std::env::current_exe().unwrap();
+        assert!(live().program_exists(&me.to_string_lossy()));
+        assert!(!live().program_exists("/nonexistent/gtunnel-refresh-test"));
+    }
+
+    #[test]
+    fn the_live_host_has_no_definition_for_a_tunnel_never_installed() {
+        assert_eq!(
+            live().installed_text("com.gtunnel.dev.never-installed"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_live_host_stamps_what_it_writes_with_this_binarys_version() {
+        let version = live().version().to_string();
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        assert!(parse_version(&version).is_some());
+    }
+
+    #[test]
+    fn the_live_host_describes_the_watchdog_it_would_install() {
+        let text = live()
+            .watchdog_render()
+            .expect("this binary knows its path");
+        assert!(text.contains("watch"), "{text}");
+        assert!(text.contains("--once"), "{text}");
+        assert!(text.contains(crate::daemon::DEFINITION_VERSION), "{text}");
+    }
+
+    #[test]
+    fn the_live_host_takes_its_lock_beside_the_other_run_state() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        assert_eq!(live().lock_path(), Some(dir.path().join("refresh.lock")));
+    }
+
+    #[test]
+    fn the_live_host_keeps_a_restart_marker_until_it_is_cleared() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let host = live();
+        assert!(!host.restart_pending(LABEL));
+        host.set_restart_pending(LABEL).unwrap();
+        assert!(host.restart_pending(LABEL));
+        let marker = crate::daemon::restart_pending_in(dir.path(), LABEL);
+        assert!(marker.exists(), "{}", marker.display());
+        assert!(
+            !host.restart_pending("com.gtunnel.dev.other"),
+            "a marker belongs to one label"
+        );
+        host.clear_restart_pending(LABEL);
+        assert!(!host.restart_pending(LABEL));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn the_live_host_announces_a_newer_version_once_and_forgets_it_when_it_is_gone() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let host = live();
+        let told = dir.path().join("run").join("definitions-newer");
+        assert!(host.note_newer(Some("1.3.0")), "first sight is news");
+        assert_eq!(std::fs::read_to_string(&told).unwrap().trim(), "1.3.0");
+        assert!(!host.note_newer(Some("1.3.0")), "the same version is not");
+        assert!(host.note_newer(Some("1.4.0")), "another one is");
+        assert!(!host.note_newer(None), "nothing newer is not news");
+        assert!(!told.exists(), "and it is forgotten");
+        assert!(
+            host.note_newer(Some("1.4.0")),
+            "so a later downgrade is news"
+        );
+    }
+
+    // The macOS file layout is under the config directory, which makes the
+    // installed-text reads safe to exercise: a systemd unit lives under the
+    // real home, which a test never writes
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_live_host_reads_the_definitions_it_installed() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let agents = dir.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let host = live();
+        assert_eq!(host.watchdog_installed_text(), None);
+        std::fs::write(agents.join(format!("{LABEL}.plist")), "tunnel text").unwrap();
+        std::fs::write(
+            agents.join(format!("{}.plist", crate::daemon::watchdog_label())),
+            "watchdog text",
+        )
+        .unwrap();
+        assert_eq!(host.installed_text(LABEL).as_deref(), Some("tunnel text"));
+        assert_eq!(
+            host.watchdog_installed_text().as_deref(),
+            Some("watchdog text")
+        );
+    }
 }

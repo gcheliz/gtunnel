@@ -369,3 +369,109 @@ pub async fn runtime_info(label: &str) -> RuntimeInfo {
         None => RuntimeInfo::default(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(program: &str, args: &[&str], env: &[(&str, &str)]) -> ServiceSpec {
+        ServiceSpec {
+            label: "gtunnel-dev-db.service".to_string(),
+            program: PathBuf::from(program),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            log_path: PathBuf::from("/tmp/db.log"),
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            auto_start: false,
+            description: "db".to_string(),
+        }
+    }
+
+    /// The `ExecStart=` line a person reads in the rendered unit
+    fn exec_line(program: &str, args: &[&str]) -> String {
+        let unit = render_unit(&spec(program, args, &[]));
+        unit.lines()
+            .find(|l| l.starts_with("ExecStart="))
+            .expect("a unit has an ExecStart line")
+            .to_string()
+    }
+
+    /// The `Environment=` line `env_line` writes, without its newline
+    fn env_text(key: &str, value: &str) -> String {
+        env_line(key, value).trim_end_matches('\n').to_string()
+    }
+
+    #[test]
+    fn an_empty_argument_is_written_as_an_empty_pair_of_quotes() {
+        // Unquoted it would vanish: systemd splits ExecStart on whitespace
+        assert_eq!(exec_line("/bin/gt", &[""]), "ExecStart=/bin/gt \"\"");
+    }
+
+    #[test]
+    fn an_argument_with_a_space_is_quoted_whole() {
+        assert_eq!(exec_line("/bin/gt", &["a b"]), "ExecStart=/bin/gt \"a b\"");
+    }
+
+    #[test]
+    fn an_argument_that_is_one_double_quote_is_quoted_and_escaped() {
+        assert_eq!(exec_line("/bin/gt", &["\""]), "ExecStart=/bin/gt \"\\\"\"");
+    }
+
+    #[test]
+    fn an_argument_that_is_one_backslash_is_quoted_and_doubled() {
+        assert_eq!(exec_line("/bin/gt", &["\\"]), "ExecStart=/bin/gt \"\\\\\"");
+    }
+
+    #[test]
+    fn a_plain_argument_is_left_alone() {
+        assert_eq!(
+            exec_line("/bin/gt", &["--port", "5432"]),
+            "ExecStart=/bin/gt --port 5432"
+        );
+    }
+
+    #[test]
+    fn a_program_path_with_a_space_is_quoted_too() {
+        assert_eq!(
+            exec_line("/opt/my tools/gt", &["x"]),
+            "ExecStart=\"/opt/my tools/gt\" x"
+        );
+    }
+
+    #[test]
+    fn an_environment_value_of_one_double_quote_is_quoted_and_reads_back() {
+        let line = env_text("K", "\"");
+        assert_eq!(line, "Environment=\"K=\\\"\"");
+        assert_eq!(unit_env_value(&line, "K").as_deref(), Some("\""));
+    }
+
+    #[test]
+    fn an_environment_value_of_one_backslash_is_quoted_and_reads_back() {
+        let line = env_text("K", "\\");
+        assert_eq!(line, "Environment=\"K=\\\\\"");
+        assert_eq!(unit_env_value(&line, "K").as_deref(), Some("\\"));
+    }
+
+    #[test]
+    fn an_environment_value_with_whitespace_is_quoted_and_reads_back() {
+        let line = env_text("K", "a b");
+        assert_eq!(line, "Environment=\"K=a b\"");
+        assert_eq!(unit_env_value(&line, "K").as_deref(), Some("a b"));
+        let tab = env_text("K", "a\tb");
+        assert_eq!(tab, "Environment=\"K=a\tb\"");
+    }
+
+    #[test]
+    fn a_percent_is_doubled_without_quoting_the_line() {
+        let line = env_text("K", "p%40ss");
+        assert_eq!(line, "Environment=K=p%%40ss");
+        assert_eq!(unit_env_value(&line, "K").as_deref(), Some("p%40ss"));
+    }
+
+    #[test]
+    fn a_plain_environment_value_is_written_bare() {
+        assert_eq!(env_text("K", "v"), "Environment=K=v");
+    }
+}
