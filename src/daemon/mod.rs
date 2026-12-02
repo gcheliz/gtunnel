@@ -2034,17 +2034,23 @@ mod tests {
     }
 
     #[test]
-    fn a_job_loaded_from_this_config_dir_is_ours_to_boot_out() {
+    fn a_loaded_job_is_ours_only_from_this_config_dirs_agents_dir() {
         let cfg = std::path::Path::new("/tmp/cfg-a");
-        let print = print_loaded_from("/tmp/cfg-a/agents/com.gtunnel.dev.db.plist");
-        assert!(launchd::loaded_job_is_ours(&print, cfg, None));
-    }
-
-    #[test]
-    fn a_job_loaded_from_another_config_dir_is_not_ours() {
-        let cfg = std::path::Path::new("/tmp/cfg-a");
-        let print = print_loaded_from("/tmp/cfg-b/agents/com.gtunnel.dev.db.plist");
-        assert!(!launchd::loaded_job_is_ours(&print, cfg, None));
+        for (path, ours) in [
+            ("/tmp/cfg-a/agents/com.gtunnel.dev.db.plist", true),
+            ("/tmp/cfg-b/agents/com.gtunnel.dev.db.plist", false),
+            ("/tmp/cfg-a/com.gtunnel.dev.db.plist", false),
+            (
+                "/tmp/cfg-a/Library/LaunchAgents/com.gtunnel.dev.db.plist",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                launchd::loaded_job_is_ours(&print_loaded_from(path), cfg, None),
+                ours,
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -2058,45 +2064,30 @@ mod tests {
     }
 
     #[test]
-    fn a_job_loaded_from_the_config_dir_but_outside_its_agents_dir_is_not_ours() {
+    fn boot_out_decides_by_whose_plist_the_loaded_job_came_from() {
         let cfg = std::path::Path::new("/tmp/cfg-a");
-        for path in [
-            "/tmp/cfg-a/com.gtunnel.dev.db.plist",
-            "/tmp/cfg-a/Library/LaunchAgents/com.gtunnel.dev.db.plist",
+        let foreign = "/tmp/cfg-b/agents/com.gtunnel.dev.db.plist";
+        for (case, print, expected) in [
+            ("not loaded", None, launchd::BootOut::NotLoaded),
+            (
+                "this config's job",
+                Some(print_loaded_from(
+                    "/tmp/cfg-a/agents/com.gtunnel.dev.db.plist",
+                )),
+                launchd::BootOut::Bootout,
+            ),
+            (
+                "another config's job names its path",
+                Some(print_loaded_from(foreign)),
+                launchd::BootOut::Foreign(foreign.to_string()),
+            ),
         ] {
-            let print = print_loaded_from(path);
-            assert!(!launchd::loaded_job_is_ours(&print, cfg, None), "{path}");
+            assert_eq!(
+                launchd::boot_out_decision(print.as_deref(), cfg, None),
+                expected,
+                "{case}"
+            );
         }
-    }
-
-    #[test]
-    fn a_label_that_is_not_loaded_has_nothing_to_boot_out() {
-        let cfg = std::path::Path::new("/tmp/cfg-a");
-        assert_eq!(
-            launchd::boot_out_decision(None, cfg, None),
-            launchd::BootOut::NotLoaded
-        );
-    }
-
-    #[test]
-    fn a_loaded_job_of_this_config_is_booted_out() {
-        let cfg = std::path::Path::new("/tmp/cfg-a");
-        let print = print_loaded_from("/tmp/cfg-a/agents/com.gtunnel.dev.db.plist");
-        assert_eq!(
-            launchd::boot_out_decision(Some(&print), cfg, None),
-            launchd::BootOut::Bootout
-        );
-    }
-
-    #[test]
-    fn a_loaded_job_of_another_config_is_foreign_and_names_its_path() {
-        let cfg = std::path::Path::new("/tmp/cfg-a");
-        let path = "/tmp/cfg-b/agents/com.gtunnel.dev.db.plist";
-        let print = print_loaded_from(path);
-        assert_eq!(
-            launchd::boot_out_decision(Some(&print), cfg, None),
-            launchd::BootOut::Foreign(path.to_string())
-        );
     }
 
     #[test]
