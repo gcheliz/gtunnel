@@ -413,6 +413,22 @@ mod tests {
     }
 
     #[test]
+    fn a_template_missing_either_its_uri_or_its_name_is_a_fault() {
+        let template = |uri_template: &str, name: &str| ResourceTemplate {
+            uri_template: uri_template.to_string(),
+            name: name.to_string(),
+            title: "title".to_string(),
+            description: "description".to_string(),
+            mime_type: "application/json".to_string(),
+        };
+        assert!(validate_all(&[], &[], &[template("gtunnel://x/{id}", "x")]).is_ok());
+        for bad in [template("", "x"), template("gtunnel://x/{id}", "")] {
+            let errors = validate_all(&[], &[], &[bad]).expect_err("an incomplete template");
+            assert_eq!(errors.len(), 1, "{errors:?}");
+        }
+    }
+
+    #[test]
     fn validate_all_counts_what_it_accepted() {
         let summary = validate_all(&[valid(), valid()], &[], &[]).unwrap();
         assert_eq!(
