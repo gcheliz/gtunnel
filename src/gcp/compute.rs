@@ -2408,4 +2408,433 @@ mod tests {
 
         assert_eq!(got.machine_type.as_deref(), Some("e2-small"));
     }
+
+    // --- The answers a caller branches on: found, absent, or refused ---------
+
+    fn answer(code: u16) -> ResponseTemplate {
+        match code {
+            200 => ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
+            _ => ResponseTemplate::new(code).set_body_json(serde_json::json!({
+                "error": {"code": code, "message": "no"}
+            })),
+        }
+    }
+
+    async fn serving(template: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_firewall_read_is_found_absent_or_refused() {
+        let found = serving(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"name": "gt-dev-iap", "network": "n"})),
+        )
+        .await;
+        let got = get_firewall(&GcpClient::for_mock(&found), "p", "gt-dev-iap")
+            .await
+            .expect("found");
+        assert_eq!(got.map(|f| f.name).as_deref(), Some("gt-dev-iap"));
+        let absent = serving(answer(404)).await;
+        let got = get_firewall(&GcpClient::for_mock(&absent), "p", "gt-dev-iap")
+            .await
+            .expect("absent");
+        assert!(got.is_none());
+        let refused = serving(answer(403)).await;
+        get_firewall(&GcpClient::for_mock(&refused), "p", "gt-dev-iap")
+            .await
+            .expect_err("a 403 is not an absent firewall");
+    }
+
+    #[test]
+    fn a_firewall_with_no_direction_is_ingress() {
+        let fw: Firewall = serde_json::from_value(serde_json::json!({"name": "a"})).expect("fw");
+        assert_eq!(fw.direction, "INGRESS");
+    }
+
+    #[tokio::test]
+    async fn a_url_map_read_is_found_absent_or_refused() {
+        let found = serving(answer(200)).await;
+        assert!(get_url_map(&GcpClient::for_mock(&found), "p", "m")
+            .await
+            .expect("found")
+            .is_some());
+        let absent = serving(answer(404)).await;
+        assert!(get_url_map(&GcpClient::for_mock(&absent), "p", "m")
+            .await
+            .expect("absent")
+            .is_none());
+        let refused = serving(answer(403)).await;
+        get_url_map(&GcpClient::for_mock(&refused), "p", "m")
+            .await
+            .expect_err("a 403 is not an absent url map");
+    }
+
+    #[tokio::test]
+    async fn a_global_address_read_is_found_absent_or_refused() {
+        let found = serving(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"address": "34.1.2.3"})),
+        )
+        .await;
+        assert_eq!(
+            get_global_address(&GcpClient::for_mock(&found), "p", "ip")
+                .await
+                .expect("found")
+                .as_deref(),
+            Some("34.1.2.3")
+        );
+        let absent = serving(answer(404)).await;
+        assert_eq!(
+            get_global_address(&GcpClient::for_mock(&absent), "p", "ip")
+                .await
+                .expect("absent"),
+            None
+        );
+        let refused = serving(answer(403)).await;
+        get_global_address(&GcpClient::for_mock(&refused), "p", "ip")
+            .await
+            .expect_err("a 403 is not an absent address");
+    }
+
+    #[tokio::test]
+    async fn a_reserved_address_is_created_once_and_read_back() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/projects/p/global/addresses/ip"))
+            .respond_with(answer(404))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/projects/p/global/addresses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(done_op()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/projects/p/global/addresses/ip"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"address": "34.1.2.3"})),
+            )
+            .mount(&server)
+            .await;
+
+        let ip = reserve_global_address(&GcpClient::for_mock(&server), "p", "ip")
+            .await
+            .expect("reserve");
+        assert_eq!(ip, "34.1.2.3");
+        let posts = sent(&server, "POST").await;
+        assert_eq!(posts.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&posts[0].body).expect("json");
+        assert_eq!(body, serde_json::json!({"name": "ip", "ipVersion": "IPV4"}));
+    }
+
+    #[tokio::test]
+    async fn an_address_that_is_already_reserved_is_returned_without_a_create() {
+        let server = serving(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"address": "34.1.2.3"})),
+        )
+        .await;
+        let ip = reserve_global_address(&GcpClient::for_mock(&server), "p", "ip")
+            .await
+            .expect("reserve");
+        assert_eq!(ip, "34.1.2.3");
+        assert!(sent(&server, "POST").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_target_https_proxy_and_a_forwarding_rule_read_as_present_absent_or_refused() {
+        let found = serving(answer(200)).await;
+        let absent = serving(answer(404)).await;
+        let refused = serving(answer(403)).await;
+        for (server, want) in [(&found, true), (&absent, false)] {
+            let client = GcpClient::for_mock(server);
+            assert_eq!(
+                get_target_https_proxy(&client, "p", "x")
+                    .await
+                    .expect("proxy"),
+                want
+            );
+            assert_eq!(
+                get_global_forwarding_rule(&client, "p", "x")
+                    .await
+                    .expect("rule"),
+                want
+            );
+        }
+        let client = GcpClient::for_mock(&refused);
+        get_target_https_proxy(&client, "p", "x")
+            .await
+            .expect_err("a 403 is not an absent proxy");
+        get_global_forwarding_rule(&client, "p", "x")
+            .await
+            .expect_err("a 403 is not an absent rule");
+    }
+
+    #[tokio::test]
+    async fn an_instance_group_read_gives_its_link_or_absent_or_refuses() {
+        let linked = serving(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"selfLink": "https://example.invalid/groups/g"})),
+        )
+        .await;
+        assert_eq!(
+            get_instance_group(&GcpClient::for_mock(&linked), "p", "z", "g")
+                .await
+                .expect("linked")
+                .as_deref(),
+            Some("https://example.invalid/groups/g")
+        );
+        // With no link in the answer the request's own URL stands in for it
+        let bare = serving(answer(200)).await;
+        let got = get_instance_group(&GcpClient::for_mock(&bare), "p", "z", "g")
+            .await
+            .expect("bare")
+            .expect("some");
+        assert_eq!(
+            got,
+            format!("{}/projects/p/zones/z/instanceGroups/g", bare.uri())
+        );
+        let absent = serving(answer(404)).await;
+        assert_eq!(
+            get_instance_group(&GcpClient::for_mock(&absent), "p", "z", "g")
+                .await
+                .expect("absent"),
+            None
+        );
+        let refused = serving(answer(403)).await;
+        get_instance_group(&GcpClient::for_mock(&refused), "p", "z", "g")
+            .await
+            .expect_err("a 403 is not an absent group");
+    }
+
+    #[tokio::test]
+    async fn the_named_ports_and_fingerprint_of_a_group_are_read_back() {
+        let server = serving(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "namedPorts": [{"name": "gt-dev", "port": 8443}],
+            "fingerprint": "abc="
+        })))
+        .await;
+        let (ports, fingerprint) = get_named_ports(&GcpClient::for_mock(&server), "p", "z", "g")
+            .await
+            .expect("ports");
+        assert_eq!(
+            ports,
+            vec![NamedPort {
+                name: "gt-dev".to_string(),
+                port: 8443
+            }]
+        );
+        assert_eq!(fingerprint.as_deref(), Some("abc="));
+    }
+
+    #[tokio::test]
+    async fn a_health_check_read_for_doctor_is_current_absent_or_refused() {
+        let current =
+            serving(ResponseTemplate::new(200).set_body_json(health_check_body(5, 1))).await;
+        assert_eq!(
+            health_check_is_current(&GcpClient::for_mock(&current), "p", "hc")
+                .await
+                .expect("current"),
+            Some(true)
+        );
+        let old = serving(ResponseTemplate::new(200).set_body_json(health_check_body(10, 2))).await;
+        assert_eq!(
+            health_check_is_current(&GcpClient::for_mock(&old), "p", "hc")
+                .await
+                .expect("old"),
+            Some(false)
+        );
+        let absent = serving(answer(404)).await;
+        assert_eq!(
+            health_check_is_current(&GcpClient::for_mock(&absent), "p", "hc")
+                .await
+                .expect("absent"),
+            None
+        );
+        let refused = serving(answer(403)).await;
+        health_check_is_current(&GcpClient::for_mock(&refused), "p", "hc")
+            .await
+            .expect_err("a 403 is not an absent health check");
+    }
+
+    // GCP fills in fields of its own inside the TCP block; only the port
+    // specification is ours to compare
+    #[test]
+    fn a_health_check_matches_on_its_port_specification_and_not_on_gcp_s_extras() {
+        let mut have = health_check_body(5, 1);
+        have["tcpHealthCheck"]["proxyHeader"] = serde_json::json!("NONE");
+        have["tcpHealthCheck"]["port"] = serde_json::json!(8443);
+        assert!(health_check_matches(&have));
+        have["tcpHealthCheck"]["portSpecification"] = serde_json::json!("USE_FIXED_PORT");
+        assert!(!health_check_matches(&have));
+    }
+
+    #[tokio::test]
+    async fn a_backend_service_read_that_is_refused_is_an_error() {
+        let refused = serving(answer(403)).await;
+        get_backend_service(&GcpClient::for_mock(&refused), "p", "b")
+            .await
+            .expect_err("a 403 is not an absent backend service");
+    }
+
+    // --- Creates and deletes: the request that goes out and the operation back
+
+    fn running_op() -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({"name": "op-1", "status": "RUNNING"}))
+    }
+
+    async fn one_request(server: &MockServer, verb: &str) -> (String, serde_json::Value) {
+        let all = sent(server, verb).await;
+        assert_eq!(all.len(), 1, "{verb}");
+        (
+            all[0].url.path().to_string(),
+            serde_json::from_slice(&all[0].body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn accepting(verb: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method(verb))
+            .respond_with(running_op())
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn named(op: Operation) -> Option<String> {
+        op.name
+    }
+
+    #[tokio::test]
+    async fn each_create_posts_its_body_and_hands_back_the_operation() {
+        let server = accepting("POST").await;
+        let c = GcpClient::for_mock(&server);
+
+        let op = insert_url_map(&c, "p", "m", "svc").await.expect("url map");
+        assert_eq!(named(op).as_deref(), Some("op-1"));
+        assert_eq!(
+            one_request(&server, "POST").await,
+            (
+                "/projects/p/global/urlMaps".to_string(),
+                serde_json::json!({"name": "m", "defaultService": "svc"})
+            )
+        );
+
+        let server = accepting("POST").await;
+        let c = GcpClient::for_mock(&server);
+        let op = insert_target_https_proxy(&c, "p", "px", "um", "cm")
+            .await
+            .expect("proxy");
+        assert_eq!(named(op).as_deref(), Some("op-1"));
+        assert_eq!(
+            one_request(&server, "POST").await,
+            (
+                "/projects/p/global/targetHttpsProxies".to_string(),
+                serde_json::json!({"name": "px", "urlMap": "um", "certificateMap": "cm"})
+            )
+        );
+
+        let server = accepting("POST").await;
+        let c = GcpClient::for_mock(&server);
+        let op = insert_global_forwarding_rule(&c, "p", "fr", "34.1.2.3", "px")
+            .await
+            .expect("rule");
+        assert_eq!(named(op).as_deref(), Some("op-1"));
+        let (url, body) = one_request(&server, "POST").await;
+        assert_eq!(url, "/projects/p/global/forwardingRules");
+        assert_eq!(body["IPAddress"], "34.1.2.3");
+        assert_eq!(body["target"], "px");
+        assert_eq!(body["portRange"], "443");
+
+        let server = accepting("POST").await;
+        let c = GcpClient::for_mock(&server);
+        let op = insert_instance_group(&c, "p", "z", "g", "default")
+            .await
+            .expect("group");
+        assert_eq!(named(op).as_deref(), Some("op-1"));
+        assert_eq!(
+            one_request(&server, "POST").await,
+            (
+                "/projects/p/zones/z/instanceGroups".to_string(),
+                serde_json::json!({"name": "g", "network": "global/networks/default"})
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn each_delete_hands_back_the_operation_to_wait_on() {
+        type Delete = for<'a> fn(
+            &'a GcpClient,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<Operation>>> + 'a>,
+        >;
+        let cases: Vec<(&str, Delete)> = vec![
+            ("/projects/p/global/firewalls/x", |c| {
+                Box::pin(delete_firewall(c, "p", "x"))
+            }),
+            ("/projects/p/global/urlMaps/x", |c| {
+                Box::pin(delete_url_map(c, "p", "x"))
+            }),
+            ("/projects/p/global/addresses/x", |c| {
+                Box::pin(delete_global_address(c, "p", "x"))
+            }),
+            ("/projects/p/global/targetHttpsProxies/x", |c| {
+                Box::pin(delete_target_https_proxy(c, "p", "x"))
+            }),
+            ("/projects/p/global/forwardingRules/x", |c| {
+                Box::pin(delete_global_forwarding_rule(c, "p", "x"))
+            }),
+            ("/projects/p/global/healthChecks/x", |c| {
+                Box::pin(delete_health_check(c, "p", "x"))
+            }),
+        ];
+        for (want_path, delete) in cases {
+            let server = accepting("DELETE").await;
+            let op = delete(&GcpClient::for_mock(&server))
+                .await
+                .expect("delete")
+                .unwrap_or_else(|| panic!("{want_path}: the operation was dropped"));
+            assert_eq!(named(op).as_deref(), Some("op-1"), "{want_path}");
+            assert_eq!(one_request(&server, "DELETE").await.0, want_path);
+        }
+    }
+
+    // Each row is a source range and whether it contains IAP's 35.235.240.0/20
+    #[test]
+    fn a_source_range_covers_iap_only_when_it_contains_the_whole_forwarding_range() {
+        let rows: [(&str, bool); 22] = [
+            ("35.235.240.0/20", true),
+            ("35.235.241.0/20", true),
+            ("35.235.240.0/21", false),
+            ("35.235.240.0/32", false),
+            ("35.235.208.0/20", false),
+            ("35.235.224.0/19", true),
+            ("35.235.192.0/18", true),
+            ("35.235.0.0/16", true),
+            ("35.234.0.0/16", false),
+            ("35.0.0.0/8", true),
+            ("36.0.0.0/8", false),
+            ("34.0.0.0/4", true),
+            ("48.0.0.0/4", false),
+            ("0.0.0.0/1", true),
+            ("128.0.0.0/1", false),
+            ("0.0.0.0/0", true),
+            ("0.0.0.0/21", false),
+            ("10.0.0.0/8", false),
+            ("35.235.240.0", false),
+            ("35.235.240.0/x", false),
+            ("not-an-address/16", false),
+            ("", false),
+        ];
+        for (range, covers) in rows {
+            assert_eq!(range_covers_iap(range), covers, "{range}");
+        }
+    }
 }
