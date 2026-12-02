@@ -50,8 +50,23 @@ jobs:
         with:
           key: mutants
           save-if: false
+      # The prebuilt release, checked against a sha256 pinned here, like
+      # cargo-nextest below: `cargo install` compiled it on every run, since
+      # nothing here saves a cache
       - name: Install cargo-mutants
-        run: cargo install cargo-mutants --locked --version 27.1.0
+        run: |
+          set -euo pipefail
+          version=27.1.0
+          target=x86_64-unknown-linux-gnu
+          sha=dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
+          tarball="$RUNNER_TEMP/cargo-mutants-$version-$target.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/sourcefrog/cargo-mutants/releases/download/v$version/cargo-mutants-$target.tar.gz"
+          echo "$sha  $tarball" | shasum -a 256 -c -
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$tarball" -C "$bin" cargo-mutants
+          "$bin/cargo-mutants" mutants --version
       # The same pinned release and checksum as ci.yml
       - name: Install cargo-nextest
         run: |
@@ -125,8 +140,23 @@ jobs:
         with:
           key: mutants
           save-if: false
+      # The prebuilt release, checked against a sha256 pinned here, like
+      # cargo-nextest below: `cargo install` compiled it on every run, since
+      # nothing here saves a cache
       - name: Install cargo-mutants
-        run: cargo install cargo-mutants --locked --version 27.1.0
+        run: |
+          set -euo pipefail
+          version=27.1.0
+          target=x86_64-unknown-linux-gnu
+          sha=dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
+          tarball="$RUNNER_TEMP/cargo-mutants-$version-$target.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/sourcefrog/cargo-mutants/releases/download/v$version/cargo-mutants-$target.tar.gz"
+          echo "$sha  $tarball" | shasum -a 256 -c -
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$tarball" -C "$bin" cargo-mutants
+          "$bin/cargo-mutants" mutants --version
       - name: Install cargo-nextest
         run: |
           set -euo pipefail
