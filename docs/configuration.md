@@ -50,7 +50,7 @@ in the configuration directory (see [Where the files live](#where-the-files-live
 | `list_probe_timeout` | string | no | How long `list` and the MCP list and status tools wait for one probe of a running tunnel's local port, as a duration; `"500ms"` when absent. Not `[watch] probe_timeout`, the watchdog's wait. See [Settings the environment can override](#settings-the-environment-can-override) |
 | `editor` | string | no | The editor `e` opens, below `$VISUAL` and `$EDITOR`; `""` (none chosen) when absent |
 | `notifications` | table | no | Which lifecycle changes raise a desktop notification: `enabled` (the master switch), then `up`, `degraded`, `recovered`, `failed`, all booleans, `style` (`plain` or `rich`, `plain` when absent and never written) `osascript` (a boolean, `true` when absent and not written while true) and `backend` (`auto` or `terminal`, `auto` when absent and never written). `enabled` is `false` when absent and written as `false` by `init`; `N` in the TUI flips it. See [Notifications](commands.md#notifications) |
-| `restart` | table | no | When a tunnel that keeps failing is stopped: `max_restarts`, `window`, `min_uptime`, `base_backoff`, `max_backoff`. `init` writes all five at their defaults. Also `takeover_failed` and `network_change`, which change how a restart happens, not when a tunnel stops. See [The restart budget](#the-restart-budget) |
+| `restart` | table | no | When a tunnel that keeps failing is stopped: `max_restarts`, `window`, `min_uptime`, `base_backoff`, `max_backoff`, which `init` writes at their defaults. Also `takeover_failed`, `network_change` and `skip_connection_check`, which change how a restart happens, not when a tunnel stops, and are written only when set away from their defaults. See [The restart budget](#the-restart-budget) |
 | `watch` | table | no | How the watchdog probes and when it calls a tunnel degraded: `probe_timeout`, `degraded_after`, `interval`. `init` writes all three at their defaults. `reconnect_grace` and `partial_outage` (booleans, off) are written only when they are on. See [Settings the environment can override](#settings-the-environment-can-override) |
 | `relay` | table | no | What `relay up` builds: `machine_type`, the instance's machine type, `"e2-micro"` when absent. `init` writes it at its default. See [The relay's machine type](#the-relays-machine-type) |
 | `accounts` | array of tables | yes | One entry per account; may be empty |
@@ -258,8 +258,8 @@ that level on the tunnel's start at login.
 
 ## Settings the environment can override
 
-Thirty keys of `config.toml` have a variable each, and so do the five `[restart]` keys; every
-one is in the table under [Environment](#environment). Where they disagree the variable wins,
+Every key in the table under [Environment](#environment) has a variable, each `[restart]` key
+included. Where they disagree the variable wins,
 always: there is no key that opts out, so a value edited in the file that has no effect has one
 cause, and `gtunnel doctor` names it.
 
@@ -413,11 +413,14 @@ A run that dies of the network does not count at all: the supervisor waits with 
 | `min_uptime` | `"60s"` | a duration above zero; keep it above gcloud's normal startup |
 | `base_backoff` | `"10s"` | a duration above zero; the longest wait after the first failure, doubled on each next one. The wait itself is drawn from zero up to that |
 | `max_backoff` | `"5m"` | a duration not shorter than `base_backoff` |
+| `takeover_failed` | `false` | a boolean; `true` ends a gcloud that IAP refused to resume after a network change (`4077`) 30 seconds after the first refusal, and the restart is not counted ([Environment](#environment)) |
 | `network_change` | `true` | a boolean; `false` keeps the whole network wait even when the network comes back during it ([What a network outage does](troubleshooting.md#what-a-network-outage-does)) |
+| `skip_connection_check` | `true` | a boolean; `false` keeps gcloud's connection check on every start ([Restarts that skip the connection check](#restarts-that-skip-the-connection-check)) |
 
 Each key has a `GTUNNEL_RESTART_<KEY>` variable ([Environment](#environment)), resolved in the
-order of [Settings the environment can override](#settings-the-environment-can-override), and
-`init` writes all five at their defaults. The rules run on the merged result, so a variable
+order of [Settings the environment can override](#settings-the-environment-can-override).
+`init` writes the budget keys, `max_restarts` to `max_backoff`, at their defaults; the three
+booleans are written only when set away from theirs. The rules run on the merged result, so a variable
 that makes the file's other keys inconsistent is refused like any bad value:
 
 ```console
