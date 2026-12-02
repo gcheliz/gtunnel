@@ -25,8 +25,6 @@ concurrency:
   group: mutants-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Unlike ci.yml, incremental compilation stays on: every mutant rebuilds the
-# crate, and nothing here saves a cache for the artifacts to bloat
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: 10
@@ -80,6 +78,10 @@ jobs:
       # timeouts (3) apart from a run that never tested a mutant (1, 4).
       - name: Mutate
         id: mutate
+        env:
+          # rust-cache exports 0; every mutant rebuilds the crate, and nothing
+          # here saves a cache for incremental artifacts to bloat
+          CARGO_INCREMENTAL: 1
         run: |
           status=0
           cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --in-place --no-shuffle --timeout 120 || status=$?
@@ -142,6 +144,7 @@ jobs:
       - name: Mutate
         id: mutate
         env:
+          CARGO_INCREMENTAL: 1
           SHARD: ${{ matrix.shard }}
         run: |
           status=0
