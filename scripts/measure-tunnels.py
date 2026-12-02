@@ -6,6 +6,8 @@
     scripts/measure-tunnels.py --first-byte PORT [PORT ...] time to the far end's first byte, through IAP
     scripts/measure-tunnels.py --start NAME PORT            seconds from `gtunnel start` to a listening port
     scripts/measure-tunnels.py --start NAME PORT --repeat 5 stop, start and time it 5 times
+                                                            (--account ACCOUNT for a tunnel
+                                                            outside the default account)
     scripts/measure-tunnels.py --time-listening -- CMD ...  seconds until CMD prints gcloud's
                                                             `Listening on port [` (or ssh's
                                                             `Local forwarding listening on`)
@@ -290,10 +292,15 @@ def refuses(port):
         return True
 
 
-def start_time(name, port, deadline=60.0):
-    """Seconds from `gtunnel start NAME` returning to the port accepting a connection."""
+def gtunnel_argv(verb, name, account=None):
+    """A gtunnel command for one tunnel, in `account` when given, else gtunnel's default."""
+    return ["gtunnel"] + (["--account", account] if account else []) + [verb, name]
+
+
+def start_time(name, port, deadline=60.0, account=None):
+    """Seconds from running `gtunnel start NAME` to the port accepting a connection."""
     began = time.perf_counter()
-    started = subprocess.run(["gtunnel", "start", name], capture_output=True, text=True, check=False)
+    started = subprocess.run(gtunnel_argv("start", name, account), capture_output=True, text=True, check=False)
     if started.returncode != 0:
         return {"name": name, "error": started.stderr.strip() or started.stdout.strip()}
     while time.perf_counter() - began < deadline:
@@ -305,11 +312,11 @@ def start_time(name, port, deadline=60.0):
     return {"name": name, "port": port, "error": f"not listening after {deadline:.0f}s"}
 
 
-def repeated_start(name, port, repeat, deadline=60.0):
+def repeated_start(name, port, repeat, deadline=60.0, account=None):
     """Stop, wait for the port to refuse, and time `gtunnel start`, `repeat` times."""
     runs = []
     for _ in range(repeat):
-        stopped = subprocess.run(["gtunnel", "stop", name], capture_output=True, text=True, check=False)
+        stopped = subprocess.run(gtunnel_argv("stop", name, account), capture_output=True, text=True, check=False)
         if stopped.returncode != 0:
             return {"name": name, "port": port, "error": stopped.stderr.strip() or stopped.stdout.strip(), "runs": runs}
         gone = time.perf_counter() + deadline
@@ -317,7 +324,7 @@ def repeated_start(name, port, repeat, deadline=60.0):
             if time.perf_counter() > gone:
                 return {"name": name, "port": port, "error": f"still listening {deadline:.0f}s after stop", "runs": runs}
             time.sleep(0.1)
-        one = start_time(name, port, deadline)
+        one = start_time(name, port, deadline, account)
         if "error" in one:
             return {"name": name, "port": port, "error": one["error"], "runs": runs}
         runs.append(one["seconds"])
@@ -339,6 +346,7 @@ def main(argv=None):
                         help="seconds to wait for a first byte before counting the connect as silent")
     parser.add_argument("--start", metavar="NAME", help="start this tunnel and time it; give its PORT")
     parser.add_argument("--repeat", type=int, help="with --start: stop and start the tunnel this many times")
+    parser.add_argument("--account", help="with --start: the gtunnel account that holds the tunnel")
     parser.add_argument("--time-listening", action="store_true",
                         help="time the command after `--` to its listening line")
     parser.add_argument("--deadline", type=float, default=90.0, help="with --time-listening: seconds to give up after")
@@ -359,9 +367,9 @@ def main(argv=None):
         if args.repeat is not None:
             if args.repeat < 1:
                 parser.error("--repeat must be at least 1")
-            result = repeated_start(args.start, args.ports[0], args.repeat)
+            result = repeated_start(args.start, args.ports[0], args.repeat, account=args.account)
         else:
-            result = start_time(args.start, args.ports[0])
+            result = start_time(args.start, args.ports[0], account=args.account)
         print(json.dumps({"versions": found, "start": result}, indent=2))
         return 0
     table = snapshot()

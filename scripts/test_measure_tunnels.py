@@ -218,6 +218,14 @@ class Versions(unittest.TestCase):
         self.assertEqual(v["python"], ".".join(map(str, sys.version_info[:3])))
 
 
+class GtunnelArgv(unittest.TestCase):
+    def test_the_account_goes_to_gtunnel_when_given(self):
+        self.assertEqual(m.gtunnel_argv("start", "db", "dev"), ["gtunnel", "--account", "dev", "start", "db"])
+
+    def test_no_account_leaves_gtunnel_on_its_default(self):
+        self.assertEqual(m.gtunnel_argv("stop", "db", None), ["gtunnel", "stop", "db"])
+
+
 class Summary(unittest.TestCase):
     def test_p95_of_twenty_is_the_nineteenth_not_the_max(self):
         self.assertEqual(m.summary([float(n) for n in range(1, 21)])["p95"], 19.0)
