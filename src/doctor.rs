@@ -1872,6 +1872,43 @@ mod tests {
     use crate::gcp::compute::{BackendService, NamedPort, UrlMap};
     use crate::gcp::dns::RecordSet;
 
+    // Advice is pasted into a shell: a path is quoted when the shell would
+    // change it, and left alone when it would not
+    #[test]
+    fn a_path_is_quoted_only_when_the_shell_would_change_it() {
+        for plain in ["/home/me/key.json", "a-b_c+d=e:f@g%h,i.j", "relative/key"] {
+            assert_eq!(shell_quote(plain), plain);
+        }
+        assert_eq!(shell_quote(""), "''", "an empty path is still one argument");
+        assert_eq!(shell_quote("/with space/key"), "'/with space/key'");
+        assert_eq!(shell_quote("a$b"), "'a$b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_a_gtunnel_service_unit_names_a_label() {
+        assert_eq!(
+            label_of_file("gtunnel-demo-db.service").as_deref(),
+            Some("gtunnel-demo-db.service")
+        );
+        for other in [
+            "other.service",
+            "gtunnel-demo-db.timer",
+            "gtunnel-demo-db",
+            "demo-gtunnel-db.service",
+        ] {
+            assert_eq!(label_of_file(other), None, "{other}");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn services_are_looked_for_in_the_users_systemd_directory() {
+        let home = dirs::home_dir().expect("a home directory");
+        assert_eq!(service_dirs(), [home.join(".config/systemd/user")]);
+    }
+
     const RELAY_IP: &str = "34.1.2.3";
 
     fn account() -> Account {
