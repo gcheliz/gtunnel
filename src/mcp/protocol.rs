@@ -502,6 +502,23 @@ mod identity_tests {
     }
 
     #[test]
+    fn the_error_codes_are_the_ones_json_rpc_names() {
+        assert_eq!(PARSE_ERROR, -32700);
+        assert_eq!(INVALID_REQUEST, -32600);
+        assert_eq!(METHOD_NOT_FOUND, -32601);
+        assert_eq!(INVALID_PARAMS, -32602);
+        assert_eq!(INTERNAL_ERROR, -32603);
+    }
+
+    #[test]
+    fn a_request_without_a_version_is_read_as_json_rpc_2() {
+        let request: JsonRpcRequest =
+            serde_json::from_str(r#"{"id": 1, "method": "ping"}"#).unwrap();
+        assert_eq!(request.jsonrpc, "2.0");
+        assert_eq!(request.method, "ping");
+    }
+
+    #[test]
     fn the_instructions_name_only_tools_the_server_has() {
         let tools: Vec<String> = crate::mcp::tools::all_tools()
             .into_iter()
