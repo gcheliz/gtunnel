@@ -176,6 +176,54 @@ pub fn resolve_effective(over: Option<LogLevel>, from_config: LogLevel) -> LogLe
 mod tests {
     use super::*;
 
+    // The slots are process-wide and first-set-wins, so a test that fills them
+    // would change every other test in its process. It runs in a child of its
+    // own: the parent re-executes this binary on the probe below.
+    const CHILD: &str = "GTUNNEL_TEST_LOGLEVEL_CHILD";
+
+    #[test]
+    fn the_level_main_resolved_is_the_level_in_force_and_the_first_call_wins() {
+        let exe = std::env::current_exe().expect("test binary");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "loglevel::tests::probe_in_a_process_of_its_own",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("spawn the probe");
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "the probe did not run"
+        );
+    }
+
+    #[test]
+    fn probe_in_a_process_of_its_own() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        assert_eq!(current(), LogLevel::Info, "info before main resolved one");
+        assert_eq!(effective(LogLevel::Quiet), LogLevel::Quiet);
+        set_current(LogLevel::Debug, Some(LogLevel::Debug));
+        assert_eq!(current(), LogLevel::Debug);
+        assert_eq!(
+            effective(LogLevel::Quiet),
+            LogLevel::Debug,
+            "an override wins over the config"
+        );
+        set_current(LogLevel::Quiet, None);
+        assert_eq!(current(), LogLevel::Debug, "the first call wins");
+        assert_eq!(effective(LogLevel::Quiet), LogLevel::Debug);
+    }
+
     // The default has to be a no-op: this work introduces the knob, not a
     // change of behaviour, so `info` must spell out today's two flags.
     #[test]
