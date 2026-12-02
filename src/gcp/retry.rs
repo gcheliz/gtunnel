@@ -86,6 +86,26 @@ mod tests {
         );
     }
 
+    // `delay` is the one the client sleeps on; `delay_from` is what the tests
+    // above pin, so this pins the wiring between them: the test build's 1 ms
+    // base, drawn from zero to the ceiling, and a server's wait kept as asked
+    #[test]
+    fn the_delay_the_client_sleeps_is_a_jittered_draw_on_the_test_base() {
+        // Attempt 3 has a ceiling of 4 ms: four doublings of the base would
+        // be 8 ms, and a zero delay on every draw would be no jitter at all
+        let draws: Vec<Duration> = (0..300).map(|_| delay(3, None)).collect();
+        assert!(
+            draws.iter().all(|d| *d <= Duration::from_millis(4)),
+            "{draws:?}"
+        );
+        assert!(draws.iter().any(|d| *d > Duration::ZERO), "{draws:?}");
+        assert_eq!(
+            delay(1, Some(Duration::from_secs(2))),
+            Duration::from_secs(2),
+            "a server's wait is a floor the draw cannot undercut"
+        );
+    }
+
     #[test]
     fn retry_after_reads_seconds_and_ignores_anything_else() {
         assert_eq!(parse_retry_after(" 7 "), Some(Duration::from_secs(7)));
