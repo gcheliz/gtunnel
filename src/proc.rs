@@ -536,6 +536,11 @@ mod tests {
 
         const SHORT: Duration = Duration::from_millis(600);
 
+        /// Generous because the trap forks and execs `sleep` before exiting,
+        /// which can outlast `SHORT` under CPU contention; a passing run
+        /// returns as soon as the child exits, so the margin costs nothing.
+        const CLEAN_EXIT_GRACE: Duration = Duration::from_secs(5);
+
         fn spawn_sh(script: &str) -> (tokio::process::Child, Option<i32>) {
             let mut c = Command::new("sh");
             c.args(["-c", script]).process_group(0);
@@ -561,7 +566,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             assert!(ready.exists(), "sh never installed its trap");
-            let status = stop_group(&mut child, pgid, SHORT).await.expect("stop");
+            let status = stop_group(&mut child, pgid, CLEAN_EXIT_GRACE)
+                .await
+                .expect("stop");
             assert_eq!(
                 status.signal(),
                 None,
