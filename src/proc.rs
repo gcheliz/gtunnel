@@ -657,5 +657,61 @@ mod tests {
             }
             assert!(gone, "pid {grandchild} survived the group stop");
         }
+
+        #[test]
+        fn a_stale_group_id_of_zero_or_below_never_reads_as_alive() {
+            // kill(-0, 0) is kill(0, 0), which reaches our own group and
+            // succeeds, so only the explicit guard keeps a group file holding 0
+            // from reading as a live group
+            assert!(!group_alive(0));
+            assert!(!group_alive(-1));
+            // SAFETY: getpgrp takes no arguments and reads nothing of ours
+            assert!(group_alive(unsafe { libc::getpgrp() }));
+        }
+
+        #[tokio::test]
+        async fn a_member_that_needs_time_to_wind_down_gets_the_rest_of_the_grace() {
+            // The leader dies of TERM at once; a member traps TERM and takes
+            // 0.3s, well inside the grace, to finish and leave a marker. A sweep
+            // that skips its wait would SIGKILL it mid-handler.
+            let dir = tempfile::tempdir().unwrap();
+            let ready = dir.path().join("ready");
+            let marker = dir.path().join("marker");
+            let (mut child, pgid) = spawn_sh(&format!(
+                r#"sh -c 'trap "sleep 0.3; : > {marker}; exit 0" TERM; : > {ready}; sleep 30 & wait' & wait"#,
+                ready = ready.display(),
+                marker = marker.display()
+            ));
+            // The file appears only once the member's trap is installed
+            for _ in 0..200 {
+                if ready.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(ready.exists(), "the member never installed its trap");
+            let status = stop_group(&mut child, pgid, CLEAN_EXIT_GRACE)
+                .await
+                .expect("stop");
+            // A leader that outlived the grace would take the timeout branch,
+            // whose group SIGKILL would hide the sweep
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGTERM),
+                "the leader must die of TERM, so only the sweep decides the member's fate"
+            );
+            let mut written = false;
+            for _ in 0..100 {
+                if marker.exists() {
+                    written = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(
+                written,
+                "the member was killed before it finished its handler"
+            );
+        }
     }
 }

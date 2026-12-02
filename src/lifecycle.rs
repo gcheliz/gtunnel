@@ -867,4 +867,130 @@ mod tests {
         assert!(!heartbeat_fresh_in(d, 1_091, HEARTBEAT_FRESH_SECS));
         assert_eq!(heartbeat_age_in(d, 1_030), Some(30));
     }
+
+    #[test]
+    fn a_start_that_comes_up_unhealthy_says_it_is_not_answering_and_not_that_it_is_unhealthy() {
+        let text = said(State::Starting, State::Degraded).expect("announced");
+        assert_eq!(text, "kubernetes (dev) started but is not answering");
+    }
+
+    #[test]
+    fn a_persons_start_is_recorded_in_the_configured_directory_and_forgotten_with_its_tunnel() {
+        let guard = crate::config::testing::TempConfigDir::new();
+        let d = guard.path();
+        let (a, n) = ("dev", "kubernetes");
+        record_user(a, n, State::Up);
+        assert_eq!(stored_in(d, a, n), Some(State::Up));
+        assert!(d.join("lifecycle.json").exists());
+        forget(a, n);
+        assert_eq!(stored_in(d, a, n), None);
+    }
+
+    #[test]
+    fn the_configured_directory_hands_back_the_edge_of_a_change() {
+        let guard = crate::config::testing::TempConfigDir::new();
+        let (a, n) = ("dev", "kubernetes");
+        assert_eq!(transition(a, n, State::Up, Cause::Observed), None);
+        let edge = transition(a, n, State::Failed, Cause::Observed).expect("a change is an edge");
+        assert_eq!((edge.from, edge.to), (State::Up, State::Failed));
+        assert_eq!(stored_in(guard.path(), a, n), Some(State::Failed));
+    }
+
+    #[test]
+    fn a_sighting_through_the_configured_directory_gives_way_to_a_later_person() {
+        let guard = crate::config::testing::TempConfigDir::new();
+        let (a, n) = ("dev", "kubernetes");
+        let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(5);
+        assert_eq!(
+            transition_since(a, n, State::Up, Cause::Observed, long_ago),
+            None
+        );
+        let edge = transition_since(a, n, State::Failed, Cause::Observed, long_ago)
+            .expect("a change is an edge");
+        assert_eq!((edge.from, edge.to), (State::Up, State::Failed));
+
+        record_user(a, n, State::Stopped);
+        assert_eq!(
+            transition_since(a, n, State::Up, Cause::Observed, long_ago),
+            None,
+            "the stop is newer than the sighting"
+        );
+        assert_eq!(stored_in(guard.path(), a, n), Some(State::Stopped));
+    }
+
+    #[test]
+    fn a_person_who_acted_is_found_through_the_configured_directory() {
+        let _guard = crate::config::testing::TempConfigDir::new();
+        let (a, n) = ("dev", "kubernetes");
+        let epoch = std::time::UNIX_EPOCH;
+        assert!(!person_acted_since(a, n, epoch), "nobody touched it");
+        record_user(a, n, State::Stopped);
+        assert!(person_acted_since(a, n, epoch));
+        assert!(!person_acted_since(a, "other", epoch));
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+        assert!(!person_acted_since(a, n, future), "an hour ahead is later");
+    }
+
+    #[test]
+    fn the_watchdog_heartbeat_is_written_and_read_back_through_the_configured_directory() {
+        let guard = crate::config::testing::TempConfigDir::new();
+        assert_eq!(heartbeat_age(), None, "no beat yet");
+        assert!(!watchdog_is_fresh());
+
+        write_heartbeat().unwrap();
+        assert!(guard.path().join("run").join("watchdog.heartbeat").exists());
+        let age = heartbeat_age().expect("a beat was written");
+        assert!(age < 30, "{age}");
+        assert!(watchdog_is_fresh());
+    }
+
+    #[test]
+    fn an_old_heartbeat_reads_as_its_age_and_is_not_fresh() {
+        let guard = crate::config::testing::TempConfigDir::new();
+        write_heartbeat_in(guard.path(), now_secs() - 1_000).unwrap();
+        let age = heartbeat_age().expect("a beat was written");
+        assert!((1_000..1_030).contains(&age), "{age}");
+        assert!(!watchdog_is_fresh());
+    }
+
+    #[test]
+    fn a_failure_is_left_in_the_spool_for_the_open_tui_and_not_sent_to_the_desktop() {
+        let guard = crate::config::testing::TempConfigDir::new();
+        let d = guard.path();
+        std::fs::write(
+            d.join("config.toml"),
+            "config_version = 2\n\n[notifications]\nenabled = true\nbackend = \"terminal\"\n",
+        )
+        .unwrap();
+        // An environment override would send this to a real notifier, so the
+        // test refuses to announce unless the file's settings are the ones read
+        let settings = crate::settings::current();
+        assert!(
+            settings.notifications,
+            "GTUNNEL_NOTIFICATIONS or GTUNNEL_NO_NOTIFY overrides the file"
+        );
+        assert_eq!(
+            settings.notification_backend,
+            crate::config::NotifyBackend::Terminal,
+            "GTUNNEL_NOTIFICATION_BACKEND overrides the file"
+        );
+        std::fs::create_dir_all(d.join("run")).unwrap();
+        std::fs::write(
+            d.join("run").join("tui.heartbeat"),
+            format!("{}\n", now_secs()),
+        )
+        .unwrap();
+
+        announce(&[edge(State::Up, State::Failed, Cause::Observed)]);
+
+        let spooled: Vec<String> = std::fs::read_dir(d.join("run").join("notify-spool"))
+            .expect("the notification was spooled")
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(spooled.len(), 1, "{spooled:?}");
+        assert!(
+            spooled[0].contains("kubernetes (dev) failed"),
+            "{spooled:?}"
+        );
+    }
 }
