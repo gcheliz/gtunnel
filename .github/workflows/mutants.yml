@@ -1,0 +1,195 @@
+name: Mutants
+
+# Mutation testing reports which changed lines the tests would not notice
+# breaking. It reports; it does not gate:
+# - It lives in its own file, not in ci.yml, so release.yml (which calls ci.yml)
+#   never waits on it, and no mutants-* context is a required check on main.
+#   A red result here is a list of missing assertions, not a broken build.
+# - It runs on `pull_request`, never `pull_request_target`. A fork gets a
+#   read-only token and no secrets, and this job needs neither; the target
+#   variant would run the fork's code with the base repository's token.
+on:
+  pull_request:
+  # The whole crate, weekly: Monday 04:00 UTC, clear of the 08:00 release train
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+# Nothing here publishes or comments
+permissions:
+  contents: read
+
+# A newer push supersedes a pull request's run. The weekly run is never
+# cancelled: a dispatch on main queues behind it instead of throwing away hours.
+concurrency:
+  group: mutants-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+
+jobs:
+  mutants-diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # The diff needs the merge base with the target branch, which a shallow
+      # clone does not have
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      # Restore only: the tree is mutated in place, and a mutated build must
+      # never seed a cache
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants
+          save-if: false
+      # The prebuilt release, checked against a sha256 pinned here, like
+      # cargo-nextest below: `cargo install` compiled it on every run, since
+      # nothing here saves a cache
+      - name: Install cargo-mutants
+        run: |
+          set -euo pipefail
+          version=27.1.0
+          target=x86_64-unknown-linux-gnu
+          sha=dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
+          tarball="$RUNNER_TEMP/cargo-mutants-$version-$target.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/sourcefrog/cargo-mutants/releases/download/v$version/cargo-mutants-$target.tar.gz"
+          echo "$sha  $tarball" | shasum -a 256 -c -
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$tarball" -C "$bin" cargo-mutants
+          "$bin/cargo-mutants" mutants --version
+      # The same pinned release and checksum as ci.yml
+      - name: Install cargo-nextest
+        run: |
+          set -euo pipefail
+          version=0.9.152
+          target=x86_64-unknown-linux-gnu
+          sha=d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+          tarball="$RUNNER_TEMP/cargo-nextest-$version-$target.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-$target.tar.gz"
+          echo "$sha  $tarball" | shasum -a 256 -c -
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$tarball" -C "$bin" cargo-nextest
+          "$bin/cargo-nextest" nextest --version
+      # HEAD is the pull request merged into its base, so the three-dot diff
+      # against the base is exactly what the pull request changes
+      - name: Diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff "origin/${BASE_REF}...HEAD" > "$RUNNER_TEMP/pr.diff"
+      # In place: the runner is thrown away, so copying the tree buys nothing.
+      # The exit code goes to the summary, which tells survivors (2) and
+      # timeouts (3) apart from a run that never tested a mutant (1, 4).
+      - name: Mutate
+        id: mutate
+        env:
+          # rust-cache exports 0; every mutant rebuilds the crate, and nothing
+          # here saves a cache for incremental artifacts to bloat
+          CARGO_INCREMENTAL: 1
+        run: |
+          status=0
+          cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --in-place --no-shuffle --timeout 120 || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Summary
+        if: always()
+        env:
+          STATUS: ${{ steps.mutate.outputs.status }}
+        run: python3 -I .github/scripts/mutants-summary.py >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-out
+          path: mutants.out
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # Every mutant in the crate, in sixteen consecutive slices. Each slice builds
+  # and tests on its own runner; the summaries together are the survivor list.
+  # Sized from a local run: 5857 mutants at about 22 s each is 4.4 h per slice
+  # at eight, so sixteen slices, each with most of the 6 h job ceiling.
+  mutants-full:
+    if: github.event_name != 'pull_request'
+    name: mutants-full (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      # Restore only, as in mutants-diff
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mutants
+          save-if: false
+      # The prebuilt release, checked against a sha256 pinned here, like
+      # cargo-nextest below: `cargo install` compiled it on every run, since
+      # nothing here saves a cache
+      - name: Install cargo-mutants
+        run: |
+          set -euo pipefail
+          version=27.1.0
+          target=x86_64-unknown-linux-gnu
+          sha=dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
+          tarball="$RUNNER_TEMP/cargo-mutants-$version-$target.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/sourcefrog/cargo-mutants/releases/download/v$version/cargo-mutants-$target.tar.gz"
+          echo "$sha  $tarball" | shasum -a 256 -c -
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$tarball" -C "$bin" cargo-mutants
+          "$bin/cargo-mutants" mutants --version
+      - name: Install cargo-nextest
+        run: |
+          set -euo pipefail
+          version=0.9.152
+          target=x86_64-unknown-linux-gnu
+          sha=d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+          tarball="$RUNNER_TEMP/cargo-nextest-$version-$target.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$version/cargo-nextest-$version-$target.tar.gz"
+          echo "$sha  $tarball" | shasum -a 256 -c -
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          mkdir -p "$bin"
+          tar -xzf "$tarball" -C "$bin" cargo-nextest
+          "$bin/cargo-nextest" nextest --version
+      - name: Mutate
+        id: mutate
+        env:
+          CARGO_INCREMENTAL: 1
+          SHARD: ${{ matrix.shard }}
+        run: |
+          status=0
+          cargo mutants --in-place --no-shuffle --timeout 120 --shard "${SHARD}/16" || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Summary
+        if: always()
+        env:
+          STATUS: ${{ steps.mutate.outputs.status }}
+        run: python3 -I .github/scripts/mutants-summary.py >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-out-${{ matrix.shard }}
+          path: mutants.out
+          retention-days: 14
+          if-no-files-found: ignore

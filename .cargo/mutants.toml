@@ -1,0 +1,9 @@
+# cargo-mutants reads this; CI runs it in .github/workflows/mutants.yml.
+# The timeout stays on the command line (--timeout 120): the config file has
+# no plain `timeout` key, only multipliers.
+#
+# nextest runs each test in its own process group and kills the group on a
+# timeout, so a mutant that hangs a test cannot leave a child holding a port
+# for the next one. It runs the default profile, which stops at the first
+# failure: that is all a mutant needs to be caught.
+test_tool = "nextest"
