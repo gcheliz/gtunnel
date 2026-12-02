@@ -172,26 +172,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_record_on_the_second_page_of_a_zone_is_found() {
-        use wiremock::matchers::query_param;
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/projects/p/managedZones/example-dev/rrsets"))
-            .and(query_param("pageToken", "page-2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        crate::gcp::testing::mount_two_pages(
+            &server,
+            "/projects/p/managedZones/example-dev/rrsets",
+            serde_json::json!({
+                "rrsets": [{"name": "early.dev.example.com.", "type": "A", "ttl": 60,
+                            "rrdatas": ["34.1.2.4"]}]
+            }),
+            serde_json::json!({
                 "rrsets": [{"name": "late.dev.example.com.", "type": "A", "ttl": 60,
                             "rrdatas": ["34.1.2.3"]}]
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/projects/p/managedZones/example-dev/rrsets"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "rrsets": [{"name": "early.dev.example.com.", "type": "A", "ttl": 60,
-                            "rrdatas": ["34.1.2.4"]}],
-                "nextPageToken": "page-2"
-            })))
-            .mount(&server)
-            .await;
+            }),
+        )
+        .await;
 
         let got = list_record_sets(&GcpClient::for_mock(&server), "p", "example-dev")
             .await

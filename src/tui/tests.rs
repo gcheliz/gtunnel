@@ -824,6 +824,33 @@ pub(super) fn screen(app: &App, width: u16, height: u16) -> ratatui::buffer::Buf
     terminal.backend().buffer().clone()
 }
 
+// Every cell's symbol with no separator, so a `contains` can match across a
+// row boundary: use `screen_rows` when a row must stay a row
+pub(super) fn screen_text(app: &App, width: u16, height: u16) -> String {
+    screen(app, width, height)
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+// Indexed by cell, never `content()`, so a wide glyph keeps the column the
+// terminal gives it
+pub(super) fn screen_rows(app: &App, width: u16, height: u16) -> Vec<String> {
+    let buffer = screen(app, width, height);
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+pub(super) fn line_text(line: &ratatui::text::Line<'_>) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
 pub(super) fn keys(app: &mut App, sequence: &str) -> Option<Op> {
     let mut last = None;
     for c in sequence.chars() {
@@ -1844,7 +1871,7 @@ fn the_add_form_counts_its_steps_per_mode() {
 #[test]
 fn the_name_prompt_shows_its_step_and_what_a_name_is() {
     let app = at_the_name_prompt();
-    let text = rows_text(&screen(&app, 100, 30));
+    let text = screen_rows(&app, 100, 30).join("\n");
     assert!(text.contains("New access tunnel 1/5"), "{text}");
     assert!(text.contains("never the account"), "{text}");
 }
@@ -1853,7 +1880,7 @@ fn the_name_prompt_shows_its_step_and_what_a_name_is() {
 fn a_short_terminal_sheds_the_description_before_the_field() {
     let mut app = at_the_name_prompt();
     keys(&mut app, "zz");
-    let text = rows_text(&screen(&app, 80, 7));
+    let text = screen_rows(&app, 80, 7).join("\n");
     assert!(text.contains("zz"), "the field is gone:\n{text}");
     assert!(!text.contains("never the account"), "{text}");
 }
@@ -1862,32 +1889,14 @@ fn a_short_terminal_sheds_the_description_before_the_field() {
 fn the_edit_dialog_names_the_value_it_edits() {
     let mut app = app_with_two();
     keys(&mut app, "e1");
-    let text = rows_text(&screen(&app, 100, 30));
+    let text = screen_rows(&app, 100, 30).join("\n");
     assert!(text.contains("Ports (remote:local):"), "{text}");
 
     let mut app = app_with_two();
     keys(&mut app, "\u{2193}e1");
-    let text = rows_text(&screen(&app, 100, 30));
+    let text = screen_rows(&app, 100, 30).join("\n");
     assert!(text.contains("Local target:"), "{text}");
     assert!(!text.contains("Ports (remote:local)"), "{text}");
-}
-
-fn rows_text(buffer: &ratatui::buffer::Buffer) -> String {
-    (0..buffer.area.height)
-        .map(|y| {
-            (0..buffer.area.width)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn frame(app: &App, width: u16, height: u16) -> String {
-    let backend = ratatui::backend::TestBackend::new(width, height);
-    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
-    terminal.draw(|f| ui::render(f, app)).expect("draw");
-    rows_text(terminal.backend().buffer())
 }
 
 // An empty list, whether still loading after `;` or loaded and empty, has no
@@ -1897,12 +1906,12 @@ fn frame(app: &App, width: u16, height: u16) -> String {
 fn an_empty_list_never_offers_import_loading_or_loaded() {
     let mut app = App::new("dev");
     assert!(!app.loaded);
-    let waiting = frame(&app, 120, 30);
+    let waiting = screen_rows(&app, 120, 30).join("\n");
     assert!(waiting.contains("loading"), "{waiting}");
     assert!(!waiting.contains("m import"), "{waiting}");
 
     app.loaded = true;
-    let empty = frame(&app, 120, 30);
+    let empty = screen_rows(&app, 120, 30).join("\n");
     assert!(empty.contains("no tunnels in this account"), "{empty}");
     assert!(!empty.contains("m import"), "{empty}");
     assert!(empty.contains("a add"), "{empty}");
@@ -1920,11 +1929,11 @@ fn the_instance_picker_says_loading_before_the_list_and_nothing_matches_after() 
     }
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.input_mode, InputMode::AddInstance);
-    let waiting = frame(&app, 120, 30);
+    let waiting = screen_rows(&app, 120, 30).join("\n");
     assert!(waiting.contains("loading instances"), "{waiting}");
     assert!(!waiting.contains("nothing matches"), "{waiting}");
     app.instances_arrived(Vec::new());
-    let answered = frame(&app, 120, 30);
+    let answered = screen_rows(&app, 120, 30).join("\n");
     assert!(answered.contains("nothing matches"), "{answered}");
     assert!(!answered.contains("loading instances"), "{answered}");
 }

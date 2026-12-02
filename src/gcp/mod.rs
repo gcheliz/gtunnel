@@ -7,6 +7,8 @@ pub mod iap;
 pub mod monitoring;
 pub mod projects;
 pub mod retry;
+#[cfg(test)]
+pub(crate) mod testing;
 
 pub use client::{is_not_found, is_precondition_failed, GcpClient, Operation};
 

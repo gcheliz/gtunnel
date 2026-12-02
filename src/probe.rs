@@ -940,6 +940,58 @@ impl MetricsHistory {
     }
 }
 
+/// Loopback peers shared by the probe and the TUI tests, each standing for a
+/// real thing on the far side of a tunnel.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::net::SocketAddr;
+
+    /// A listener nothing has accepted from yet: the local end of a tunnel that
+    /// gcloud has opened, for a test that decides for itself what happens next.
+    pub(crate) async fn bound() -> (tokio::net::TcpListener, SocketAddr) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        (listener, addr)
+    }
+
+    /// A peer that accepts every connection and holds it, saying nothing and
+    /// never closing: a wedged tunnel, or a foreign process holding the port.
+    /// It loops because a caller may probe it more than once, and a second
+    /// connection left in the backlog would pass for the wrong reason.
+    pub(crate) async fn stalled_peer() -> SocketAddr {
+        let (listener, addr) = bound().await;
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        addr
+    }
+
+    /// A peer that accepts every connection and drops it at once: a service
+    /// that speaks last, so its close is the only answer it ever gives.
+    pub(crate) async fn closing_peer() -> SocketAddr {
+        let (listener, addr) = bound().await;
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+        addr
+    }
+
+    /// An address with nothing listening: what a connect meets when gcloud's
+    /// local listener is gone. The port is free to be taken again between the
+    /// drop and the connect; that race is accepted, as it was at each copy.
+    pub(crate) fn refused_addr() -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,10 +1133,8 @@ mod tests {
     // writing a byte: what gcloud's listener does when IAP refuses, and what a
     // server that speaks last does once the half-close reaches it
     async fn silent_peer(after: Duration, then: impl FnOnce() + Send + 'static) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
+        let (listener, addr) = testing::bound().await;
+        let addr = addr.to_string();
         tokio::spawn(async move {
             let (sock, _) = listener.accept().await.expect("accept");
             tokio::time::sleep(after).await;
@@ -1122,10 +1172,8 @@ mod tests {
     async fn a_peer_with_a_banner_is_answered_whatever_the_log_says() {
         use tokio::io::AsyncWriteExt;
         let log = log_with("");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
+        let (listener, addr) = testing::bound().await;
+        let addr = addr.to_string();
         let writer = log.clone();
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
@@ -1255,10 +1303,8 @@ mod tests {
     async fn tcp_probe_leaves_the_peer_with_a_clean_eof() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
+        let (listener, addr) = testing::bound().await;
+        let addr = addr.to_string();
 
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
@@ -1302,16 +1348,7 @@ mod tests {
     // foreign process
     #[tokio::test]
     async fn a_peer_that_never_answers_is_not_a_working_tunnel() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
-        let _held = tokio::spawn(async move {
-            let (sock, _) = listener.accept().await.expect("accept");
-            // Accepted and held open, saying nothing and never closing
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            drop(sock);
-        });
+        let addr = testing::stalled_peer().await.to_string();
 
         assert_eq!(
             bare_probe(&addr, Duration::from_millis(300)).await,
@@ -1324,14 +1361,7 @@ mod tests {
     // round trip is measurable even though no greeting ever came
     #[tokio::test]
     async fn a_peer_that_only_closes_still_answers() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
-        tokio::spawn(async move {
-            let (sock, _) = listener.accept().await.expect("accept");
-            drop(sock);
-        });
+        let addr = testing::closing_peer().await.to_string();
 
         assert!(
             bare_probe(&addr, TCP_TIMEOUT).await.is_some(),
@@ -1344,10 +1374,7 @@ mod tests {
     async fn slow_greeter() -> std::net::SocketAddr {
         use tokio::io::AsyncWriteExt;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let (listener, addr) = testing::bound().await;
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
             // What an IAP tunnel to a bastion measures: ~260 ms to first byte
@@ -1745,16 +1772,9 @@ LISTEN 0      128    127.0.0.1:15432     0.0.0.0:*
 
     #[tokio::test]
     async fn tcp_probe_reaches_a_listening_port_and_not_a_closed_one() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
         // A port is only reached when something behind it answers, so the
         // listener has to accept rather than leave the connection in its backlog
-        tokio::spawn(async move {
-            let (sock, _) = listener.accept().await.expect("accept");
-            drop(sock);
-        });
+        let addr = testing::closing_peer().await.to_string();
         assert!(bare_probe(&addr, Duration::from_secs(2)).await.is_some());
         assert!(bare_probe("127.0.0.1:1", Duration::from_millis(200))
             .await
@@ -1965,20 +1985,13 @@ LISTEN 0      128    127.0.0.1:15432     0.0.0.0:*
     // against a listener on loopback and never against the real endpoint
     #[tokio::test]
     async fn an_endpoint_that_accepts_is_reachable() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
-        assert!(reachable(&addr, Duration::from_secs(2)).await);
+        let (_listener, addr) = testing::bound().await;
+        assert!(reachable(&addr.to_string(), Duration::from_secs(2)).await);
     }
 
     #[tokio::test]
     async fn an_endpoint_that_refuses_is_not_reachable() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr").to_string();
-        drop(listener);
+        let addr = testing::refused_addr().to_string();
         assert!(!reachable(&addr, Duration::from_secs(2)).await);
     }
 
@@ -2010,10 +2023,7 @@ LISTEN 0      128    127.0.0.1:15432     0.0.0.0:*
         connect: &'static [u8],
         delay: Duration,
     ) -> std::net::SocketAddr {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let (listener, addr) = testing::bound().await;
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             if let Ok((mut s, _)) = listener.accept().await {

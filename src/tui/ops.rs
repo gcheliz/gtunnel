@@ -1074,39 +1074,23 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let config = crate::config::Config::default();
         // Answers with a banner
-        let answering = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let answering_port = answering.local_addr().expect("addr").port();
+        let (answering, answering_addr) = crate::probe::testing::bound().await;
+        let answering_port = answering_addr.port();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = answering.accept().await {
                 let _ = sock.write_all(b"SSH-2.0-OpenSSH_10.0p2\r\n").await;
             }
         });
         // Accepts and never says anything: a stalled tunnel
-        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let stalled_port = stalled.local_addr().expect("addr").port();
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((sock, _)) = stalled.accept().await {
-                held.push(sock);
-            }
-        });
+        let stalled_port = crate::probe::testing::stalled_peer().await.port();
         // Bound and dropped: the connection is refused
-        let refused_port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-            l.local_addr().expect("addr").port()
-        };
+        let refused_port = crate::probe::testing::refused_addr().port();
         // Closes without a byte after writing a refusal to the tunnel's log:
         // the case only the log can tell from a server that speaks last
         let log = std::env::temp_dir().join(format!("gtunnel-verdict-{}.log", std::process::id()));
         std::fs::write(&log, "").expect("write log");
-        let refusing = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let refusing_port = refusing.local_addr().expect("addr").port();
+        let (refusing, refusing_addr) = crate::probe::testing::bound().await;
+        let refusing_port = refusing_addr.port();
         let writer = log.clone();
         tokio::spawn(async move {
             use std::io::Write;
