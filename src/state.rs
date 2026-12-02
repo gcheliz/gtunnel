@@ -1493,4 +1493,96 @@ ttl = 30
         })
         .is_err());
     }
+
+    fn reserve_in(state: &mut TunnelState, name: &str, account: &str) {
+        state
+            .reserve_relay_port(name, account, &HashSet::new(), 0, |p| {
+                let mut t = expose(name, p);
+                t.account_name = account.to_string();
+                t
+            })
+            .expect("reserved");
+    }
+
+    // Names are account-scoped, so acting on (name, account) has to match both
+    // halves: either one alone would reach a neighbour's reservation
+    #[test]
+    fn releasing_a_reservation_touches_only_its_own_name_and_account() {
+        let mut state = TunnelState::default();
+        reserve_in(&mut state, "api", "prod");
+        reserve_in(&mut state, "web", "dev");
+        assert!(!state.release_reservation("web", "prod"));
+        assert_eq!(state.reservations.len(), 2);
+        assert!(state.release_reservation("web", "dev"));
+        assert_eq!(state.reservations.len(), 1);
+        assert_eq!(state.reservations[0].tunnel.name, "api");
+    }
+
+    #[test]
+    fn committing_a_reservation_never_takes_another_accounts() {
+        let mut state = TunnelState::default();
+        reserve_in(&mut state, "api", "prod");
+        reserve_in(&mut state, "web", "dev");
+        assert!(state.commit_reservation("web", "prod").is_err());
+        assert!(state.tunnels.is_empty());
+        assert_eq!(state.reservations.len(), 2);
+        state.commit_reservation("web", "dev").expect("its own");
+        assert_eq!(state.tunnels.len(), 1);
+        assert_eq!(state.tunnels[0].account_name, "dev");
+        assert_eq!(state.reservations.len(), 1);
+    }
+
+    #[test]
+    fn removing_a_tunnel_touches_only_its_own_name_and_account() {
+        let mut state = TunnelState::default();
+        state.add(access_instance("k8s", 15432)).unwrap();
+        let mut other = access_instance("redis", 15433);
+        other.account_name = "prod".to_string();
+        state.add(other).unwrap();
+        assert!(state.remove_for_account("k8s", "prod").is_none());
+        assert_eq!(state.tunnels.len(), 2);
+        let gone = state.remove_for_account("k8s", "dev").expect("its own");
+        assert_eq!(
+            (gone.name.as_str(), gone.account_name.as_str()),
+            ("k8s", "dev")
+        );
+        assert_eq!(state.tunnels.len(), 1);
+    }
+
+    #[test]
+    fn only_a_socks_tunnel_reads_as_socks() {
+        let mut t = access_instance("bastion", 1080);
+        assert!(!t.is_socks());
+        t.spec = TunnelSpec::Access {
+            target: AccessTarget::Socks {
+                instance: "bastion".to_string(),
+                zone: "europe-west1-b".to_string(),
+            },
+            remote_port: 22,
+            local_port: 1080,
+        };
+        assert!(t.is_socks());
+        assert!(!expose("web", 30001).is_socks());
+    }
+
+    #[test]
+    fn the_logs_dir_is_created_under_the_config_dir() {
+        let cfg = crate::config::testing::TempConfigDir::new();
+        let dir = ensure_logs_dir().expect("logs dir");
+        assert_eq!(dir, cfg.path().join("logs"));
+        assert!(dir.is_dir());
+    }
+
+    // Re-rendering through toml_edit rewrites CRLF line ends as LF, so a file
+    // with nothing set aside has to come back as the very text that was read:
+    // the parse error a person sees quotes their line, not a rewritten one
+    #[test]
+    fn a_file_with_no_unsupported_entry_is_parsed_exactly_as_read() {
+        let crlf = "schema_version = 1\r\n[[tunnels]]\r\nname = 5\r\n";
+        assert_eq!(known_text(crlf), crlf);
+        let err = toml::from_str::<TunnelState>(&known_text(crlf))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("name = 5\r\n"), "{err:?}");
+    }
 }
