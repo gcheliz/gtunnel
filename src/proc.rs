@@ -194,6 +194,9 @@ pub fn signal_group(pgid: i32, signal: libc::c_int) {
     unsafe { libc::kill(target, signal) };
 }
 
+/// Whether process group `pgid` has a member the caller may signal, probed with
+/// signal 0. An id that `group_target` refuses (0, negative, 1) reads as not
+/// alive: it names no group of ours.
 pub fn group_alive(pgid: i32) -> bool {
     let Some(target) = group_target(pgid) else {
         return false;
@@ -691,7 +694,9 @@ mod tests {
                 .expect("spawn sleep");
             let pgid = child.id() as i32;
             let alive = group_alive(pgid);
-            signal_group(pgid, libc::SIGKILL);
+            // Not through signal_group: cleanup must not depend on the code
+            // under test, or a broken one hangs here for the sleep's 30s
+            let _ = child.kill();
             let _ = child.wait();
             assert!(alive, "a live group of our own reads as alive");
         }
@@ -702,7 +707,9 @@ mod tests {
             assert_eq!(group_target(0), None);
             assert_eq!(group_target(-1), None);
             assert_eq!(group_target(2), Some(-2));
-            // signal 0 sends nothing, so this is harmless even without the guard
+            // Signal 0 sends nothing, so this only checks that the call is
+            // harmless; the `group_target` assertions above carry the proof
+            // that group 1 never reaches kill
             signal_group(1, 0);
             assert!(!group_alive(1), "kill(-1, 0) reads as a live group");
         }
