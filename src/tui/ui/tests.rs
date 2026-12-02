@@ -6,8 +6,8 @@ use crate::state::{PersistentTunnel, TunnelSpec, TunnelStatus};
 use crate::tui::app::*;
 use crate::tui::tests::{
     a_stopped_app, access, app_with_two, at_the_name_prompt, at_the_project_step, copy_ok, expose,
-    failed, key, keymap_fixture, keys, listed_projects, open_ok, screen, submitted_access_draft,
-    with_a_second_account,
+    failed, key, keymap_fixture, keys, line_text, listed_projects, open_ok, screen, screen_text,
+    submitted_access_draft, with_a_second_account,
 };
 use crate::tui::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -297,10 +297,6 @@ fn the_lockup_rows_are_the_same_width() {
     );
 }
 
-fn line_text(line: &ratatui::text::Line<'_>) -> String {
-    line.spans.iter().map(|s| s.content.as_ref()).collect()
-}
-
 // Activity used to sit on a row of its own above the footer, where it
 // crowded the keymap and said nothing about which tunnel it concerned. It
 // belongs on the log it describes.
@@ -581,7 +577,7 @@ fn the_header_rule_carries_an_available_update() {
     let command = find(&rule, "gtunnel update").expect("the command");
     assert_eq!(buffer[(command as u16, 3)].fg, theme::LABEL);
     // Never both rules: the footer keeps its plain dashes
-    assert_eq!(render_to_string(&app, 120, 30).matches("v9.9.9").count(), 1);
+    assert_eq!(screen_text(&app, 120, 30).matches("v9.9.9").count(), 1);
 }
 
 // A fragment of a command is worse than none, so a step is dropped whole
@@ -664,7 +660,7 @@ fn a_failed_check_leaves_a_hint_in_the_rule_when_no_notice_shows() {
     assert_eq!(rule.len(), 80);
     // Never both rules
     assert_eq!(
-        render_to_string(&app, 80, 24)
+        screen_text(&app, 80, 24)
             .matches("update check failed")
             .count(),
         1
@@ -676,7 +672,7 @@ fn a_notice_outranks_the_failed_check_hint() {
     let mut app = app_with_two();
     app.update = Some(sample_notice());
     app.update_check_failed = true;
-    let text = render_to_string(&app, 120, 30);
+    let text = screen_text(&app, 120, 30);
     assert!(text.contains("v9.9.9"), "{text}");
     assert!(!text.contains("update check failed"), "{text}");
 }
@@ -1762,16 +1758,7 @@ fn the_header_steps_down_before_it_wraps() {
 #[test]
 fn a_short_terminal_keeps_a_visible_tunnel_row() {
     let app = App::new_demo();
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).expect("terminal");
-    terminal.draw(|f| ui::render(f, &app)).expect("draw");
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
+    let text = screen_text(&app, 100, 20);
     assert!(text.contains("localhost:15432"), "{text}");
 }
 
@@ -1796,55 +1783,21 @@ fn the_chart_uses_every_column_it_is_given() {
 // nothing without the number the tallest one stands for
 #[test]
 fn the_sparkline_is_labelled_with_its_peak() {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
     let mut app = app_with_two();
     for sample in [12_000u64, 31_000, 18_000, 44_000, 22_000] {
         app.entries[0].history.record(sample);
     }
-    let mut terminal = Terminal::new(TestBackend::new(120, 38)).unwrap();
-    terminal.draw(|f| ui::render(f, &app)).unwrap();
-    let text: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
+    let text = screen_text(&app, 120, 38);
     assert!(text.contains("peak 44 ms"), "{text}");
 }
 
 #[test]
 fn the_frame_shows_the_list_and_both_kinds_of_url() {
     let app = app_with_two();
-    let backend = ratatui::backend::TestBackend::new(120, 40);
-    let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal.draw(|f| ui::render(f, &app)).unwrap();
-
-    let rendered: String = terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
+    let rendered = screen_text(&app, 120, 40);
     for wanted in ["TUNNELS (2)", "localhost:15432", "https://api.example.com"] {
         assert!(rendered.contains(wanted), "missing {wanted:?}");
     }
-}
-
-fn render_to_string(app: &App, width: u16, height: u16) -> String {
-    let backend = ratatui::backend::TestBackend::new(width, height);
-    let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal.draw(|f| ui::render(f, app)).unwrap();
-    terminal
-        .backend()
-        .buffer()
-        .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect()
 }
 
 fn row_chars(buffer: &ratatui::buffer::Buffer, y: u16) -> Vec<char> {
@@ -2514,15 +2467,11 @@ fn the_budget_always_adds_up_to_the_column() {
     }
 }
 
-fn row_text(line: &ratatui::text::Line<'_>) -> String {
-    line.spans.iter().map(|s| s.content.as_ref()).collect()
-}
-
 #[test]
 fn a_detail_that_fits_is_one_row() {
     let rows = ui::wrap_detail("url", "localhost:15432", 40);
     assert_eq!(rows.len(), 1);
-    assert_eq!(row_text(&rows[0]), format!("{:<11}localhost:15432", "url"));
+    assert_eq!(line_text(&rows[0]), format!("{:<11}localhost:15432", "url"));
 }
 
 #[test]
@@ -2531,14 +2480,17 @@ fn a_long_detail_wraps_under_the_value_column() {
     let rows = ui::wrap_detail("started by", value, 30);
     assert!(rows.len() >= 2, "{rows:?}");
     for (i, row) in rows.iter().enumerate() {
-        let text = row_text(row);
+        let text = line_text(row);
         assert!(text.chars().count() <= 30, "{text:?}");
         if i > 0 {
             assert_eq!(&text[..11], " ".repeat(11), "{text:?} overwrote the label");
         }
     }
     // nothing is lost, and words are not split while they fit
-    let rejoined: Vec<String> = rows.iter().map(|r| row_text(r)[11..].to_string()).collect();
+    let rejoined: Vec<String> = rows
+        .iter()
+        .map(|r| line_text(r)[11..].to_string())
+        .collect();
     assert_eq!(rejoined.join(" "), value);
 }
 
@@ -2546,16 +2498,19 @@ fn a_long_detail_wraps_under_the_value_column() {
 fn a_word_longer_than_the_value_column_breaks_at_the_column() {
     let url = "https://a-very-long-hostname.example.com";
     let rows = ui::wrap_detail("url", url, 26);
-    let value: String = rows.iter().map(|r| row_text(r)[11..].to_string()).collect();
+    let value: String = rows
+        .iter()
+        .map(|r| line_text(r)[11..].to_string())
+        .collect();
     assert_eq!(value.replace(' ', ""), url);
-    assert!(rows.iter().all(|r| row_text(r).chars().count() <= 26));
+    assert!(rows.iter().all(|r| line_text(r).chars().count() <= 26));
 }
 
 #[test]
 fn a_pane_too_narrow_for_a_value_gets_one_cut_row() {
     let rows = ui::wrap_detail("url", "localhost:15432", 14);
     assert_eq!(rows.len(), 1);
-    assert!(row_text(&rows[0]).chars().count() <= 14);
+    assert!(line_text(&rows[0]).chars().count() <= 14);
 }
 
 fn with_logs(mut app: App, lines: usize) -> App {
@@ -2762,7 +2717,7 @@ fn app_with_many_instances(selected: usize) -> App {
 
 #[test]
 fn the_instance_picker_scrolls_to_keep_the_selection_visible() {
-    let rendered = render_to_string(&app_with_many_instances(30), 120, 40);
+    let rendered = screen_text(&app_with_many_instances(30), 120, 40);
     assert!(
         rendered.contains("instance-30"),
         "the selected instance is off screen"
@@ -2772,7 +2727,7 @@ fn the_instance_picker_scrolls_to_keep_the_selection_visible() {
 
 #[test]
 fn the_instance_picker_starts_at_the_top() {
-    let rendered = render_to_string(&app_with_many_instances(0), 120, 40);
+    let rendered = screen_text(&app_with_many_instances(0), 120, 40);
     assert!(
         rendered.contains("instance-00"),
         "the list is scrolled past"
@@ -2893,7 +2848,7 @@ fn the_instance_picker_draws_the_error_set_for_it() {
 fn the_project_picker_draws_the_error_set_for_it() {
     let mut app = at_the_project_step();
     app.projects_failed("dev", "GCP API error 403: denied");
-    let rendered = render_to_string(&app, 120, 40);
+    let rendered = screen_text(&app, 120, 40);
     // The dialog wraps the line, so only a fragment that fits one row is stable
     assert!(rendered.contains("Could not list projects"), "{rendered}");
 }
@@ -2904,7 +2859,7 @@ fn the_project_picker_lists_the_ids_with_their_names() {
     let mut list = listed_projects(&["example-dev-1a2b", "example-prod-3c4d"]);
     list[1].name = "Production".to_string();
     app.projects_arrived("dev", list);
-    let rendered = render_to_string(&app, 120, 40);
+    let rendered = screen_text(&app, 120, 40);
     assert!(rendered.contains("Project (type to filter):"), "{rendered}");
     assert!(rendered.contains("example-prod-3c4d"), "{rendered}");
     assert!(rendered.contains("Production"), "{rendered}");
@@ -2915,7 +2870,7 @@ fn the_project_picker_lists_the_ids_with_their_names() {
 fn the_refusal_is_on_screen_at_80_by_24() {
     let mut app = at_the_name_prompt();
     keys(&mut app, "db\n");
-    let rendered = render_to_string(&app, 80, 24);
+    let rendered = screen_text(&app, 80, 24);
     assert!(
         rendered.contains("already used in this account"),
         "the reason is not on screen"
@@ -2927,7 +2882,7 @@ fn the_frame_after_s_shows_the_row_starting() {
     let mut app = a_stopped_app();
     let op = app.handle_key(key(KeyCode::Char('s')));
     assert_eq!(op, Some(Op::Start("db".to_string())));
-    let text = render_to_string(&app, 120, 30);
+    let text = screen_text(&app, 120, 30);
     assert!(text.contains("starting"), "{text}");
 }
 
@@ -2977,7 +2932,7 @@ fn a_public_create_that_failed_reopens_the_domain_picker_with_the_reason() {
     assert_eq!(app.draft.name, "site");
     assert_eq!(app.draft.local_target, "localhost:3000");
     assert_eq!(app.input, "");
-    let rendered = render_to_string(&app, 80, 24);
+    let rendered = screen_text(&app, 80, 24);
     assert!(rendered.contains("relay unreachable"), "{rendered}");
 }
 
@@ -3729,10 +3684,10 @@ mod run_stop_time {
     fn a_runs_stop_time_survives_a_wide_list_and_a_narrow_one_does_not_panic() {
         let mut app = App::new_demo();
         let tag = app.entries[3].tag().unwrap().to_string();
-        assert!(super::render_to_string(&app, 200, 40).contains(&tag));
+        assert!(super::screen_text(&app, 200, 40).contains(&tag));
         app.selected = 3;
         for w in [60u16, 80, 100, 120] {
-            let _ = super::render_to_string(&app, w, 30);
+            let _ = super::screen_text(&app, w, 30);
         }
     }
 }
@@ -3761,7 +3716,7 @@ fn the_instance_picker_marks_iap_rows_and_counts_what_it_hides() {
         },
     ];
     app.input_mode = InputMode::AddInstance;
-    let rendered = render_to_string(&app, 120, 40);
+    let rendered = screen_text(&app, 120, 40);
     let marked = lines_with(&app, 120, 40, "iap");
     assert_eq!(marked.len(), 1, "{marked:?}");
     assert!(marked[0].contains("bastion"), "{}", marked[0]);
@@ -3771,7 +3726,7 @@ fn the_instance_picker_marks_iap_rows_and_counts_what_it_hides() {
     assert!(!rendered.contains("gke-node-1"), "a hidden row is drawn");
 
     app.show_all_instances = true;
-    let rendered = render_to_string(&app, 120, 40);
+    let rendered = screen_text(&app, 120, 40);
     assert!(rendered.contains("gke-node-1"), "Tab did not show it");
     assert!(rendered.contains("Tab hides"), "no hint to hide again");
 }
@@ -4484,7 +4439,7 @@ fn the_details_column_needs_room_for_all_of_details_and_a_figure_row() {
 fn a_word_too_long_for_the_value_column_breaks_after_its_punctuation() {
     let values = |rows: Vec<ratatui::text::Line<'_>>| -> Vec<String> {
         rows.iter()
-            .map(|r| row_text(r)[11..].trim_end().to_string())
+            .map(|r| line_text(r)[11..].trim_end().to_string())
             .collect()
     };
     assert_eq!(

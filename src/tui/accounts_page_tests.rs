@@ -1,4 +1,5 @@
 use super::app::*;
+use super::tests::screen_rows;
 use super::*;
 use crate::config::testing::TempConfigDir;
 use crate::config::{save_config, Account, Config};
@@ -55,20 +56,6 @@ fn page_app() -> App {
     app
 }
 
-fn rows(app: &App, width: u16, height: u16) -> Vec<String> {
-    let backend = ratatui::backend::TestBackend::new(width, height);
-    let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
-    terminal.draw(|f| ui::render(f, app)).expect("draw");
-    let buffer = terminal.backend().buffer().clone();
-    (0..buffer.area.height)
-        .map(|y| {
-            (0..buffer.area.width)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-        })
-        .collect()
-}
-
 // Clears whatever the field was pre-filled with, then types
 fn retype(app: &mut App, text: &str) {
     for _ in 0..app.input.chars().count() {
@@ -86,7 +73,7 @@ fn retype(app: &mut App, text: &str) {
 fn the_accounts_page_lists_every_account_and_marks_the_selected_one() {
     let app = page_app();
     assert_eq!(app.input_mode, InputMode::Accounts);
-    let rows = rows(&app, 80, 24);
+    let rows = screen_rows(&app, 80, 24);
     // Both values, because the header already carries the project of the
     // account on screen and a row found by that alone could be the header
     let row_of = |project: &str, zone: &str| {
@@ -206,7 +193,7 @@ fn enter_puts_an_account_on_screen_and_writes_the_choice_down() {
 #[test]
 fn the_page_keys_keep_two_cells_between_each_pair() {
     let app = page_app();
-    let wide = rows(&app, 80, 24);
+    let wide = screen_rows(&app, 80, 24);
     let hint = wide
         .iter()
         .find(|r| r.contains("Esc back"))
@@ -215,7 +202,7 @@ fn the_page_keys_keep_two_cells_between_each_pair() {
 
     // Too narrow for one row: the pairs take two rows whole, rather than
     // one row with the end of it cut off
-    let narrow = rows(&app, 50, 24);
+    let narrow = screen_rows(&app, 50, 24);
     let hinted: Vec<&String> = narrow
         .iter()
         .filter(|r| r.contains("j/k move") || r.contains("Esc back"))
@@ -266,7 +253,7 @@ async fn deleting_an_account_with_tunnels_says_why_it_cannot() {
         Some((refusal, false)),
         "the page carries the refusal whole"
     );
-    let page = rows(&app, 80, 24).join("\n");
+    let page = screen_rows(&app, 80, 24).join("\n");
     assert!(page.contains("tunnel(s)"), "the page says why:\n{page}");
     assert!(page.contains("gtunnel"), "and what to do about it:\n{page}");
     let config = crate::config::load_config().expect("loads");
@@ -277,7 +264,7 @@ async fn deleting_an_account_with_tunnels_says_why_it_cannot() {
 fn the_account_form_title_counts_its_steps_and_says_what_a_configuration_is() {
     let mut app = page_app();
     app.handle_key(key(KeyCode::Char('a')));
-    let page = rows(&app, 100, 30).join("\n");
+    let page = screen_rows(&app, 100, 30).join("\n");
     assert!(page.contains("New account 1/2"), "{page}");
     assert!(page.contains("gcloud config configurations list"), "{page}");
 }
@@ -312,7 +299,7 @@ fn the_configuration_picker_preselects_the_active_one() {
     assert_eq!(app.input_mode, InputMode::AccountConfigurationPick);
     let chosen = &app.filtered_configurations()[app.configuration_selected];
     assert_eq!(chosen.name, "work");
-    let page = rows(&app, 100, 30).join("\n");
+    let page = screen_rows(&app, 100, 30).join("\n");
     assert!(page.contains("New account 1/2"), "{page}");
     assert!(page.contains("(active)"), "{page}");
 }
@@ -393,7 +380,7 @@ fn the_zone_picker_preselects_the_current_zone_even_when_unlisted() {
     app.zones_arrived("dev", "example-dev-1a2b", zones());
     assert_eq!(app.input_mode, InputMode::AccountZonePick);
     assert_eq!(app.filtered_zones()[app.zone_selected], "europe-west1-b");
-    let page = rows(&app, 100, 30).join("\n");
+    let page = screen_rows(&app, 100, 30).join("\n");
     assert!(page.contains("Edit account 2/2"), "{page}");
     assert_eq!(app.handle_key(key(KeyCode::Enter)), None, "nothing changed");
     assert_eq!(app.input_mode, InputMode::Accounts);
@@ -486,21 +473,21 @@ fn a_failed_zone_list_keeps_the_text_field() {
 fn a_field_says_its_list_is_loading_until_the_list_answers() {
     let mut app = page_app();
     app.handle_key(key(KeyCode::Char('a')));
-    let page = rows(&app, 100, 30).join("\n");
+    let page = screen_rows(&app, 100, 30).join("\n");
     assert!(page.contains("loading configurations"), "{page}");
     app.configurations_failed("gcloud is not installed");
-    let page = rows(&app, 100, 30).join("\n");
+    let page = screen_rows(&app, 100, 30).join("\n");
     assert!(!page.contains("loading configurations"), "{page}");
 
     let mut app = page_app();
     app.handle_key(key(KeyCode::Char('e')));
-    let page = rows(&app, 100, 30).join("\n");
+    let page = screen_rows(&app, 100, 30).join("\n");
     assert!(page.contains("loading projects"), "{page}");
     app.handle_key(key(KeyCode::Enter));
-    let page = rows(&app, 100, 30).join("\n");
+    let page = screen_rows(&app, 100, 30).join("\n");
     assert!(page.contains("loading zones"), "{page}");
     app.zones_arrived("dev", "example-dev-1a2b", zones());
-    let page = rows(&app, 100, 30).join("\n");
+    let page = screen_rows(&app, 100, 30).join("\n");
     assert!(!page.contains("loading zones"), "{page}");
 }
 
@@ -525,6 +512,6 @@ fn the_accounts_page_shows_the_operation_it_is_running() {
     retype(&mut app, "sandbox");
     assert!(app.handle_key(key(KeyCode::Enter)).is_some());
     assert_eq!(app.input_mode, InputMode::Accounts);
-    let page = rows(&app, 100, 30).join("\n");
+    let page = screen_rows(&app, 100, 30).join("\n");
     assert!(page.contains("add sandbox"), "{page}");
 }
