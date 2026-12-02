@@ -632,7 +632,14 @@ mod tests {
             let group = unsafe { libc::getpgid(grandchild) };
             assert_eq!(Some(group), pgid, "the pid is not in the child's group");
             let started = std::time::Instant::now();
-            stop_group(&mut child, pgid, SHORT).await.expect("stop");
+            let status = stop_group(&mut child, pgid, SHORT).await.expect("stop");
+            // A leader that outlived SHORT takes the timeout branch, whose group
+            // SIGKILL would kill the grandchild without the sweep
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGTERM),
+                "the leader must die of TERM, so only the sweep can reach the grandchild"
+            );
             assert!(
                 started.elapsed() < SHORT * 4,
                 "bounded: {:?}",
