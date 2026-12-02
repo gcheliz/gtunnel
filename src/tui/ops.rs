@@ -961,8 +961,11 @@ mod tests {
             TunnelStatus::Running,
             TunnelKind::External,
         );
+        // above every kernel's pid ceiling, so kill answers ESRCH for whoever
+        // runs the test; pid 1 is init, a real process
+        const NO_SUCH_PID: u32 = i32::MAX as u32;
         known.external = Some(ExternalTunnel {
-            pid: 1,
+            pid: NO_SUCH_PID,
             target: "bastion".to_string(),
             remote_port: 22,
             local_port: Some(5455),
@@ -991,7 +994,11 @@ mod tests {
         );
         let names: Vec<&str> = targets.iter().map(|t| t.tunnel.name.as_str()).collect();
         assert_eq!(names, vec!["pid-1", "api"], "{names:?}");
-        assert_eq!(targets[0].pid, Some(1), "an unmanaged row carries its pid");
+        assert_eq!(
+            targets[0].pid,
+            Some(NO_SUCH_PID),
+            "an unmanaged row carries its pid"
+        );
         assert_eq!(
             targets[1].pid, None,
             "a managed row is read from its service"

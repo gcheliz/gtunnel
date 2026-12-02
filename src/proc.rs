@@ -169,22 +169,41 @@ pub fn output_within_blocking_with_input(
 /// never reaches the group. A plain const: no caller needs to tune it.
 pub const STOP_GRACE: Duration = Duration::from_secs(2);
 
-/// Send `signal` to every member of process group `pgid`. The one
-/// `kill(-pgid, sig)` site, so the guard against a non-positive id (which
-/// would signal every process of the user, or our own group) lives once.
-/// ESRCH is ignored: a group that is gone is the outcome being asked for.
-pub fn signal_group(pgid: i32, signal: libc::c_int) {
-    if pgid <= 0 {
-        return;
-    }
-    // SAFETY: pgid is positive, so -pgid names one group and never "every
-    // process"; the call reads no memory of ours.
-    unsafe { libc::kill(-pgid, signal) };
+/// The `kill(2)` target that names process group `pgid` and nothing wider, or
+/// `None` when no such group can be ours. kill gives 0, negative values and 1 a
+/// meaning wider than "this group": `-0` is our own group, a negative pgid
+/// negates to a plain pid, and `-1` is every process the caller may signal.
+/// Pid 1 is init, which leads no group gtunnel ever started, so group 1 is
+/// never ours. Both `signal_group` and `group_alive` go through here so the
+/// guard lives once.
+fn group_target(pgid: i32) -> Option<libc::pid_t> {
+    (pgid > 1).then_some(-pgid)
 }
 
+/// Send `signal` to every member of process group `pgid`. The one
+/// `kill(-pgid, sig)` site; ids that `group_target` refuses (0, negative, 1)
+/// send nothing, because they would reach our own group or every process the
+/// user may signal. ESRCH is ignored: a group that is gone is the outcome
+/// being asked for.
+pub fn signal_group(pgid: i32, signal: libc::c_int) {
+    let Some(target) = group_target(pgid) else {
+        return;
+    };
+    // SAFETY: target is below -1, so it names exactly one group and never the
+    // -1 broadcast; the call reads no memory of ours.
+    unsafe { libc::kill(target, signal) };
+}
+
+/// Whether process group `pgid` has a member the caller may signal, probed with
+/// signal 0. An id that `group_target` refuses (0, negative, 1) reads as not
+/// alive: it names no group of ours.
 pub fn group_alive(pgid: i32) -> bool {
-    // SAFETY: signal 0 sends nothing; pgid is checked positive by the caller.
-    pgid > 0 && unsafe { libc::kill(-pgid, 0) } == 0
+    let Some(target) = group_target(pgid) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing, and target is below -1, so it names
+    // exactly one group and never the -1 broadcast.
+    unsafe { libc::kill(target, 0) == 0 }
 }
 
 /// Stop the child the way a terminal would: SIGTERM to its whole group, a
@@ -665,8 +684,34 @@ mod tests {
             // from reading as a live group
             assert!(!group_alive(0));
             assert!(!group_alive(-1));
-            // SAFETY: getpgrp takes no arguments and reads nothing of ours
-            assert!(group_alive(unsafe { libc::getpgrp() }));
+            // A group of our own making: the test process's group is no stand-in,
+            // because under `docker run` cargo is pid 1 and leads group 1
+            use std::os::unix::process::CommandExt;
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .expect("spawn sleep");
+            let pgid = child.id() as i32;
+            let alive = group_alive(pgid);
+            // Not through signal_group: cleanup must not depend on the code
+            // under test, or a broken one hangs here for the sleep's 30s
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(alive, "a live group of our own reads as alive");
+        }
+
+        #[test]
+        fn group_one_is_init_and_is_never_signalled_or_reported_alive() {
+            assert_eq!(group_target(1), None);
+            assert_eq!(group_target(0), None);
+            assert_eq!(group_target(-1), None);
+            assert_eq!(group_target(2), Some(-2));
+            // Signal 0 sends nothing, so this only checks that the call is
+            // harmless; the `group_target` assertions above carry the proof
+            // that group 1 never reaches kill
+            signal_group(1, 0);
+            assert!(!group_alive(1), "kill(-1, 0) reads as a live group");
         }
 
         #[tokio::test]

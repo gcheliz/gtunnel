@@ -1405,11 +1405,16 @@ mod tests {
         unsafe { libc::kill(signalable(pid).expect("a real pid"), libc::SIGKILL) };
     }
 
+    // Above every kernel's pid ceiling (Linux 2^22, macOS 99999) yet still a
+    // positive i32, so kill answers ESRCH for whoever runs the tests; pid 1 is
+    // init, a real process, and its group 1 reaches the kill(-1) broadcast.
+    const NO_SUCH_PID: u32 = i32::MAX as u32;
+
     fn record(name: &str) -> EphemeralRecord {
         EphemeralRecord {
             name: name.to_string(),
             account_name: "dev".to_string(),
-            pid: 1,
+            pid: NO_SUCH_PID,
             spec: spec(),
             started_at: 1_700_000_000,
             ttl_secs: None,
@@ -1955,7 +1960,7 @@ mod tests {
         let record = EphemeralRecord {
             name: "gt-ttl".to_string(),
             account_name: "dev".to_string(),
-            pid: 1,
+            pid: NO_SUCH_PID,
             spec: spec(),
             started_at: 1_700_000_000,
             ttl_secs: Some(90),
