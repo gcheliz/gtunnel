@@ -336,6 +336,7 @@ fn holds(cap: Capability, version: &str, client: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::protocol::{JsonRpcError, INTERNAL_ERROR};
     use serde_json::json;
 
     fn session() -> (Session, mpsc::UnboundedReceiver<String>) {
@@ -432,6 +433,55 @@ mod tests {
         // let go of its clone, which is what lets `run` finish
         let ended = tokio::time::timeout(Duration::from_secs(2), out.recv()).await;
         assert_eq!(ended, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn one_watcher_serves_every_subscription_and_none_starts_after_the_close() {
+        let (s, _out) = session();
+        assert_eq!(Arc::strong_count(&s.inner), 1);
+        s.subscribe("gtunnel://tunnels/a/db/health".into(), "{}");
+        // The watcher holds a clone of the session, so it is counted
+        assert_eq!(Arc::strong_count(&s.inner), 2, "the first subscription");
+        s.subscribe("gtunnel://tunnels/b/db/health".into(), "{}");
+        assert_eq!(Arc::strong_count(&s.inner), 2, "a second watcher started");
+
+        let (closed, _out) = session();
+        closed.close();
+        closed.subscribe("gtunnel://tunnels/a/db/health".into(), "{}");
+        assert_eq!(
+            Arc::strong_count(&closed.inner),
+            1,
+            "watching a closed session"
+        );
+    }
+
+    fn watching(uri: &str) -> (Session, mpsc::UnboundedReceiver<String>) {
+        let (s, out) = session();
+        locked(&s.inner.subs)
+            .watching
+            .insert(uri.to_string(), fingerprint("{}"));
+        (s, out)
+    }
+
+    #[test]
+    fn a_resource_that_is_gone_is_told_once_and_a_failed_read_is_not_news() {
+        let uri = "gtunnel://tunnels/demo/db/health";
+        let (s, mut out) = watching(uri);
+        s.observe(uri, Err(JsonRpcError::new(INTERNAL_ERROR, "mid-write")));
+        assert!(out.try_recv().is_err(), "a failed read says nothing");
+        assert!(locked(&s.inner.subs).watching.contains_key(uri));
+
+        s.observe(
+            uri,
+            Err(JsonRpcError::new(INVALID_PARAMS, "no such tunnel")),
+        );
+        let sent: serde_json::Value = serde_json::from_str(&out.try_recv().unwrap()).unwrap();
+        assert_eq!(sent["method"], "notifications/resources/updated");
+        assert_eq!(sent["params"]["uri"], uri);
+        assert!(
+            !locked(&s.inner.subs).watching.contains_key(uri),
+            "still watching"
+        );
     }
 
     #[test]
