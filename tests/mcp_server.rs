@@ -521,15 +521,22 @@ fn a_tool_call_with_missing_or_mistyped_arguments_is_invalid_params() {
         let (stdout, stderr, success) = h.run_mcp_pipe(&format!("{req}\n"));
         assert!(success, "{tool} {arguments}: stderr: {stderr}");
 
-        let line = stdout.lines().next().expect("response line");
-        let resp: serde_json::Value = serde_json::from_str(line).expect("valid json response");
+        let line = stdout
+            .lines()
+            .next()
+            .unwrap_or_else(|| panic!("{tool} {arguments}: no response line"));
+        let resp: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("{tool} {arguments}: invalid json response: {e}: {line}"));
         if let Some(id) = id {
             assert_eq!(resp["id"], id, "{tool} {arguments}: {line}");
             assert!(resp["error"].is_object(), "{tool} {arguments}: {line}");
         }
         assert_eq!(resp["error"]["code"], -32602, "{tool} {arguments}: {line}"); // INVALID_PARAMS
         assert!(
-            resp["error"]["message"].as_str().unwrap().contains(message),
+            resp["error"]["message"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{tool} {arguments}: no error message: {line}"))
+                .contains(message),
             "{tool} {arguments}: {line}"
         );
     }
@@ -646,8 +653,12 @@ fn a_malformed_or_unknown_request_gets_its_json_rpc_error_code() {
         let (stdout, stderr, success) = h.run_mcp_pipe(&format!("{input}\n"));
         assert!(success, "{label}: stderr: {stderr}");
 
-        let line = stdout.lines().next().expect("response line");
-        let resp: serde_json::Value = serde_json::from_str(line).expect("valid json response");
+        let line = stdout
+            .lines()
+            .next()
+            .unwrap_or_else(|| panic!("{label}: no response line"));
+        let resp: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("{label}: invalid json response: {e}: {line}"));
         if let Some(id) = id {
             assert_eq!(resp["id"], id, "{label}: {line}");
         }
@@ -1421,7 +1432,7 @@ fn expose_of_a_target_that_is_not_a_local_service_is_refused_and_changes_nothing
         assert!(
             frames[0]["error"]["message"]
                 .as_str()
-                .unwrap()
+                .unwrap_or_else(|| panic!("{target}: no error message: {stdout}"))
                 .contains(message),
             "{target}: {stdout}"
         );

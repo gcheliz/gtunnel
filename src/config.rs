@@ -1556,7 +1556,8 @@ mod tests {
             ("gcp", DEFAULT_GCP),
         ] {
             with_temp_dir(|| {
-                update_or_init_config(|c| c.add_account(account("dev"))).expect("init");
+                update_or_init_config(|c| c.add_account(account("dev")))
+                    .unwrap_or_else(|e| panic!("{section}: init: {e:#}"));
                 let text = config_text();
                 assert!(text.contains(expected), "{section}: {text}");
             });
@@ -1586,15 +1587,21 @@ mod tests {
             ),
         ] {
             with_temp_dir(|| {
-                std::fs::write(config_path().expect("path"), file_text).expect("write");
-                update_or_init_config(|c| c.add_account(account("dev"))).expect("init");
+                std::fs::write(
+                    config_path().unwrap_or_else(|e| panic!("{section}: path: {e:#}")),
+                    file_text,
+                )
+                .unwrap_or_else(|e| panic!("{section}: write: {e}"));
+                update_or_init_config(|c| c.add_account(account("dev")))
+                    .unwrap_or_else(|e| panic!("{section}: init: {e:#}"));
                 let text = config_text();
                 assert!(text.contains(kept), "{section}: {text}");
                 for part in filled {
                     assert!(text.contains(part), "{section}: {text}");
                 }
                 let first = text;
-                update_or_init_config(|_| Ok(())).expect("again");
+                update_or_init_config(|_| Ok(()))
+                    .unwrap_or_else(|e| panic!("{section}: again: {e:#}"));
                 assert_eq!(
                     config_text(),
                     first,
@@ -1613,8 +1620,12 @@ mod tests {
             ("[gcp]\npoll_interval = \"0s\"\n", "gcp.poll_interval"),
         ] {
             with_temp_dir(|| {
-                std::fs::write(config_path().expect("path"), file_text).expect("write");
-                let err = load_config().expect_err("a zero value is refused");
+                std::fs::write(
+                    config_path().unwrap_or_else(|e| panic!("{key}: path: {e:#}")),
+                    file_text,
+                )
+                .unwrap_or_else(|e| panic!("{key}: write: {e}"));
+                let err = load_config().expect_err(&format!("{key}: {file_text:?} is refused"));
                 assert!(format!("{err:#}").contains(key), "{key}: {err:#}");
                 assert_eq!(crate::error::kind_of(&err).exit_code(), 2, "{key}");
             });

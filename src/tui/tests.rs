@@ -459,7 +459,10 @@ fn a_start_or_stop_that_would_change_nothing_is_a_noop_that_says_why() {
             None,
             "{key_pressed}"
         );
-        let status = app.status.clone().expect("status message");
+        let status = app
+            .status
+            .clone()
+            .unwrap_or_else(|| panic!("{key_pressed}: no status message"));
         assert!(status.contains(says), "{key_pressed}: {status}");
     }
 }
@@ -889,7 +892,10 @@ fn a_name_the_dialog_cannot_take_is_refused_in_place_with_a_reason() {
             "{typed}: advanced past the refusal"
         );
         assert_eq!(app.input, typed, "{typed}: the typed text was discarded");
-        let error = app.draft_error.as_deref().expect("no message");
+        let error = app
+            .draft_error
+            .as_deref()
+            .unwrap_or_else(|| panic!("{typed}: no message"));
         assert!(
             error.contains(reason),
             "{typed}: does not give the reason: {error}"
