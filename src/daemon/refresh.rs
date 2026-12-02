@@ -299,7 +299,6 @@ fn shape(text: &str) -> Vec<String> {
     let text = without_shell_values(text);
     let mut out = Vec::new();
     let mut prev = String::new();
-    let mut skip_value = false;
     let mut after_array = false;
     for raw in text.split_whitespace() {
         // A plist wraps each value in an element; the bare text is what counts
@@ -307,17 +306,6 @@ fn shape(text: &str) -> Vec<String> {
             .strip_prefix("<string>")
             .and_then(|r| r.strip_suffix("</string>"))
             .unwrap_or(raw);
-        if skip_value {
-            skip_value = false;
-            continue;
-        }
-        if t.starts_with("<key>GTUNNEL_") {
-            skip_value = true;
-            continue;
-        }
-        if t.starts_with("Environment=GTUNNEL_") {
-            continue;
-        }
         let tok = if prev == "--log-level" || prev == "<key>StartInterval</key>" {
             "*".to_string()
         } else if t.starts_with("OnBootSec=") || t.starts_with("OnUnitActiveSec=") {
@@ -346,11 +334,12 @@ fn shape(text: &str) -> Vec<String> {
 }
 
 /// The text with the values the invoking shell decides taken out: every
-/// forwarded variable's entry (key and value), the `PATH` entry, and the
-/// gcloud token. Their values differ per shell, so a difference must not
-/// count (see [`shape`]), and a value may hold a space (a gcloud home or
-/// install under `Application Support`), which the whitespace split would
-/// turn into stray tokens, so this works a line at a time first.
+/// forwarded variable's entry (key and value), every `GTUNNEL_*` entry, the
+/// `PATH` entry, and the gcloud token. Their values differ per shell, so a
+/// difference must not count (see [`shape`]), and a value may hold a space (a
+/// gcloud home or install, or the config directory, under `Application
+/// Support`), which the whitespace split would turn into stray tokens, so this
+/// works a line at a time first.
 ///
 /// Only the first `--` introduces gcloud: its own argv may hold another for
 /// ssh options, and those still count.
@@ -363,7 +352,9 @@ fn without_shell_values(text: &str) -> String {
         let plist_key = t
             .strip_prefix("<key>")
             .and_then(|r| r.strip_suffix("</key>"));
-        if plist_key.is_some_and(|k| k == "PATH" || super::FORWARDED_ENV_VARS.contains(&k)) {
+        if plist_key.is_some_and(|k| {
+            k == "PATH" || k.starts_with("GTUNNEL_") || super::FORWARDED_ENV_VARS.contains(&k)
+        }) {
             lines.next();
             continue;
         }
@@ -371,7 +362,8 @@ fn without_shell_values(text: &str) -> String {
             .strip_prefix("Environment=")
             .map(|r| r.trim_start_matches('"'));
         if unit.is_some_and(|r| {
-            r.strip_prefix("PATH").is_some_and(|x| x.starts_with('='))
+            r.starts_with("GTUNNEL_")
+                || r.strip_prefix("PATH").is_some_and(|x| x.starts_with('='))
                 || super::FORWARDED_ENV_VARS
                     .iter()
                     .any(|n| r.strip_prefix(n).is_some_and(|x| x.starts_with('=')))
@@ -1439,6 +1431,29 @@ mod tests {
             &unit(&BASE, &[("PATH", "/bin")]),
             |_| true
         ));
+    }
+
+    #[test]
+    fn a_config_directory_with_a_space_alone_never_makes_a_definition_stale() {
+        let dir = "/Users/you/Library/Application Support/gtunnel";
+        let with = [("PATH", "/bin"), ("GTUNNEL_CONFIG_DIR", dir)];
+        let without = [("PATH", "/bin")];
+        assert!(!is_stale(
+            &unit(&BASE, &with),
+            &unit(&BASE, &without),
+            |_| true
+        ));
+        let mut spec = Fake::default().spec_for(&tunnel("k8s")).unwrap();
+        spec.args = BASE.iter().map(|a| a.to_string()).collect();
+        spec.env = without
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let plain = super::super::launchd::render_plist(&spec);
+        spec.env
+            .push(("GTUNNEL_CONFIG_DIR".to_string(), dir.to_string()));
+        let carried = super::super::launchd::render_plist(&spec);
+        assert!(!is_stale(&carried, &plain, |_| true), "{carried}");
     }
 
     #[test]

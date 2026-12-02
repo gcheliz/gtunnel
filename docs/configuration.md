@@ -573,7 +573,8 @@ The values are stored in clear text in the service file, under `~/Library/Launch
 `com.gtunnel.<account>.<name>`, so give a throwaway configuration an account name of its own,
 or `install` restarts the live job that shares the label. The definition it writes also
 carries the directory, so a live job overwritten from a throwaway configuration reads the
-throwaway files until `gtunnel restart <name>` rewrites it from the default shell.
+throwaway files until a command run without `GTUNNEL_CONFIG_DIR` rewrites it: the next
+automatic reinstall, or `gtunnel restart <name>`.
 
 The older spellings exist for tests: the integration tests set `GTUNNEL_NO_NOTIFY`, so
 `cargo test` never posts a banner, and `GTUNNEL_NO_DISCOVERY`, so a tunnel running on the host
