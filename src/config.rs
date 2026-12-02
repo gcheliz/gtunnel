@@ -371,6 +371,10 @@ pub struct RestartConfig {
     /// back when off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub takeover_failed: bool,
+    /// End an outage wait early when the network changes and IAP answers.
+    /// On unless turned off, and not written back while on.
+    #[serde(skip_serializing_if = "is_true")]
+    pub network_change: bool,
     /// Restart a direct tunnel whose last run was listening without gcloud's
     /// connection check. On unless turned off, and not written back while on.
     #[serde(skip_serializing_if = "is_true")]
@@ -386,6 +390,7 @@ impl Default for RestartConfig {
             base_backoff: "10s".to_string(),
             max_backoff: "5m".to_string(),
             takeover_failed: false,
+            network_change: true,
             skip_connection_check: true,
         }
     }

@@ -40,9 +40,42 @@ impl Supervisor {
         sup
     }
 
+    // A supervisor whose gcloud fails the way an offline one does, started as
+    // `gtunnel start` would (the asked marker excuses it from the start
+    // spread)
+    fn start_offline(jitter: &str, env: &[(&str, &str)]) -> Self {
+        Self::start_offline_with(jitter, env, |_| {})
+    }
+
+    fn start_offline_with(
+        jitter: &str,
+        env: &[(&str, &str)],
+        prepare: impl FnOnce(&std::path::Path),
+    ) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        initialized(dir.path());
+        fs::write(dir.path().join("run/t.asked"), "").unwrap();
+        prepare(dir.path());
+        let path = dir.path().to_path_buf();
+        let mut sup = Self::spawn(
+            &path,
+            "echo 'Could not resolve host: tunnel.cloudproxy.app' >&2; exit 1",
+            &[
+                "--crash-marker",
+                "{dir}/run/crash",
+                "--ready-file",
+                "{dir}/run/t.ready",
+            ],
+            jitter,
+            env,
+            &[],
+        );
+        sup._dir = Some(dir);
+        sup
+    }
+
     // The child gets the words a direct tunnel's gcloud would, so `$@` in the
-    // script is the argv the supervisor chose. The supervisor's stderr is kept
-    // in {dir}/supervisor.err.
+    // script is the argv the supervisor chose.
     fn start_listener_in(dir: &std::path::Path, script: &str, extra: &[&str]) -> Self {
         Self::start_listener_env(dir, script, extra, &[])
     }
@@ -65,13 +98,10 @@ impl Supervisor {
         words: &[&str],
     ) -> Self {
         let path = path.to_path_buf();
-        let stderr = if words.is_empty() {
-            Stdio::null()
-        } else {
-            fs::File::create(path.join("supervisor.err"))
-                .expect("stderr file")
-                .into()
-        };
+        // Every supervisor's stderr is kept in {dir}/supervisor.err
+        let stderr: Stdio = fs::File::create(path.join("supervisor.err"))
+            .expect("stderr file")
+            .into();
         let child = Command::new(env!("CARGO_BIN_EXE_gtunnel"))
             .arg("__supervise")
             .args(
@@ -105,6 +135,11 @@ impl Supervisor {
             dir: path,
             _dir: None,
         }
+    }
+
+    /// What the supervisor logged; complete once it has exited
+    fn stderr(&self) -> String {
+        fs::read_to_string(self.dir.join("supervisor.err")).unwrap_or_default()
     }
 
     fn term(&self) {
@@ -289,6 +324,146 @@ fn a_session_iap_would_not_resume_is_left_to_gcloud_unless_asked() {
     );
     sup.term();
     assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
+}
+
+/// A config directory that `gtunnel init` would have made. Without a
+/// `config.toml` the supervisor takes the default budget and every
+/// `GTUNNEL_RESTART_*` override is ignored.
+fn initialized(dir: &std::path::Path) {
+    fs::create_dir_all(dir.join("run")).unwrap();
+    fs::create_dir_all(dir.join("config")).unwrap();
+    fs::write(dir.join("config/config.toml"), "config_version = 2\n").unwrap();
+}
+
+/// Something that answers where IAP would, so the gate passes without the
+/// network. Held for the test; the gate only needs the connect to succeed.
+fn fake_iap() -> (std::net::TcpListener, String) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    (listener, addr)
+}
+
+const CHANGED: &str = "the network changed and IAP is reachable: retrying now";
+
+// The base backoff is 30 s, so a wait that ends early is far from one that
+// ran its course even on a slow runner
+const BASE_30S: (&str, &str) = ("GTUNNEL_RESTART_BASE_BACKOFF", "30s");
+
+#[test]
+fn a_network_change_ends_the_outage_wait_early() {
+    let (_iap, addr) = fake_iap();
+    let began = Instant::now();
+    // Pinned to the top of the draw: the network wait is its full 30 s, and
+    // the spread after the change its full 5 s
+    let mut sup = Supervisor::start_offline(
+        "1",
+        &[
+            ("GTUNNEL_TEST_IAP_ENDPOINT", &addr),
+            ("GTUNNEL_TEST_NETWORK_CHANGE_MS", "200"),
+            BASE_30S,
+        ],
+    );
+    assert!(
+        poll(BOUND, || sup.child.try_wait().unwrap().is_some()),
+        "the supervisor never ended its wait"
+    );
+    let took = began.elapsed();
+    // 0.2 s to the change, 2 s to settle, 5 s of spread: far before the 30 s
+    assert!(took >= Duration::from_millis(6_900), "too soon: {took:?}");
+    assert!(
+        took < Duration::from_secs(20),
+        "the full wait ran: {took:?}"
+    );
+    assert_eq!(sup.child.wait().unwrap().code(), Some(1));
+    assert!(sup.stderr().contains(CHANGED));
+    // Counted as it always was, and never a failure of the tunnel
+    assert_eq!(
+        fs::read_to_string(sup.dir.join("run/crash.netfails")).unwrap(),
+        "1\n"
+    );
+    assert!(!sup.dir.join("run/crash").exists());
+    // The next wait must not end early again unless this run lives
+    assert!(sup.dir.join("run/crash.netearly").exists());
+}
+
+/// What the supervisor that follows an early end gets: the same outage, the
+/// change hook armed, and the marker the early end left
+fn after_an_early_end(env: &[(&str, &str)]) -> (Supervisor, Instant) {
+    let began = Instant::now();
+    let sup = Supervisor::start_offline_with("1", env, |dir| {
+        fs::write(dir.join("run/crash.netearly"), "").unwrap();
+    });
+    (sup, began)
+}
+
+#[test]
+fn a_wait_after_an_early_end_runs_in_full() {
+    // A captive portal passes the gate, and a noisy routing socket would
+    // otherwise end every wait early: the backoff would never grow
+    let (_iap, addr) = fake_iap();
+    let (mut sup, began) = after_an_early_end(&[
+        ("GTUNNEL_TEST_IAP_ENDPOINT", &addr),
+        ("GTUNNEL_TEST_NETWORK_CHANGE_MS", "200"),
+        ("GTUNNEL_RESTART_BASE_BACKOFF", "9s"),
+    ]);
+    assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
+    assert!(
+        began.elapsed() >= Duration::from_secs(9),
+        "{:?}",
+        began.elapsed()
+    );
+    let err = sup.stderr();
+    assert!(!err.contains("network changed"), "{err}");
+    assert!(
+        err.contains("the last early retry did not hold: waiting the full time"),
+        "a person who changes the network again must be told why it did not help\n{err}"
+    );
+    // Used up: the wait after this one may end early again
+    assert!(!sup.dir.join("run/crash.netearly").exists());
+}
+
+#[test]
+fn the_switch_off_keeps_the_full_wait() {
+    let (_iap, addr) = fake_iap();
+    let began = Instant::now();
+    // A 9 s wait, so an early end (at about 7.2 s) would show in the time too
+    let mut sup = Supervisor::start_offline(
+        "1",
+        &[
+            ("GTUNNEL_TEST_IAP_ENDPOINT", &addr),
+            ("GTUNNEL_TEST_NETWORK_CHANGE_MS", "200"),
+            ("GTUNNEL_RESTART_BASE_BACKOFF", "9s"),
+            ("GTUNNEL_RESTART_NETWORK_CHANGE", "off"),
+        ],
+    );
+    assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
+    assert!(
+        began.elapsed() >= Duration::from_secs(9),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(!sup.stderr().contains("network changed"));
+}
+
+#[test]
+fn a_run_that_lived_forgets_an_early_end_whatever_ended_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    initialized(dir.path());
+    fs::write(dir.path().join("run/crash.netearly"), "").unwrap();
+    // Lives past a 1 s min_uptime, then fails for a reason that is not the network
+    let mut sup = Supervisor::spawn(
+        dir.path(),
+        "sleep 2; exit 3",
+        &["--crash-marker", "{dir}/run/crash"],
+        "0",
+        &[("GTUNNEL_RESTART_MIN_UPTIME", "1s")],
+        &[],
+    );
+    assert!(poll(BOUND, || sup.child.try_wait().unwrap().is_some()));
+    assert!(
+        !sup.dir.join("run/crash.netearly").exists(),
+        "a later outage would read the early end as one that did not hold"
+    );
 }
 
 // What `access_argv` gives gcloud for a direct tunnel, minus the program

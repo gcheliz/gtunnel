@@ -360,6 +360,12 @@ pub async fn supervise(
         let _ = writeln!(std::io::stderr(), "gcloud exited 0 on its own, restarting");
         code = 1;
     }
+    // A run that lived proved the last early end held, whatever ended it
+    if let Some(spend) = &spend
+        && ran_for() >= spend.budget.min_uptime
+    {
+        let _ = std::fs::remove_file(crate::daemon::net_early_beside(&spend.marker));
+    }
     let outage = is_outage_exit(
         status.success(),
         asked_to_stop,
@@ -383,10 +389,58 @@ pub async fn supervise(
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = crate::fsutil::write_atomic(&file, &format!("{fails}\n"));
-        tokio::select! {
-            _ = tokio::time::sleep(after) => {}
-            _ = stops.next() => forget_listened(),
+        // An early end that the run after it did not survive was a false
+        // dawn (a captive portal passes the gate, and a noisy routing socket
+        // would end every wait): the wait after it runs in full, so the
+        // backoff still grows. A run that lived `min_uptime` forgets it.
+        let early = crate::daemon::net_early_beside(&spend.marker);
+        let false_dawn = std::fs::remove_file(&early).is_ok();
+        let watch = crate::settings::current().restart_network_change;
+        if watch && false_dawn {
+            let _ = writeln!(
+                std::io::stderr(),
+                "the last early retry did not hold: waiting the full time"
+            );
         }
+        // Watched only for this wait, so a healthy tunnel holds no routing socket
+        let mut changes = (watch && !false_dawn)
+            .then(|| {
+                crate::netwatch::route_events()
+                    .inspect_err(|e| {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "cannot watch for network changes ({e}): waiting the full time"
+                        );
+                    })
+                    .ok()
+            })
+            .flatten();
+        let waited = crate::netwatch::outage_wait(
+            after,
+            changes.as_mut(),
+            || crate::probe::network_reachable(crate::probe::GATE_TIMEOUT),
+            crate::daemon::backoff::draw(),
+            || {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "the network changed but IAP is not reachable yet: still waiting"
+                );
+            },
+        );
+        tokio::select! {
+            // A stop ready in the same poll as the end of the wait wins: it is
+            // the user's, and it must not leave an early-retry mark behind
+            biased;
+            _ = stops.next() => forget_listened(),
+            end = waited => if end == crate::netwatch::WaitEnd::NetworkBack {
+                let _ = crate::fsutil::write_atomic(&early, "");
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "the network changed and IAP is reachable: retrying now"
+                );
+            },
+        }
+        drop(changes);
         // The outage is the cause, so a busy streak would only be a second
         // clock running on the same fault: it starts over when the network is back
         let _ = std::fs::remove_file(crate::daemon::busy_beside(&spend.marker));

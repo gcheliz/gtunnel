@@ -292,6 +292,12 @@ pub async fn probe_access_port(
 /// that cannot reach it cannot run any tunnel.
 pub const IAP_ENDPOINT: &str = "tunnel.cloudproxy.app:443";
 
+/// How long the network gate waits for IAP before calling the network down.
+/// Short, because a watchdog pass runs every thirty seconds and an offline
+/// machine would otherwise spend the whole interval waiting on it; the
+/// supervisor's outage wait asks the same gate with the same bound.
+pub const GATE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Whether this machine can reach IAP at all, asked once per watchdog pass
 /// before any tunnel is judged.
 ///
