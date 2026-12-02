@@ -501,6 +501,94 @@ mod tests {
         assert!(drain.await.unwrap().is_ok());
     }
 
+    /// A writer that fails every write with `kind`.
+    struct Failing(std::io::ErrorKind);
+
+    impl tokio::io::AsyncWrite for Failing {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(self.0.into()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_fails_for_any_other_reason_than_a_gone_client_is_an_error() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        tx.send("line".into()).unwrap();
+        drop(tx);
+        let mut denied = Failing(std::io::ErrorKind::PermissionDenied);
+        let err = drain_to(&mut denied, &mut rx).await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    fn request(
+        method: &str,
+        id: Option<serde_json::Value>,
+        params: Option<serde_json::Value>,
+    ) -> JsonRpcRequest {
+        JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id,
+            method: method.to_string(),
+            params,
+        }
+    }
+
+    fn session() -> Session {
+        Session::new(mpsc::unbounded_channel().0)
+    }
+
+    #[tokio::test]
+    async fn a_notification_is_never_answered_even_when_it_carries_an_id() {
+        for id in [None, Some(serde_json::json!(7))] {
+            let req = request("notifications/cancelled", id.clone(), None);
+            assert!(dispatch(&session(), req, id).await.is_none());
+        }
+        // Only a method under `notifications/` goes unanswered
+        let req = request("nope", Some(serde_json::json!(1)), None);
+        let reply = dispatch(&session(), req, Some(serde_json::json!(1))).await;
+        assert_eq!(reply.unwrap().error.unwrap().code, METHOD_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_call_or_a_read_with_params_that_are_not_an_object_is_refused_as_such() {
+        for method in ["tools/call", "resources/read"] {
+            for params in [
+                serde_json::json!([]),
+                serde_json::json!("x"),
+                serde_json::json!(3),
+            ] {
+                let id = Some(serde_json::json!(1));
+                let req = request(method, id.clone(), Some(params.clone()));
+                let error = dispatch(&session(), req, id).await.unwrap().error.unwrap();
+                assert_eq!(error.code, INVALID_PARAMS, "{method} {params}");
+                assert_eq!(
+                    error.message, "Missing or invalid 'params' object",
+                    "{method} {params}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn two_hundred_nested_arrays_are_a_parse_error_not_a_crash() {
         let line = "[".repeat(200) + &"]".repeat(200);
