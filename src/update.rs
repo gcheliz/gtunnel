@@ -1196,6 +1196,122 @@ mod tests {
 end
 "#;
 
+    fn url_of(version: &str) -> String {
+        format!(r#"url "https://x/releases/download/v{version}/a.tar.gz""#)
+    }
+
+    // Three numbers or nothing: a shorter or longer run, or an empty part,
+    // would name a release that does not exist
+    #[test]
+    fn a_tap_version_is_three_whole_numbers() {
+        assert_eq!(
+            parse_formula_version(&url_of("10.20.30")).as_deref(),
+            Some("10.20.30")
+        );
+        for bad in ["1.2", "1.2.3.4", "1..3", ".2.3", "1.2.", "1"] {
+            assert_eq!(parse_formula_version(&url_of(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_user_agent_names_this_version() {
+        assert_eq!(
+            user_agent(),
+            format!("gtunnel/{}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    // Newer than the last success: the same instant is not a failure since
+    #[test]
+    fn a_failure_is_only_one_when_it_is_newer_than_the_last_success() {
+        let at = |checked_at, failed_at| UpdateCache {
+            latest_version: "1.0.0".into(),
+            checked_at,
+            failed_at,
+            tap_version: None,
+        };
+        assert!(check_failed(&at(100, Some(101))));
+        assert!(!check_failed(&at(100, Some(100))));
+        assert!(!check_failed(&at(100, Some(99))));
+        assert!(!check_failed(&at(100, None)));
+    }
+
+    #[test]
+    fn a_cache_is_written_beside_the_config_and_read_back() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        assert!(read_cache().is_none(), "nothing written yet");
+        assert!(!last_check_failed());
+        write_cache(&UpdateCache {
+            latest_version: "9.9.9".into(),
+            checked_at: 50,
+            failed_at: None,
+            tap_version: Some("9.9.8".into()),
+        })
+        .unwrap();
+        assert_eq!(cache_path().unwrap(), dir.path().join("update-check.json"));
+        let read = read_cache().expect("the cache");
+        assert_eq!(read.latest_version, "9.9.9");
+        assert_eq!(read.checked_at, 50);
+        assert_eq!(read.tap_version.as_deref(), Some("9.9.8"));
+        assert!(!last_check_failed());
+
+        // A failure keeps what the last success learned and adds when it failed
+        record_failure(60);
+        let read = read_cache().expect("the cache");
+        assert_eq!(read.latest_version, "9.9.9");
+        assert_eq!(read.checked_at, 50);
+        assert_eq!(read.failed_at, Some(60));
+        assert_eq!(read.tap_version.as_deref(), Some("9.9.8"));
+        assert!(last_check_failed());
+    }
+
+    #[test]
+    fn a_failure_with_no_cache_yet_writes_one_that_knows_no_release() {
+        let _dir = crate::config::testing::TempConfigDir::new();
+        record_failure(70);
+        let read = read_cache().expect("the cache");
+        assert_eq!(read.latest_version, "");
+        assert_eq!(read.checked_at, 0);
+        assert_eq!(read.failed_at, Some(70));
+        assert!(read.tap_version.is_none());
+    }
+
+    #[test]
+    fn a_cache_is_not_brought_back_after_the_config_is_gone() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let gone = dir.path().join("gone");
+        // SAFETY: TempConfigDir holds the config-dir lock for this test.
+        unsafe { std::env::set_var("GTUNNEL_CONFIG_DIR", &gone) };
+        assert!(write_cache(&UpdateCache {
+            latest_version: "1.0.0".into(),
+            checked_at: 1,
+            failed_at: None,
+            tap_version: None,
+        })
+        .is_err());
+        assert!(!gone.exists());
+    }
+
+    // Candidates are absolute paths, the ones brew rewrites among them
+    #[test]
+    fn the_stable_paths_a_install_may_be_reached_by_are_absolute_and_include_brews() {
+        let found = stable_candidates();
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|p| p.is_absolute()), "{found:?}");
+        for expected in [
+            "/opt/homebrew/opt/gtunnel/bin/gtunnel",
+            "/usr/local/opt/gtunnel/bin/gtunnel",
+            "/home/linuxbrew/.linuxbrew/opt/gtunnel/bin/gtunnel",
+            "/opt/homebrew/bin/gtunnel",
+            "/usr/local/bin/gtunnel",
+        ] {
+            assert!(
+                found.contains(&PathBuf::from(expected)),
+                "{expected} missing from {found:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_tap_version_is_read_from_the_formula_url() {
         assert_eq!(parse_formula_version(FORMULA).as_deref(), Some("0.3.12"));
