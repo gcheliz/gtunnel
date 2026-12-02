@@ -1545,124 +1545,91 @@ mod tests {
 
     const DEFAULT_WATCH: &str =
         "[watch]\nprobe_timeout = \"3s\"\ndegraded_after = 2\ninterval = \"30s\"\n";
-
-    #[test]
-    fn init_on_a_fresh_dir_writes_the_watch_section_at_its_defaults() {
-        with_temp_dir(|| {
-            update_or_init_config(|c| c.add_account(account("dev"))).expect("init");
-            let text = config_text();
-            assert!(text.contains(DEFAULT_WATCH), "{text}");
-        });
-    }
-
-    #[test]
-    fn init_keeps_a_watch_value_already_in_the_file_and_fills_the_rest() {
-        with_temp_dir(|| {
-            std::fs::write(
-                config_path().expect("path"),
-                "selected_account = \"dev\"\n\n[watch]\ninterval = \"45s\"\n",
-            )
-            .expect("write");
-            update_or_init_config(|c| c.add_account(account("dev"))).expect("init");
-            let text = config_text();
-            assert!(text.contains("interval = \"45s\""), "{text}");
-            assert!(text.contains("probe_timeout = \"3s\""), "{text}");
-            assert!(text.contains("degraded_after = 2"), "{text}");
-            let first = text;
-            update_or_init_config(|_| Ok(())).expect("again");
-            assert_eq!(config_text(), first, "a second init changes nothing");
-        });
-    }
-
-    #[test]
-    fn load_config_refuses_a_bad_watch_key_with_exit_2_naming_it() {
-        with_temp_dir(|| {
-            std::fs::write(
-                config_path().expect("path"),
-                "[watch]\ndegraded_after = 0\n",
-            )
-            .expect("write");
-            let err = load_config().expect_err("zero is not a threshold");
-            assert!(
-                format!("{err:#}").contains("watch.degraded_after"),
-                "{err:#}"
-            );
-            assert_eq!(crate::error::kind_of(&err).exit_code(), 2);
-        });
-    }
-
     const DEFAULT_LOGS: &str = "[logs]\nmax_size = \"8MiB\"\nkeep_size = \"2MiB\"\nlines_per_minute = 60\nauth_exit_window = \"30s\"\n";
-
-    #[test]
-    fn init_on_a_fresh_dir_writes_the_logs_section_at_its_defaults() {
-        with_temp_dir(|| {
-            update_or_init_config(|c| c.add_account(account("dev"))).expect("init");
-            let text = config_text();
-            assert!(text.contains(DEFAULT_LOGS), "{text}");
-        });
-    }
-
-    #[test]
-    fn init_keeps_a_logs_value_already_in_the_file_and_fills_the_rest() {
-        with_temp_dir(|| {
-            std::fs::write(
-                config_path().expect("path"),
-                "selected_account = \"dev\"\n\n[logs]\nmax_size = \"16MiB\"\n",
-            )
-            .expect("write");
-            update_or_init_config(|c| c.add_account(account("dev"))).expect("init");
-            let text = config_text();
-            assert!(text.contains("max_size = \"16MiB\""), "{text}");
-            assert!(text.contains("keep_size = \"2MiB\""), "{text}");
-            assert!(text.contains("lines_per_minute = 60"), "{text}");
-            let first = text;
-            update_or_init_config(|_| Ok(())).expect("again");
-            assert_eq!(config_text(), first, "a second init changes nothing");
-        });
-    }
-
     const DEFAULT_GCP: &str = "[gcp]\ntoken_ttl = \"45m\"\noperation_timeout = \"10m\"\nhttp_timeout = \"30s\"\npoll_interval = \"2s\"\nlock_deadline = \"5s\"\nfingerprint_attempts = 5\n";
 
     #[test]
-    fn init_on_a_fresh_dir_writes_the_gcp_section_at_its_defaults() {
-        with_temp_dir(|| {
-            update_or_init_config(|c| c.add_account(account("dev"))).expect("init");
-            let text = config_text();
-            assert!(text.contains(DEFAULT_GCP), "{text}");
-        });
+    fn init_on_a_fresh_dir_writes_each_section_at_its_defaults() {
+        for (section, expected) in [
+            ("watch", DEFAULT_WATCH),
+            ("logs", DEFAULT_LOGS),
+            ("gcp", DEFAULT_GCP),
+        ] {
+            with_temp_dir(|| {
+                update_or_init_config(|c| c.add_account(account("dev")))
+                    .unwrap_or_else(|e| panic!("{section}: init: {e:#}"));
+                let text = config_text();
+                assert!(text.contains(expected), "{section}: {text}");
+            });
+        }
     }
 
     #[test]
-    fn init_keeps_a_gcp_value_already_in_the_file_and_fills_the_rest() {
-        with_temp_dir(|| {
-            std::fs::write(
-                config_path().expect("path"),
+    fn init_keeps_a_section_value_already_in_the_file_fills_the_rest_and_is_idempotent() {
+        for (section, file_text, kept, filled) in [
+            (
+                "watch",
+                "selected_account = \"dev\"\n\n[watch]\ninterval = \"45s\"\n",
+                "interval = \"45s\"",
+                ["probe_timeout = \"3s\"", "degraded_after = 2"],
+            ),
+            (
+                "logs",
+                "selected_account = \"dev\"\n\n[logs]\nmax_size = \"16MiB\"\n",
+                "max_size = \"16MiB\"",
+                ["keep_size = \"2MiB\"", "lines_per_minute = 60"],
+            ),
+            (
+                "gcp",
                 "selected_account = \"dev\"\n\n[gcp]\nhttp_timeout = \"1m\"\n",
-            )
-            .expect("write");
-            update_or_init_config(|c| c.add_account(account("dev"))).expect("init");
-            let text = config_text();
-            assert!(text.contains("http_timeout = \"1m\""), "{text}");
-            assert!(text.contains("token_ttl = \"45m\""), "{text}");
-            assert!(text.contains("fingerprint_attempts = 5"), "{text}");
-            let first = text;
-            update_or_init_config(|_| Ok(())).expect("again");
-            assert_eq!(config_text(), first, "a second init changes nothing");
-        });
+                "http_timeout = \"1m\"",
+                ["token_ttl = \"45m\"", "fingerprint_attempts = 5"],
+            ),
+        ] {
+            with_temp_dir(|| {
+                std::fs::write(
+                    config_path().unwrap_or_else(|e| panic!("{section}: path: {e:#}")),
+                    file_text,
+                )
+                .unwrap_or_else(|e| panic!("{section}: write: {e}"));
+                update_or_init_config(|c| c.add_account(account("dev")))
+                    .unwrap_or_else(|e| panic!("{section}: init: {e:#}"));
+                let text = config_text();
+                assert!(text.contains(kept), "{section}: {text}");
+                for part in filled {
+                    assert!(text.contains(part), "{section}: {text}");
+                }
+                let first = text;
+                update_or_init_config(|_| Ok(()))
+                    .unwrap_or_else(|e| panic!("{section}: again: {e:#}"));
+                assert_eq!(
+                    config_text(),
+                    first,
+                    "{section}: a second init changes nothing"
+                );
+            });
+        }
     }
 
     #[test]
-    fn load_config_refuses_a_zero_gcp_timeout_with_exit_2_naming_the_key() {
-        with_temp_dir(|| {
-            std::fs::write(
-                config_path().expect("path"),
-                "[gcp]\npoll_interval = \"0s\"\n",
-            )
-            .expect("write");
-            let err = load_config().expect_err("zero interval");
-            assert!(format!("{err:#}").contains("gcp.poll_interval"));
-            assert_eq!(crate::error::kind_of(&err).exit_code(), 2);
-        });
+    fn load_config_refuses_a_bad_section_key_with_exit_2_naming_it() {
+        for (file_text, key) in [
+            // Zero is not a threshold.
+            ("[watch]\ndegraded_after = 0\n", "watch.degraded_after"),
+            // A zero interval.
+            ("[gcp]\npoll_interval = \"0s\"\n", "gcp.poll_interval"),
+        ] {
+            with_temp_dir(|| {
+                std::fs::write(
+                    config_path().unwrap_or_else(|e| panic!("{key}: path: {e:#}")),
+                    file_text,
+                )
+                .unwrap_or_else(|e| panic!("{key}: write: {e}"));
+                let err = load_config().expect_err(&format!("{key}: {file_text:?} is refused"));
+                assert!(format!("{err:#}").contains(key), "{key}: {err:#}");
+                assert_eq!(crate::error::kind_of(&err).exit_code(), 2, "{key}");
+            });
+        }
     }
 
     #[test]

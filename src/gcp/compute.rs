@@ -1319,40 +1319,71 @@ mod tests {
     // Review Focus 3: a missing IAP firewall rule is the most common reason a
     // tunnel fails with 4003, so the check has to be exact
     #[test]
-    fn firewall_allows_iap_accepts_a_matching_rule() {
-        let rules = vec![fw("a", "default", &["35.235.240.0/20"], &["5432"], &[])];
-        assert!(firewall_allows_iap(&rules, "default", &[], 5432));
-    }
-
-    #[test]
-    fn firewall_allows_iap_accepts_a_wider_range_and_no_ports() {
-        let rules = vec![fw("a", "default", &["0.0.0.0/0"], &[], &[])];
-        assert!(firewall_allows_iap(&rules, "default", &[], 5432));
-    }
-
-    #[test]
-    fn firewall_allows_iap_accepts_a_port_range() {
-        let rules = vec![fw(
-            "a",
-            "default",
-            &["35.235.240.0/20"],
-            &["8000-8080"],
-            &[],
-        )];
-        assert!(firewall_allows_iap(&rules, "default", &[], 8080));
-        assert!(!firewall_allows_iap(&rules, "default", &[], 8081));
+    fn firewall_allows_iap_only_for_a_matching_ingress_rule() {
+        type Row = (
+            &'static str,
+            &'static str,
+            &'static [&'static str],
+            &'static [&'static str],
+            u16,
+            bool,
+        );
+        let rows: [Row; 5] = [
+            (
+                "matching",
+                "default",
+                &["35.235.240.0/20"],
+                &["5432"],
+                5432,
+                true,
+            ),
+            (
+                "wider range, no ports",
+                "default",
+                &["0.0.0.0/0"],
+                &[],
+                5432,
+                true,
+            ),
+            (
+                "top of a port range",
+                "default",
+                &["35.235.240.0/20"],
+                &["8000-8080"],
+                8080,
+                true,
+            ),
+            (
+                "past a port range",
+                "default",
+                &["35.235.240.0/20"],
+                &["8000-8080"],
+                8081,
+                false,
+            ),
+            (
+                "another network",
+                "other",
+                &["35.235.240.0/20"],
+                &["5432"],
+                5432,
+                false,
+            ),
+        ];
+        for (case, network, ranges, ports, port, allowed) in rows {
+            let rules = vec![fw("a", network, ranges, ports, &[])];
+            assert_eq!(
+                firewall_allows_iap(&rules, "default", &[], port),
+                allowed,
+                "{case}"
+            );
+        }
     }
 
     #[test]
     fn firewall_allows_iap_rejects_disabled_rules() {
         let mut rules = vec![fw("a", "default", &["35.235.240.0/20"], &["5432"], &[])];
         rules[0].disabled = true;
-        assert!(!firewall_allows_iap(&rules, "default", &[], 5432));
-    }
-
-    #[test]
-    fn firewall_allows_iap_rejects_another_network() {
-        let rules = vec![fw("a", "other", &["35.235.240.0/20"], &["5432"], &[])];
         assert!(!firewall_allows_iap(&rules, "default", &[], 5432));
     }
 

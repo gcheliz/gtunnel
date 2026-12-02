@@ -444,20 +444,27 @@ fn j_moves_down_and_stop_acts_on_the_selected_tunnel() {
 }
 
 #[test]
-fn s_lowercase_on_a_running_tunnel_is_a_noop() {
-    let mut app = app_with_two();
-    assert_eq!(app.handle_key(key(KeyCode::Char('s'))), None);
-    let status = app.status.clone().expect("status message");
-    assert!(status.contains("already running"), "{status}");
-}
-
-#[test]
-fn s_uppercase_on_a_stopped_tunnel_is_a_noop() {
-    let mut app = app_with_two();
-    app.entries[0].status = TunnelStatus::Stopped;
-    assert_eq!(app.handle_key(key(KeyCode::Char('S'))), None);
-    let status = app.status.clone().expect("status message");
-    assert!(status.contains("not running"), "{status}");
+fn a_start_or_stop_that_would_change_nothing_is_a_noop_that_says_why() {
+    let rows = [
+        (None, 's', "already running"),
+        (Some(TunnelStatus::Stopped), 'S', "not running"),
+    ];
+    for (status, key_pressed, says) in rows {
+        let mut app = app_with_two();
+        if let Some(status) = status {
+            app.entries[0].status = status;
+        }
+        assert_eq!(
+            app.handle_key(key(KeyCode::Char(key_pressed))),
+            None,
+            "{key_pressed}"
+        );
+        let status = app
+            .status
+            .clone()
+            .unwrap_or_else(|| panic!("{key_pressed}: no status message"));
+        assert!(status.contains(says), "{key_pressed}: {status}");
+    }
 }
 
 #[test]
@@ -874,13 +881,26 @@ pub(super) fn at_the_name_prompt() -> App {
 }
 
 #[test]
-fn a_name_the_account_already_holds_is_refused_in_the_dialog() {
-    let mut app = at_the_name_prompt();
-    keys(&mut app, "db\n");
-    assert_eq!(app.input_mode, InputMode::AddName, "advanced past a clash");
-    assert_eq!(app.input, "db", "the typed text was discarded");
-    let error = app.draft_error.as_deref().expect("no message");
-    assert!(error.contains("'db'"), "does not name the clash: {error}");
+fn a_name_the_dialog_cannot_take_is_refused_in_place_with_a_reason() {
+    let rows = [("db", "'db'"), ("Db!", "lowercase")];
+    for (typed, reason) in rows {
+        let mut app = at_the_name_prompt();
+        keys(&mut app, &format!("{typed}\n"));
+        assert_eq!(
+            app.input_mode,
+            InputMode::AddName,
+            "{typed}: advanced past the refusal"
+        );
+        assert_eq!(app.input, typed, "{typed}: the typed text was discarded");
+        let error = app
+            .draft_error
+            .as_deref()
+            .unwrap_or_else(|| panic!("{typed}: no message"));
+        assert!(
+            error.contains(reason),
+            "{typed}: does not give the reason: {error}"
+        );
+    }
 }
 
 #[test]
@@ -893,16 +913,6 @@ fn a_name_that_collides_with_an_unmanaged_row_is_refused() {
     ));
     keys(&mut app, "cache\n");
     assert_eq!(app.input_mode, InputMode::AddName);
-}
-
-#[test]
-fn an_invalid_name_is_refused_in_the_dialog() {
-    let mut app = at_the_name_prompt();
-    keys(&mut app, "Db!\n");
-    assert_eq!(app.input_mode, InputMode::AddName);
-    assert_eq!(app.input, "Db!");
-    let error = app.draft_error.as_deref().expect("no message");
-    assert!(error.contains("lowercase"), "reports no rule: {error}");
 }
 
 #[test]
@@ -1695,33 +1705,30 @@ fn enter_keeps_the_current_project() {
 }
 
 #[test]
-fn a_current_project_the_list_lacks_is_still_kept_by_enter() {
-    let mut app = at_the_project_step();
-    app.projects_arrived("dev", listed_projects(&["example-prod-3c4d"]));
-    keys(&mut app, "\n");
-    assert_eq!(app.account_draft.project, "example-dev-1a2b");
-    assert_eq!(app.input_mode, InputMode::AccountZone);
-}
-
-#[test]
-fn a_row_chosen_with_the_arrows_replaces_the_current_project() {
-    let mut app = at_the_project_step();
-    app.projects_arrived(
-        "dev",
-        listed_projects(&["example-dev-1a2b", "example-prod-3c4d"]),
-    );
-    keys(&mut app, "\u{2193}\n");
-    assert_eq!(app.account_draft.project, "example-prod-3c4d");
-    assert_eq!(app.input_mode, InputMode::AccountZone);
-}
-
-#[test]
-fn a_filter_that_matches_nothing_is_taken_as_the_project() {
-    let mut app = at_the_project_step();
-    app.projects_arrived("dev", listed_projects(&["example-dev-1a2b"]));
-    keys(&mut app, "example-prod-3c4d\n");
-    assert_eq!(app.account_draft.project, "example-prod-3c4d");
-    assert_eq!(app.input_mode, InputMode::AccountZone);
+fn the_project_picker_takes_the_arrowed_row_or_the_typed_filter_or_keeps_the_current_one() {
+    let rows: [(&[&str], &str, &str); 3] = [
+        // The current project is not in the list: Enter still keeps it.
+        (&["example-prod-3c4d"], "\n", "example-dev-1a2b"),
+        // An arrowed row replaces the current project.
+        (
+            &["example-dev-1a2b", "example-prod-3c4d"],
+            "\u{2193}\n",
+            "example-prod-3c4d",
+        ),
+        // A filter that matches nothing is taken as the project.
+        (
+            &["example-dev-1a2b"],
+            "example-prod-3c4d\n",
+            "example-prod-3c4d",
+        ),
+    ];
+    for (listed, typed, project) in rows {
+        let mut app = at_the_project_step();
+        app.projects_arrived("dev", listed_projects(listed));
+        keys(&mut app, typed);
+        assert_eq!(app.account_draft.project, project, "{typed:?}");
+        assert_eq!(app.input_mode, InputMode::AccountZone, "{typed:?}");
+    }
 }
 
 #[test]
@@ -2614,21 +2621,18 @@ fn a_rename_is_refused_if_the_same_tunnel_starts_while_it_is_typed() {
 }
 
 #[test]
-fn an_edit_is_refused_if_the_same_tunnel_starts_while_it_is_typed() {
-    let mut app = prod_with_a_stopped_db();
-    keys(&mut app, "e1");
-    starts_while_the_dialog_is_open(&mut app);
-    assert_eq!(keys(&mut app, "\n"), None);
-    assert_eq!(app.status.as_deref(), Some("db: start already in progress"));
-}
-
-#[test]
-fn a_move_is_refused_if_the_same_tunnel_starts_while_it_is_typed() {
-    let mut app = prod_with_a_stopped_db();
-    keys(&mut app, "e3");
-    starts_while_the_dialog_is_open(&mut app);
-    assert_eq!(keys(&mut app, "\n"), None);
-    assert_eq!(app.status.as_deref(), Some("db: start already in progress"));
+fn an_edit_or_move_is_refused_if_the_same_tunnel_starts_while_it_is_typed() {
+    for (what, opening) in [("edit", "e1"), ("move", "e3")] {
+        let mut app = prod_with_a_stopped_db();
+        keys(&mut app, opening);
+        starts_while_the_dialog_is_open(&mut app);
+        assert_eq!(keys(&mut app, "\n"), None, "{what}");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("db: start already in progress"),
+            "{what}"
+        );
+    }
 }
 
 #[test]

@@ -1124,15 +1124,44 @@ mod tests {
     #[test]
     fn a_bad_file_value_is_a_usage_error_naming_the_key() {
         for (text, key) in [
+            // top level
             ("start_deadline = \"soon\"\n", "start_deadline"),
             ("start_deadline = \"0s\"\n", "start_deadline"),
             ("service_call_timeout = \"0s\"\n", "service_call_timeout"),
             ("service_call_timeout = \"x\"\n", "service_call_timeout"),
+            // watch
+            ("[watch]\nprobe_timeout = \"0s\"\n", "watch.probe_timeout"),
+            ("[watch]\nprobe_timeout = \"x\"\n", "watch.probe_timeout"),
+            ("[watch]\ndegraded_after = 0\n", "watch.degraded_after"),
+            ("[watch]\ndegraded_after = -2\n", "watch.degraded_after"),
+            ("[watch]\ninterval = \"0s\"\n", "watch.interval"),
+            ("[watch]\ninterval = \"2500ms\"\n", "watch.interval"),
+            // logs
+            ("[logs]\nmax_size = \"huge\"\n", "logs.max_size"),
+            ("[logs]\nkeep_size = \"0\"\n", "logs.keep_size"),
+            ("[logs]\nlines_per_minute = 0\n", "logs.lines_per_minute"),
+            (
+                "[logs]\nauth_exit_window = \"0s\"\n",
+                "logs.auth_exit_window",
+            ),
+            // gcp
+            ("[gcp]\ntoken_ttl = \"0s\"\n", "gcp.token_ttl"),
+            (
+                "[gcp]\noperation_timeout = \"x\"\n",
+                "gcp.operation_timeout",
+            ),
+            ("[gcp]\nhttp_timeout = \"0s\"\n", "gcp.http_timeout"),
+            ("[gcp]\npoll_interval = \"0s\"\n", "gcp.poll_interval"),
+            ("[gcp]\nlock_deadline = \"0s\"\n", "gcp.lock_deadline"),
+            (
+                "[gcp]\nfingerprint_attempts = 0\n",
+                "gcp.fingerprint_attempts",
+            ),
         ] {
             let err = resolve_with(text, &[]).expect_err(text);
             let (code, msg) = exit_and_text(&err);
-            assert_eq!(code, 2, "{msg}");
-            assert!(msg.contains(key), "{msg}");
+            assert_eq!(code, 2, "{key}: {msg}");
+            assert!(msg.contains(key), "{key}: {msg}");
         }
     }
 
@@ -1478,8 +1507,9 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_watch_variable_is_a_usage_error_naming_it() {
+    fn a_bad_section_variable_is_a_usage_error_naming_it() {
         for (var, value) in [
+            // watch
             ("GTUNNEL_WATCH_PROBE_TIMEOUT", "soon"),
             ("GTUNNEL_WATCH_PROBE_TIMEOUT", "0s"),
             ("GTUNNEL_WATCH_DEGRADED_AFTER", "many"),
@@ -1488,28 +1518,31 @@ mod tests {
             ("GTUNNEL_WATCH_INTERVAL", "soon"),
             ("GTUNNEL_WATCH_INTERVAL", "0s"),
             ("GTUNNEL_WATCH_INTERVAL", "1500ms"),
+            // logs
+            ("GTUNNEL_LOGS_MAX_SIZE", "huge"),
+            ("GTUNNEL_LOGS_MAX_SIZE", "0"),
+            ("GTUNNEL_LOGS_MAX_SIZE", "8 parsecs"),
+            ("GTUNNEL_LOGS_KEEP_SIZE", "-1MiB"),
+            ("GTUNNEL_LOGS_LINES_PER_MINUTE", "lots"),
+            ("GTUNNEL_LOGS_LINES_PER_MINUTE", "0"),
+            ("GTUNNEL_LOGS_AUTH_EXIT_WINDOW", "soon"),
+            ("GTUNNEL_LOGS_AUTH_EXIT_WINDOW", "0s"),
+            // gcp
+            ("GTUNNEL_GCP_TOKEN_TTL", "soon"),
+            ("GTUNNEL_GCP_TOKEN_TTL", "0s"),
+            ("GTUNNEL_GCP_OPERATION_TIMEOUT", "0s"),
+            ("GTUNNEL_GCP_HTTP_TIMEOUT", "fast"),
+            ("GTUNNEL_GCP_HTTP_TIMEOUT", "0s"),
+            ("GTUNNEL_GCP_POLL_INTERVAL", "0s"),
+            ("GTUNNEL_GCP_LOCK_DEADLINE", "never"),
+            ("GTUNNEL_GCP_LOCK_DEADLINE", "0s"),
+            ("GTUNNEL_GCP_FINGERPRINT_ATTEMPTS", "many"),
+            ("GTUNNEL_GCP_FINGERPRINT_ATTEMPTS", "0"),
         ] {
             let err = resolve_with("", &[(var, value)]).expect_err(var);
             let (code, text) = exit_and_text(&err);
             assert_eq!(code, 2, "{var}={value}: {text}");
             assert!(text.contains(var), "{var}={value}: {text}");
-        }
-    }
-
-    #[test]
-    fn a_bad_watch_file_value_is_a_usage_error_naming_the_key() {
-        for (text, key) in [
-            ("[watch]\nprobe_timeout = \"0s\"\n", "watch.probe_timeout"),
-            ("[watch]\nprobe_timeout = \"x\"\n", "watch.probe_timeout"),
-            ("[watch]\ndegraded_after = 0\n", "watch.degraded_after"),
-            ("[watch]\ndegraded_after = -2\n", "watch.degraded_after"),
-            ("[watch]\ninterval = \"0s\"\n", "watch.interval"),
-            ("[watch]\ninterval = \"2500ms\"\n", "watch.interval"),
-        ] {
-            let err = resolve_with(text, &[]).expect_err(text);
-            let (code, msg) = exit_and_text(&err);
-            assert_eq!(code, 2, "{msg}");
-            assert!(msg.contains(key), "{msg}");
         }
     }
 
@@ -1583,43 +1616,6 @@ mod tests {
                 ("logs.auth_exit_window", "GTUNNEL_LOGS_AUTH_EXIT_WINDOW"),
             ]
         );
-    }
-
-    #[test]
-    fn a_bad_logs_variable_is_a_usage_error_naming_it() {
-        for (var, value) in [
-            ("GTUNNEL_LOGS_MAX_SIZE", "huge"),
-            ("GTUNNEL_LOGS_MAX_SIZE", "0"),
-            ("GTUNNEL_LOGS_MAX_SIZE", "8 parsecs"),
-            ("GTUNNEL_LOGS_KEEP_SIZE", "-1MiB"),
-            ("GTUNNEL_LOGS_LINES_PER_MINUTE", "lots"),
-            ("GTUNNEL_LOGS_LINES_PER_MINUTE", "0"),
-            ("GTUNNEL_LOGS_AUTH_EXIT_WINDOW", "soon"),
-            ("GTUNNEL_LOGS_AUTH_EXIT_WINDOW", "0s"),
-        ] {
-            let err = resolve_with("", &[(var, value)]).expect_err(var);
-            let (code, text) = exit_and_text(&err);
-            assert_eq!(code, 2, "{var}={value}: {text}");
-            assert!(text.contains(var), "{var}={value}: {text}");
-        }
-    }
-
-    #[test]
-    fn a_bad_logs_file_value_is_a_usage_error_naming_the_key() {
-        for (text, key) in [
-            ("[logs]\nmax_size = \"huge\"\n", "logs.max_size"),
-            ("[logs]\nkeep_size = \"0\"\n", "logs.keep_size"),
-            ("[logs]\nlines_per_minute = 0\n", "logs.lines_per_minute"),
-            (
-                "[logs]\nauth_exit_window = \"0s\"\n",
-                "logs.auth_exit_window",
-            ),
-        ] {
-            let err = resolve_with(text, &[]).expect_err(text);
-            let (code, msg) = exit_and_text(&err);
-            assert_eq!(code, 2, "{msg}");
-            assert!(msg.contains(key), "{msg}");
-        }
     }
 
     #[test]
@@ -1748,50 +1744,6 @@ mod tests {
                 ),
             ]
         );
-    }
-
-    #[test]
-    fn a_bad_gcp_variable_is_a_usage_error_naming_it() {
-        for (var, value) in [
-            ("GTUNNEL_GCP_TOKEN_TTL", "soon"),
-            ("GTUNNEL_GCP_TOKEN_TTL", "0s"),
-            ("GTUNNEL_GCP_OPERATION_TIMEOUT", "0s"),
-            ("GTUNNEL_GCP_HTTP_TIMEOUT", "fast"),
-            ("GTUNNEL_GCP_HTTP_TIMEOUT", "0s"),
-            ("GTUNNEL_GCP_POLL_INTERVAL", "0s"),
-            ("GTUNNEL_GCP_LOCK_DEADLINE", "never"),
-            ("GTUNNEL_GCP_LOCK_DEADLINE", "0s"),
-            ("GTUNNEL_GCP_FINGERPRINT_ATTEMPTS", "many"),
-            ("GTUNNEL_GCP_FINGERPRINT_ATTEMPTS", "0"),
-        ] {
-            let err = resolve_with("", &[(var, value)]).expect_err(var);
-            let (code, text) = exit_and_text(&err);
-            assert_eq!(code, 2, "{var}={value}: {text}");
-            assert!(text.contains(var), "{var}={value}: {text}");
-        }
-    }
-
-    #[test]
-    fn a_bad_gcp_file_value_is_a_usage_error_naming_the_key() {
-        for (text, key) in [
-            ("[gcp]\ntoken_ttl = \"0s\"\n", "gcp.token_ttl"),
-            (
-                "[gcp]\noperation_timeout = \"x\"\n",
-                "gcp.operation_timeout",
-            ),
-            ("[gcp]\nhttp_timeout = \"0s\"\n", "gcp.http_timeout"),
-            ("[gcp]\npoll_interval = \"0s\"\n", "gcp.poll_interval"),
-            ("[gcp]\nlock_deadline = \"0s\"\n", "gcp.lock_deadline"),
-            (
-                "[gcp]\nfingerprint_attempts = 0\n",
-                "gcp.fingerprint_attempts",
-            ),
-        ] {
-            let err = resolve_with(text, &[]).expect_err(text);
-            let (code, msg) = exit_and_text(&err);
-            assert_eq!(code, 2, "{msg}");
-            assert!(msg.contains(key), "{msg}");
-        }
     }
 
     #[test]

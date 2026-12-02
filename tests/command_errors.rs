@@ -70,14 +70,6 @@ fn stderr(out: &Output) -> String {
 }
 
 #[test]
-fn logs_nonexistent_tunnel_fails_with_actionable_error() {
-    let h = Harness::new();
-    let out = h.run(&["logs", "nope"]);
-    assert_eq!(out.status.code(), Some(3));
-    assert!(stderr(&out).contains("Error: Tunnel 'nope' not found for account 'demo'"));
-}
-
-#[test]
 fn a_bad_settings_variable_exits_2_naming_it_before_the_command_runs() {
     let h = Harness::new();
     for (var, value) in [
@@ -122,24 +114,6 @@ fn doctor_says_which_variable_overrides_a_key_in_config_toml() {
     assert!(all.contains("GTUNNEL_START_DEADLINE"), "{all}");
 }
 
-#[test]
-fn move_same_account_fails_with_rename_suggestion() {
-    let h = Harness::new();
-    let out = h.run(&["move", "db", "--to", "demo"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stderr(&out).contains(
-        "Error: Tunnel 'db' is already on account 'demo'; use `gtunnel rename` to change its name"
-    ));
-}
-
-#[test]
-fn add_of_an_existing_name_exits_2() {
-    let h = Harness::new();
-    let out = h.run(&["add", "db", "10.0.0.10:5432", "--via", "bastion"]);
-    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
-    assert!(stderr(&out).contains("Error: Tunnel 'db' already exists for account 'demo'"));
-}
-
 // A gcloud that lists one configuration, so `account add` reaches the
 // duplicate check instead of stopping at an unknown configuration
 const CONFIGURATIONS_STUB: &str = r#"#!/bin/sh
@@ -153,47 +127,92 @@ exit 0
 "#;
 
 #[test]
-fn account_add_of_an_existing_account_exits_2() {
-    let h = Harness::stubbed(CONFIGURATIONS_STUB);
-    let out = h.run(&["account", "add", "demo", "--configuration", "work"]);
-    assert_eq!(out.status.code(), Some(2), "stderr: {}", stderr(&out));
-    assert!(stderr(&out).contains("Error: Account 'demo' already exists"));
+fn a_refused_command_exits_with_its_code_and_an_actionable_error() {
+    for (args, stub, code, message) in [
+        (
+            &["logs", "nope"][..],
+            STUB,
+            3,
+            "Error: Tunnel 'nope' not found for account 'demo'",
+        ),
+        (
+            &["move", "db", "--to", "demo"],
+            STUB,
+            2,
+            "Error: Tunnel 'db' is already on account 'demo'; use `gtunnel rename` to change its name",
+        ),
+        (
+            &["add", "db", "10.0.0.10:5432", "--via", "bastion"],
+            STUB,
+            2,
+            "Error: Tunnel 'db' already exists for account 'demo'",
+        ),
+        (
+            &["account", "add", "demo", "--configuration", "work"],
+            CONFIGURATIONS_STUB,
+            2,
+            "Error: Account 'demo' already exists",
+        ),
+        (
+            &["account", "remove", "demo"],
+            STUB,
+            1,
+            "Error: Account 'demo' still has 1 tunnel(s). Delete them with `gtunnel delete`, or move them to another account with `gtunnel move`, then remove the account",
+        ),
+        (
+            &["account", "edit", "demo"],
+            STUB,
+            2,
+            "Error: Nothing to change: pass --project, --zone, or both",
+        ),
+        (
+            &["stop", "nope"],
+            STUB,
+            3,
+            "Tunnel 'nope' not found for account 'demo'",
+        ),
+    ] {
+        let cmd = args.join(" ");
+        let out = Harness::stubbed(stub).run(args);
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{cmd}: stderr: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains(message),
+            "{cmd}: stderr: {}",
+            stderr(&out)
+        );
+    }
 }
 
 #[test]
-fn account_remove_with_tunnels_fails_with_guidance() {
-    let h = Harness::new();
-    let out = h.run(&["account", "remove", "demo"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("Error: Account 'demo' still has 1 tunnel(s). Delete them with `gtunnel delete`, or move them to another account with `gtunnel move`, then remove the account"));
-}
-
-#[test]
-fn account_edit_no_args_fails_with_hint() {
-    let h = Harness::new();
-    let out = h.run(&["account", "edit", "demo"]);
-    assert_eq!(out.status.code(), Some(2));
-    assert!(stderr(&out).contains("Error: Nothing to change: pass --project, --zone, or both"));
-}
-
-#[test]
-fn add_with_a_zone_and_without_start_does_not_require_gcp_login() {
-    let h = Harness::logged_out();
-    let out = h.run(&[
-        "add",
-        "new-db",
-        "10.0.0.10:5432",
-        "--via",
-        "bastion",
-        "--zone",
-        "europe-west1-b",
-    ]);
-    let err = stderr(&out);
-    assert!(out.status.success(), "stderr: {err}");
-    assert!(
-        !err.contains("needs a logged-in Google account"),
-        "stderr: {err}"
-    );
+fn commands_that_only_edit_records_do_not_require_gcp_login() {
+    for args in [
+        &[
+            "add",
+            "new-db",
+            "10.0.0.10:5432",
+            "--via",
+            "bastion",
+            "--zone",
+            "europe-west1-b",
+        ][..],
+        &["rename", "db", "database"],
+        &["autostart", "db"],
+        &["delete", "db"],
+    ] {
+        let cmd = args.join(" ");
+        let out = Harness::logged_out().run(args);
+        let err = stderr(&out);
+        assert!(out.status.success(), "{cmd}: stderr: {err}");
+        assert!(
+            !err.contains("needs a logged-in Google account"),
+            "{cmd}: stderr: {err}"
+        );
+    }
 }
 
 // argv never touches a shell, but gcloud reads any element that starts with a
@@ -252,46 +271,10 @@ fn add_with_start_requires_gcp_login() {
     );
 }
 
-#[test]
-fn rename_does_not_require_gcp_login() {
-    let h = Harness::logged_out();
-    let out = h.run(&["rename", "db", "database"]);
-    let err = stderr(&out);
-    assert!(out.status.success(), "stderr: {err}");
-    assert!(
-        !err.contains("needs a logged-in Google account"),
-        "stderr: {err}"
-    );
-}
-
-#[test]
-fn autostart_does_not_require_gcp_login() {
-    let h = Harness::logged_out();
-    let out = h.run(&["autostart", "db"]);
-    let err = stderr(&out);
-    assert!(out.status.success(), "stderr: {err}");
-    assert!(
-        !err.contains("needs a logged-in Google account"),
-        "stderr: {err}"
-    );
-}
-
-#[test]
-fn delete_does_not_require_gcp_login() {
-    let h = Harness::logged_out();
-    let out = h.run(&["delete", "db"]);
-    let err = stderr(&out);
-    assert!(out.status.success(), "stderr: {err}");
-    assert!(
-        !err.contains("needs a logged-in Google account"),
-        "stderr: {err}"
-    );
-}
-
 // The job is a launchd one, so the test needs a macOS user session. The
-// launchd domain is shared by every test in this binary, and the others run
-// `delete db` and `rename db` in parallel, so this one starts a tunnel no
-// other test names
+// launchd domain is shared by every test in this binary, and the record-only
+// table runs `delete db` and `rename db` in parallel with this one, so this
+// one starts a tunnel no other test names
 #[cfg(target_os = "macos")]
 #[test]
 fn start_exits_non_zero_when_the_tunnel_failed_to_start() {
@@ -333,18 +316,6 @@ fn delete_keeps_the_record_when_stop_times_out() {
 
     let tunnels = fs::read_to_string(h.dir.path().join("config/tunnels.toml")).unwrap();
     assert!(tunnels.contains("name = \"slowdelete\""), "{tunnels}");
-}
-
-#[test]
-fn stop_of_a_name_that_is_neither_tunnel_nor_run_is_not_found() {
-    let h = Harness::new();
-    let out = h.run(&["stop", "nope"]);
-    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("Tunnel 'nope' not found for account 'demo'"),
-        "{}",
-        stderr(&out)
-    );
 }
 
 // A relay block with placeholder values: enough to get past the no-relay
