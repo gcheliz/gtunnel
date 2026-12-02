@@ -1,4 +1,5 @@
 use super::app::*;
+use super::tests::screen_rows;
 use super::*;
 use crate::config::testing::TempConfigDir;
 use crate::config::{save_config, Account, Config};
@@ -60,20 +61,6 @@ pub(super) fn seeded(n: usize) -> TempConfigDir {
     dir
 }
 
-fn rows(app: &App, width: u16, height: u16) -> Vec<String> {
-    let backend = ratatui::backend::TestBackend::new(width, height);
-    let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal.draw(|f| ui::render(f, app)).unwrap();
-    let buffer = terminal.backend().buffer().clone();
-    (0..buffer.area.height)
-        .map(|y| {
-            (0..buffer.area.width)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-        })
-        .collect()
-}
-
 fn page_app() -> App {
     let mut app = App::new("dev");
     app.accounts = vec!["dev".to_string(), "prod".to_string()];
@@ -87,7 +74,7 @@ fn c_opens_a_page_with_the_path_the_text_the_count_and_the_restart_note() {
     let app = page_app();
     assert_eq!(app.input_mode, InputMode::Config);
     let on_disk = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
-    let screen = rows(&app, 120, 68).join("\n");
+    let screen = screen_rows(&app, 120, 68).join("\n");
     let path = dir.path().join("config.toml");
     assert!(screen.contains(&path.display().to_string()), "{screen}");
     assert!(screen.contains("selected_account"), "{screen}");
@@ -109,7 +96,7 @@ fn tab_switches_between_the_two_files() {
     let mut app = page_app();
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.config_view.file, ConfigFile::Tunnels);
-    let screen = rows(&app, 120, 40).join("\n");
+    let screen = screen_rows(&app, 120, 40).join("\n");
     assert!(
         screen.contains(&dir.path().join("tunnels.toml").display().to_string()),
         "{screen}"
@@ -118,7 +105,9 @@ fn tab_switches_between_the_two_files() {
     assert!(!screen.contains("selected_account"), "{screen}");
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.config_view.file, ConfigFile::Config);
-    assert!(rows(&app, 120, 40).join("\n").contains("selected_account"));
+    assert!(screen_rows(&app, 120, 40)
+        .join("\n")
+        .contains("selected_account"));
 }
 
 #[test]
@@ -127,7 +116,7 @@ fn a_tunnels_file_that_does_not_exist_yet_says_so() {
     std::fs::remove_file(dir.path().join("tunnels.toml")).ok();
     let mut app = page_app();
     press(&mut app, KeyCode::Tab);
-    let screen = rows(&app, 120, 40).join("\n");
+    let screen = screen_rows(&app, 120, 40).join("\n");
     assert!(screen.contains("no tunnels file yet"), "{screen}");
 }
 
@@ -148,10 +137,10 @@ fn counter(rows: &[String]) -> Option<(usize, usize, usize)> {
 // clamp to what the last draw measured
 fn after(app: &mut App, keys: &[KeyCode], w: u16, h: u16) -> Vec<String> {
     for code in keys {
-        rows(app, w, h);
+        screen_rows(app, w, h);
         press(app, *code);
     }
-    rows(app, w, h)
+    screen_rows(app, w, h)
 }
 
 #[test]
@@ -211,7 +200,7 @@ fn no_page_row_is_wider_than_the_frame_or_taller_than_the_terminal() {
         let mut app = page_app();
         press(&mut app, KeyCode::Tab);
         // Drawing must not panic at any size
-        rows(&app, w, h);
+        screen_rows(&app, w, h);
         let inner = ui::help_inner_width(w);
         let room = (h as usize).saturating_sub(4);
         let page = ui::config_page(inner, room, &app.config_view);
@@ -234,7 +223,7 @@ fn no_page_row_is_wider_than_the_frame_or_taller_than_the_terminal() {
 fn the_title_is_cut_from_the_front_so_the_file_name_survives() {
     let _dir = seeded(1);
     let app = page_app();
-    let screen = rows(&app, 30, 14).join("\n");
+    let screen = screen_rows(&app, 30, 14).join("\n");
     assert!(screen.contains("config.toml"), "{screen}");
 }
 
@@ -403,7 +392,7 @@ fn a_valid_config_edit_replaces_the_file_and_reloads_without_moving_the_account(
     // A finished edit is not drawn by the log title, which says nothing
     // once an operation is done, and the page covers it anyway: so the
     // page itself has to say what happened
-    let screen = rows(&app, 120, 40).join("\n");
+    let screen = screen_rows(&app, 120, 40).join("\n");
     assert!(screen.contains("reloaded: config.toml"), "{screen}");
     assert!(
         app.config_view.text.as_deref().unwrap().contains("staging"),
@@ -438,7 +427,7 @@ fn a_valid_tunnels_edit_replaces_the_file_and_counts_what_changed() {
     );
     assert!(app.force_refresh);
     assert!(leftovers(&dir).is_empty());
-    let screen = rows(&app, 120, 40).join("\n");
+    let screen = screen_rows(&app, 120, 40).join("\n");
     assert!(
         screen.contains("reloaded: 0 changed, 1 added, 0 removed"),
         "{screen}"
@@ -452,7 +441,7 @@ fn an_edit_that_changes_nothing_is_not_a_reload() {
     edit(&mut app, leaves_alone);
     let status = app.status.clone().unwrap_or_default();
     assert!(status.contains("no changes"), "{status}");
-    assert!(rows(&app, 120, 40)
+    assert!(screen_rows(&app, 120, 40)
         .join("\n")
         .contains("no changes to config.toml"));
     assert!(!app.force_refresh, "nothing was reloaded");
@@ -475,7 +464,7 @@ fn an_invalid_edit_never_reaches_the_file_and_the_page_says_why() {
     assert!(app.status_error);
     let staged = app.config_view.staged.clone().expect("the copy is kept");
     assert!(staged.path.exists());
-    let screen = rows(&app, 120, 40).join("\n");
+    let screen = screen_rows(&app, 120, 40).join("\n");
     assert!(screen.contains("not saved: line 2"), "{screen}");
     assert!(
         screen.contains("broken = = 1"),
@@ -583,7 +572,7 @@ fn config_with_an_unknown_key_is_refused() {
         before,
         "byte for byte"
     );
-    let screen = rows(&app, 120, 40).join("\n");
+    let screen = screen_rows(&app, 120, 40).join("\n");
     assert!(
         screen.contains("not saved: unknown key accounts[0]"),
         "{screen}"
@@ -741,7 +730,7 @@ fn an_editor_that_fails_leaves_everything_as_it_was() {
     let status = app.status.clone().unwrap_or_default();
     assert!(status.contains("exit status: 1"), "{status}");
     assert_eq!(app.config_view.error, None);
-    let screen = rows(&app, 120, 40).join("\n");
+    let screen = screen_rows(&app, 120, 40).join("\n");
     assert!(screen.contains("exit status: 1"), "{screen}");
     assert!(app.clear_screen);
     assert!(!app.input_gate.is_paused());
@@ -765,7 +754,7 @@ fn a_blank_row_keeps_the_file_apart_from_what_is_said_about_it() {
     let _dir = seeded(1);
     let mut app = page_app();
     edit(&mut app, breaks_config);
-    let screen = rows(&app, 120, 40);
+    let screen = screen_rows(&app, 120, 40);
     let last = screen
         .iter()
         .position(|r| r.contains("broken = = 1"))
@@ -781,7 +770,7 @@ fn a_blank_row_keeps_the_file_apart_from_what_is_said_about_it() {
     assert!(screen[last + 2].contains("not saved: line 2"));
 
     let mut app = page_app();
-    let screen = rows(&app, 120, 68);
+    let screen = screen_rows(&app, 120, 68);
     let last = screen
         .iter()
         .position(|r| r.contains("default_zone"))
@@ -795,7 +784,7 @@ fn a_blank_row_keeps_the_file_apart_from_what_is_said_about_it() {
     assert!(screen[last + 2].contains("A saved edit reloads"));
     // And a short page gives the row up before it gives up the file
     press(&mut app, KeyCode::Tab);
-    let _ = rows(&app, 40, 12);
+    let _ = screen_rows(&app, 40, 12);
 }
 
 // The editor and a second gtunnel at once: the copy is edited, and the CLI adds
@@ -844,7 +833,7 @@ fn a_save_after_another_gtunnel_wrote_the_file_is_refused_and_keeps_both() {
         app.config_view.text.as_deref().unwrap().contains("queue"),
         "the page shows the edit"
     );
-    let screen = rows(&app, 120, 40).join("\n");
+    let screen = screen_rows(&app, 120, 40).join("\n");
     assert!(screen.contains("changed since you opened it"), "{screen}");
     assert!(
         screen.contains("edit again") && screen.contains("discard"),
