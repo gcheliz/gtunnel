@@ -641,6 +641,151 @@ mod tests {
 
     // ytunnel v1.0 lesson: a DNS delete that failed must never be reported as
     // done, and the resources behind it must stay put
+    // A non-fingerprint failure is the caller's to see at once, not a reason to try again
+    #[tokio::test]
+    async fn a_failure_that_is_not_a_fingerprint_conflict_is_returned_after_one_try() {
+        let mut tries = 0;
+        let out: Result<()> = retry_on_precondition_pausing(
+            4,
+            |_| std::future::ready(()),
+            || {
+                tries += 1;
+                async { Err(anyhow::anyhow!("quota exceeded")) }
+            },
+        )
+        .await;
+        assert_eq!(out.unwrap_err().to_string(), "quota exceeded");
+        assert_eq!(tries, 1);
+    }
+
+    const API_HOST: &str = "api.dev.example.com";
+
+    async fn mount_json(server: &MockServer, verb: &str, pattern: &str, body: serde_json::Value) {
+        Mock::given(method(verb))
+            .and(path_regex(pattern))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    fn url_map_with_rule() -> serde_json::Value {
+        let empty = crate::gcp::compute::UrlMap(url_map_body());
+        crate::gcp::compute::with_host_rule(&empty, API_HOST, "https://example/bs/gt-dev-api").0
+    }
+
+    // What a teardown finds on GCP: whether the host rule and the named port are
+    // still there. Every delete and write is answered as done.
+    async fn teardown_mocks(server: &MockServer, rule: bool, port: bool) {
+        let ports = if port {
+            serde_json::json!([{"name": "gt-api", "port": 30001}, {"name": "gt-default", "port": 30999}])
+        } else {
+            serde_json::json!([{"name": "gt-default", "port": 30999}])
+        };
+        let map = if rule {
+            url_map_with_rule()
+        } else {
+            url_map_body()
+        };
+        mount_json(server, "GET", r".*/urlMaps/.*", map).await;
+        mount_json(
+            server,
+            "GET",
+            r".*/instanceGroups/.*",
+            serde_json::json!({"name": "gt-dev-ig", "fingerprint": "fp-ig", "namedPorts": ports}),
+        )
+        .await;
+        mount_json(
+            server,
+            "GET",
+            r".*/rrsets.*",
+            serde_json::json!({"rrsets": []}),
+        )
+        .await;
+        for verb in ["POST", "PUT", "DELETE"] {
+            mount_json(server, verb, r".*", done_op()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_route_takes_out_a_host_rule_and_a_named_port_that_are_there() {
+        let server = MockServer::start().await;
+        teardown_mocks(&server, true, true).await;
+        let removal = remove_route(
+            &GcpClient::for_mock(&server),
+            &account(),
+            &expose(),
+            &tunnel(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            removal.host_rule && removal.named_port && removal.backend,
+            "{removal:?}"
+        );
+        assert!(!removal.dns, "no record was there to delete");
+        assert_eq!(count(&server, "PUT", "/urlMaps").await, 1);
+        assert_eq!(count(&server, "POST", "setNamedPorts").await, 1);
+    }
+
+    #[tokio::test]
+    async fn remove_route_leaves_alone_what_is_already_gone() {
+        let server = MockServer::start().await;
+        teardown_mocks(&server, false, false).await;
+        let removal = remove_route(
+            &GcpClient::for_mock(&server),
+            &account(),
+            &expose(),
+            &tunnel(),
+        )
+        .await
+        .unwrap();
+        assert!(!removal.host_rule && !removal.named_port, "{removal:?}");
+        assert_eq!(
+            count(&server, "PUT", "/urlMaps").await,
+            0,
+            "a url map nothing changed in"
+        );
+        assert_eq!(count(&server, "POST", "setNamedPorts").await, 0);
+    }
+
+    // The named port is written only when the relay does not already have this
+    // name on this port
+    #[tokio::test]
+    async fn add_route_writes_the_named_port_unless_the_relay_already_has_it() {
+        for (existing, writes) in [
+            (serde_json::json!({"name": "gt-api", "port": 30001}), 0),
+            (serde_json::json!({"name": "gt-api", "port": 30002}), 1),
+            (serde_json::json!({"name": "gt-other", "port": 30001}), 1),
+        ] {
+            let server = MockServer::start().await;
+            mount_json(
+                &server,
+                "GET",
+                r".*/instanceGroups/.*",
+                serde_json::json!({"name": "gt-dev-ig", "fingerprint": "fp-ig", "namedPorts": [existing.clone()]}),
+            )
+            .await;
+            mount_json(&server, "PUT", r".*", done_op()).await;
+            base_mocks(&server).await;
+            let dir = tempfile::tempdir().unwrap();
+            crate::expose::lock::TEST_DIR
+                .with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
+            add_route(
+                &GcpClient::for_mock(&server),
+                &account(),
+                &expose(),
+                &tunnel(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                count(&server, "POST", "setNamedPorts").await,
+                writes,
+                "{existing}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn remove_route_stops_when_the_dns_delete_fails() {
         let server = MockServer::start().await;
