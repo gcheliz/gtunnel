@@ -1300,7 +1300,7 @@ mod tests {
     fn a_watchdog_config_dir_reads_back_equal_in_both_formats() {
         let program = std::path::Path::new("/usr/local/bin/gtunnel");
         let log = std::path::Path::new("/tmp/watchdog.log");
-        for dir in ["/tmp/cfgdemo", "/tmp/with space"] {
+        for dir in ["/tmp/cfgdemo", "/tmp/with space", "/tmp/a&b%c\"d"] {
             let plist = launchd::render_watchdog_plist(program, log, 30, Some(dir));
             let (service, _) = systemd::render_watchdog_units(program, log, 30, Some(dir));
             for text in [&plist, &service] {
