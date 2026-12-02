@@ -2184,24 +2184,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_firewall_on_the_second_page_is_listed() {
-        use wiremock::matchers::query_param;
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/projects/p/global/firewalls"))
-            .and(query_param("pageToken", "page-2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "items": [{"name": "late"}]
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/projects/p/global/firewalls"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "items": [{"name": "early"}],
-                "nextPageToken": "page-2"
-            })))
-            .mount(&server)
-            .await;
+        crate::gcp::testing::mount_two_pages(
+            &server,
+            "/projects/p/global/firewalls",
+            serde_json::json!({"items": [{"name": "early"}]}),
+            serde_json::json!({"items": [{"name": "late"}]}),
+        )
+        .await;
 
         let got = list_firewalls(&GcpClient::for_mock(&server), "p")
             .await
@@ -2212,24 +2202,18 @@ mod tests {
 
     #[tokio::test]
     async fn an_instance_on_the_second_page_of_the_aggregated_list_is_listed() {
-        use wiremock::matchers::query_param;
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/projects/p/aggregated/instances"))
-            .and(query_param("pageToken", "page-2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        crate::gcp::testing::mount_two_pages(
+            &server,
+            "/projects/p/aggregated/instances",
+            serde_json::json!({
+              "items": {"zones/us-central1-a": {"instances": [{"name": "early"}]}}
+            }),
+            serde_json::json!({
               "items": {"zones/europe-west1-b": {"instances": [{"name": "late"}]}}
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/projects/p/aggregated/instances"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-              "items": {"zones/us-central1-a": {"instances": [{"name": "early"}]}},
-              "nextPageToken": "page-2"
-            })))
-            .mount(&server)
-            .await;
+            }),
+        )
+        .await;
 
         let got = list_instances(&GcpClient::for_mock(&server), "p")
             .await
@@ -2270,28 +2254,18 @@ mod tests {
 
     #[tokio::test]
     async fn zones_and_backend_services_follow_their_pages_too() {
-        use wiremock::matchers::query_param;
         let server = MockServer::start().await;
         for (route, key) in [
             ("/projects/p/zones", "a"),
             ("/projects/p/global/backendServices", "gt-a"),
         ] {
-            Mock::given(method("GET"))
-                .and(path(route))
-                .and(query_param("pageToken", "page-2"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "items": [{"name": format!("{key}-late")}]
-                })))
-                .mount(&server)
-                .await;
-            Mock::given(method("GET"))
-                .and(path(route))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "items": [{"name": format!("{key}-early")}],
-                    "nextPageToken": "page-2"
-                })))
-                .mount(&server)
-                .await;
+            crate::gcp::testing::mount_two_pages(
+                &server,
+                route,
+                serde_json::json!({"items": [{"name": format!("{key}-early")}]}),
+                serde_json::json!({"items": [{"name": format!("{key}-late")}]}),
+            )
+            .await;
         }
 
         let zones = list_zones(&GcpClient::for_mock(&server), "p")
@@ -2307,28 +2281,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_backend_on_the_group_found_only_on_the_second_page_is_returned() {
-        use wiremock::matchers::query_param;
         let server = MockServer::start().await;
         let group = format!(
             "{}/projects/p/zones/europe-west1-b/instanceGroups/gt-dev-ig",
             server.uri()
         );
-        Mock::given(method("GET"))
-            .and(path("/projects/p/global/backendServices"))
-            .and(query_param("pageToken", "page-2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        crate::gcp::testing::mount_two_pages(
+            &server,
+            "/projects/p/global/backendServices",
+            serde_json::json!({
+                "items": [{"name": "unrelated", "backends": [{"group": "x/zones/z/instanceGroups/other"}]}]
+            }),
+            serde_json::json!({
                 "items": [{"name": "handmade", "backends": [{"group": group}]}]
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/projects/p/global/backendServices"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "items": [{"name": "unrelated", "backends": [{"group": "x/zones/z/instanceGroups/other"}]}],
-                "nextPageToken": "page-2"
-            })))
-            .mount(&server)
-            .await;
+            }),
+        )
+        .await;
 
         let got = backend_services_on_group(
             &GcpClient::for_mock(&server),

@@ -3463,32 +3463,22 @@ mod tests {
     // has to be given the whole list or it reports a rule that exists as missing
     #[tokio::test]
     async fn a_two_page_firewall_list_reaches_the_check_whole() {
-        use wiremock::matchers::{method, path, query_param};
         let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(method("GET"))
-            .and(path("/projects/proj-1/global/firewalls"))
-            .and(query_param("pageToken", "page-2"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "items": [{
-                        "name": "allow-iap", "network": "global/networks/default",
-                        "direction": "INGRESS", "sourceRanges": ["35.235.240.0/20"],
-                        "allowed": [{"IPProtocol": "tcp", "ports": ["443"]}]
-                    }]
-                })),
-            )
-            .mount(&server)
-            .await;
-        wiremock::Mock::given(method("GET"))
-            .and(path("/projects/proj-1/global/firewalls"))
-            .respond_with(
-                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "items": [{"name": "unrelated", "network": "global/networks/default"}],
-                    "nextPageToken": "page-2"
-                })),
-            )
-            .mount(&server)
-            .await;
+        crate::gcp::testing::mount_two_pages(
+            &server,
+            "/projects/proj-1/global/firewalls",
+            serde_json::json!({
+                "items": [{"name": "unrelated", "network": "global/networks/default"}]
+            }),
+            serde_json::json!({
+                "items": [{
+                    "name": "allow-iap", "network": "global/networks/default",
+                    "direction": "INGRESS", "sourceRanges": ["35.235.240.0/20"],
+                    "allowed": [{"IPProtocol": "tcp", "ports": ["443"]}]
+                }]
+            }),
+        )
+        .await;
         let acct = account();
 
         let rules = read_firewalls(&wiremock_client(&server), &acct).await;
