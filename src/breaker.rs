@@ -1031,6 +1031,43 @@ mod tests {
         );
     }
 
+    // One lucky probe must not close a breaker that is waiting to restart a
+    // tunnel: it takes a run of two
+    #[test]
+    fn one_pass_does_not_close_a_tripped_breaker() {
+        let fail = Observation::Failed(Reason::ProbeRefused);
+        let mut breaker = Breaker::default();
+        breaker.observe(fail, epoch(), Duration::MAX);
+        breaker.observe(fail, epoch(), Duration::MAX);
+        assert_eq!(breaker.state, State::Open);
+        breaker.observe(Observation::Pass, epoch(), Duration::MAX);
+        assert_eq!(breaker.state, State::Open, "one pass is not a run");
+        assert_eq!(
+            breaker.observe(fail, epoch() + secs(10), Duration::MAX),
+            Action::Restart,
+            "still tripped, so the next failure at the due moment restarts it"
+        );
+    }
+
+    // A failure exactly `stale_after` old is the edge of a run, not a gap
+    #[test]
+    fn a_failure_exactly_as_old_as_the_limit_still_pairs() {
+        let stale_after = secs(60);
+        let fail = Observation::Failed(Reason::ProbeRefused);
+        let mut breaker = Breaker::default();
+        breaker.observe(fail, epoch(), stale_after);
+        breaker.observe(fail, epoch() + secs(60), stale_after);
+        assert_eq!(breaker.state, State::Open, "the pair at the limit trips it");
+    }
+
+    // Four attempts never reach the cap, so only a longer count shows it
+    #[test]
+    fn the_backoff_ceiling_stops_at_the_last_wait() {
+        assert_eq!(backoff(1), secs(10));
+        assert_eq!(backoff(MAX_ATTEMPTS), secs(80));
+        assert_eq!(backoff(20), secs(80), "held at the cap, not doubled on");
+    }
+
     // A breaker file written by v0.2.62 has no `last_failure`
     #[test]
     fn a_breaker_written_before_failures_were_timed_still_loads() {
