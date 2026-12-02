@@ -1,14 +1,18 @@
 use serde_json::{json, Value};
 
+use super::confirm;
+use super::progress::Progress;
 use super::protocol::{
-    JsonRpcError, ResourceContent, ResourceDefinition, ResourceReadResult, ToolAnnotations,
-    ToolCallResult, ToolDefinition, INTERNAL_ERROR, INVALID_PARAMS,
+    modern_version, stamp_input_required, JsonRpcError, ResourceContent, ResourceDefinition,
+    ResourceReadResult, ResourceTemplate, ToolAnnotations, ToolCallResult, ToolDefinition,
+    INTERNAL_ERROR, INVALID_PARAMS,
 };
+use super::session::{Capability, Session};
 use crate::commands::access::{
     add_tunnel, declared_health, delete_tunnel, health_word, list_rows_json, probe_local,
     restart_tunnel, start_tunnel, stop_by_name, stopped_failure, AddRequest, Stopped,
 };
-use crate::commands::expose::{expose_tunnel, ExposeRequest, Exposed};
+use crate::commands::expose::{expose_tunnel_with, ExposeRequest, Exposed};
 use crate::commands::relocate::{move_tunnel, rename_tunnel};
 use crate::commands::{find_tunnel, resolve};
 use crate::config::load_config;
@@ -725,9 +729,115 @@ async fn run_status(run: &crate::ephemeral::EphemeralRecord) -> ToolCallResult {
     ToolCallResult::json(&payload, payload.clone())
 }
 
+/// Whether a public expose is confirmed over `elicitation/create`. Only the
+/// handshake era asks this way: a stateless request has no connection to ask on,
+/// and its question is a result the client answers by retrying, not a request.
+pub(crate) fn asks_first(session: &Session, call: Option<&Value>) -> bool {
+    matches!(modern_version(call), Ok(None))
+        && session.supports_for(Capability::ElicitationForm, call)
+}
+
+/// `params` is the tool's arguments; `call` is the whole `tools/call` params,
+/// whose `_meta` is where a stateless request declares what its client can do.
 pub async fn execute_tool(
     name: &str,
     params: Option<&Value>,
+    session: &Session,
+    call: Option<&Value>,
+) -> Result<CallOutcome, JsonRpcError> {
+    if name == "gtunnel_expose_tunnel" {
+        return expose(params, session, call).await;
+    }
+    run_tool(name, params, session, call)
+        .await
+        .map(CallOutcome::Done)
+}
+
+/// What a `tools/call` answers with. Almost always a result; the stateless era
+/// can instead answer a question the client retries with its answer.
+pub enum CallOutcome {
+    Done(ToolCallResult),
+    InputRequired(Value),
+}
+
+/// The answer a stateless retry carries for the public-expose question.
+fn modern_answer(call: Option<&Value>) -> Option<&Value> {
+    call?.get("inputResponses")?.get(confirm::KEY)
+}
+
+/// `gtunnel_expose_tunnel`, apart from the other tools because it alone may
+/// answer with a question instead of a result.
+async fn expose(
+    params: Option<&Value>,
+    session: &Session,
+    call: Option<&Value>,
+) -> Result<CallOutcome, JsonRpcError> {
+    let empty_map = serde_json::Map::new();
+    let map = params.and_then(Value::as_object).unwrap_or(&empty_map);
+    let req = expose_request(map)?;
+    let account = map.get("account").and_then(Value::as_str);
+    let start = map.get("start").and_then(Value::as_bool).unwrap_or(false);
+    // Nothing has been written or called yet: the URL is computed, not
+    // reserved, so a refusal leaves no trace to undo
+    let can_ask = session.supports_for(Capability::ElicitationForm, call);
+    let url = if req.private || !can_ask {
+        None
+    } else {
+        confirm::public_url(account, &req)
+    };
+    if let Some(url) = url {
+        let ask = confirm::elicit_params(req.name, &url);
+        if asks_first(session, call) {
+            if let confirm::Answer::No(reason) =
+                confirm::judge(session.request("elicitation/create", ask).await.as_ref())
+            {
+                return Ok(CallOutcome::Done(confirm::refusal(reason)));
+            }
+        } else if matches!(modern_version(call), Ok(Some(_))) {
+            // An answer nobody asked for is honoured: it comes from the client
+            // that holds the person, and nothing signed the first round
+            match modern_answer(call) {
+                None => {
+                    let mut requests = serde_json::Map::new();
+                    requests.insert(
+                        confirm::KEY.into(),
+                        json!({"method": "elicitation/create", "params": ask}),
+                    );
+                    return Ok(CallOutcome::InputRequired(stamp_input_required(requests)));
+                }
+                Some(answer) => {
+                    if let confirm::Answer::No(reason) = confirm::judge(Ok(answer)) {
+                        return Ok(CallOutcome::Done(confirm::refusal(reason)));
+                    }
+                }
+            }
+        }
+    }
+    // `start_tunnel`, not `cmd_start`: the core and the start both stay
+    // off stdout, which belongs to the protocol frames
+    // The fifth step exists only when this tool is the one to start it
+    let progress = Progress::from_request(session, call, if start { 5 } else { 4 });
+    Ok(CallOutcome::Done(
+        match expose_tunnel_with(account, &req, &|m| progress.step(m)).await {
+            Ok(exposed) => {
+                let started = if start {
+                    progress.step("starting");
+                    Some(start_tunnel(account, &exposed.name).await.map(|_| ()))
+                } else {
+                    None
+                };
+                expose_result(&exposed, started)
+            }
+            Err(e) => ToolCallResult::failure(&e),
+        },
+    ))
+}
+
+async fn run_tool(
+    name: &str,
+    params: Option<&Value>,
+    session: &Session,
+    call: Option<&Value>,
 ) -> Result<ToolCallResult, JsonRpcError> {
     let empty_map = serde_json::Map::new();
     let map = params.and_then(Value::as_object).unwrap_or(&empty_map);
@@ -818,39 +928,14 @@ pub async fn execute_tool(
             };
 
             let label = daemon::platform_label(&t.account_name, &t.name);
-            let status = daemon::status(&label).await;
             let runtime = daemon::runtime_info(&label).await;
-
-            let probe_latency_ms = if status == TunnelStatus::Running {
-                if let TunnelSpec::Access { local_port, .. } = &t.spec {
-                    // No log to read means a silent close is taken as an answer
-                    probe_local(*local_port, &t.log_path().unwrap_or_default(), t.is_socks()).await
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let health = declared_health(
-                status == TunnelStatus::Running,
-                (status != TunnelStatus::Running)
-                    .then(|| stopped_failure(&t))
-                    .flatten(),
-                probe_latency_ms,
-                matches!(t.spec, TunnelSpec::Access { .. }),
-                &t.log_path().unwrap_or_default(),
-            );
+            let (status, health, probe_latency_ms) = health_snapshot(&t).await;
             let payload = json!({
                 "name": t.name,
                 "account": t.account_name,
                 "run": false,
                 "health": health,
-                "status": match status {
-                    TunnelStatus::Running => "running",
-                    TunnelStatus::Stopped => "stopped",
-                    TunnelStatus::Error => "error",
-                },
+                "status": status_word(status),
                 "pid": runtime.pid,
                 "restarts": runtime.restarts,
                 "probe_latency_ms": probe_latency_ms,
@@ -940,10 +1025,13 @@ pub async fn execute_tool(
                 Ok(r) => r,
                 Err(fail) => return Ok(fail),
             };
-            Ok(match super::run::launch(&acct.name, &req).await {
-                Ok(started) => ToolCallResult::json(&started, started.clone()),
-                Err(e) => ToolCallResult::failure(&e),
-            })
+            let progress = Progress::from_request(session, call, 2);
+            Ok(
+                match super::run::launch(&acct.name, &req, &|m| progress.step(m)).await {
+                    Ok(started) => ToolCallResult::json(&started, started.clone()),
+                    Err(e) => ToolCallResult::failure(&e),
+                },
+            )
         }
         "gtunnel_delete_tunnel" => {
             let tunnel_name = get_str("name")
@@ -986,23 +1074,6 @@ pub async fn execute_tool(
                     Err(e) => ToolCallResult::failure(&e),
                 },
             )
-        }
-        "gtunnel_expose_tunnel" => {
-            let req = expose_request(map)?;
-            let account = get_str("account");
-            // `start_tunnel`, not `cmd_start`: the core and the start both stay
-            // off stdout, which belongs to the protocol frames
-            Ok(match expose_tunnel(account, &req).await {
-                Ok(exposed) => {
-                    let started = if get_bool("start") {
-                        Some(start_tunnel(account, &exposed.name).await.map(|_| ()))
-                    } else {
-                        None
-                    };
-                    expose_result(&exposed, started)
-                }
-                Err(e) => ToolCallResult::failure(&e),
-            })
         }
         "gtunnel_list_accounts" => {
             let config = match load_config() {
@@ -1083,7 +1154,91 @@ fn accounts_payload(config: &crate::config::Config) -> Value {
     })
 }
 
-pub fn read_resource(uri: &str) -> Result<ResourceReadResult, JsonRpcError> {
+pub fn all_resource_templates() -> Vec<ResourceTemplate> {
+    vec![ResourceTemplate {
+        uri_template: HEALTH_URI_TEMPLATE.to_string(),
+        name: "tunnel-health".to_string(),
+        title: "Tunnel health".to_string(),
+        description: "Status, health word and probe latency of one saved tunnel, as gtunnel_get_status reports them. Subscribable once the client declares it."
+            .to_string(),
+        mime_type: "application/json".to_string(),
+    }]
+}
+
+const HEALTH_URI_TEMPLATE: &str = "gtunnel://tunnels/{account}/{name}/health";
+
+/// Splits `gtunnel://tunnels/<account>/<name>/health`. Anything else, an
+/// empty segment included, is `None`: a lenient match would let a typo read
+/// as a tunnel that does not exist rather than as a URI that names nothing.
+fn parse_health_uri(uri: &str) -> Option<(String, String)> {
+    let rest = uri.strip_prefix("gtunnel://tunnels/")?;
+    let mut parts = rest.split('/');
+    let (account, name, tail) = (parts.next()?, parts.next()?, parts.next()?);
+    if tail != "health" || parts.next().is_some() || account.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some((account.to_string(), name.to_string()))
+}
+
+fn status_word(status: TunnelStatus) -> &'static str {
+    match status {
+        TunnelStatus::Running => "running",
+        TunnelStatus::Stopped => "stopped",
+        TunnelStatus::Error => "error",
+    }
+}
+
+/// The three facts a health reading rests on, shared by `gtunnel_get_status`
+/// and the health resource so the two can never disagree about a tunnel.
+async fn health_snapshot(
+    t: &crate::state::PersistentTunnel,
+) -> (TunnelStatus, &'static str, Option<u128>) {
+    let label = daemon::platform_label(&t.account_name, &t.name);
+    let status = daemon::status(&label).await;
+    let probe_latency_ms = if status == TunnelStatus::Running {
+        if let TunnelSpec::Access { local_port, .. } = &t.spec {
+            // No log to read means a silent close is taken as an answer
+            probe_local(*local_port, &t.log_path().unwrap_or_default(), t.is_socks()).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let health = declared_health(
+        status == TunnelStatus::Running,
+        (status != TunnelStatus::Running)
+            .then(|| stopped_failure(t))
+            .flatten(),
+        probe_latency_ms,
+        matches!(t.spec, TunnelSpec::Access { .. }),
+        &t.log_path().unwrap_or_default(),
+    );
+    (status, health, probe_latency_ms)
+}
+
+/// One saved tunnel's health. A live run is not addressable here: a run has
+/// no stable identity across restarts of the thing that started it.
+pub(crate) async fn tunnel_health(account: &str, name: &str) -> Result<Value, JsonRpcError> {
+    let state =
+        TunnelState::load().map_err(|e| JsonRpcError::new(INTERNAL_ERROR, format!("{e:#}")))?;
+    let t = state.find_for_account(name, account).ok_or_else(|| {
+        JsonRpcError::new(
+            INVALID_PARAMS,
+            format!("Resource 'gtunnel://tunnels/{account}/{name}/health' not found"),
+        )
+    })?;
+    let (status, health, probe_latency_ms) = health_snapshot(t).await;
+    Ok(json!({
+        "account": t.account_name,
+        "name": t.name,
+        "status": status_word(status),
+        "health": health,
+        "probe_latency_ms": probe_latency_ms,
+    }))
+}
+
+pub async fn read_resource(uri: &str) -> Result<ResourceReadResult, JsonRpcError> {
     match uri {
         "gtunnel://tunnels" => {
             let state = TunnelState::load()
@@ -1109,10 +1264,20 @@ pub fn read_resource(uri: &str) -> Result<ResourceReadResult, JsonRpcError> {
                 }],
             })
         }
-        _ => Err(JsonRpcError::new(
-            INVALID_PARAMS,
-            format!("Resource '{uri}' not found"),
-        )),
+        _ => {
+            let (account, name) = parse_health_uri(uri).ok_or_else(|| {
+                JsonRpcError::new(INVALID_PARAMS, format!("Resource '{uri}' not found"))
+            })?;
+            let text = serde_json::to_string_pretty(&tunnel_health(&account, &name).await?)
+                .unwrap_or_default();
+            Ok(ResourceReadResult {
+                contents: vec![ResourceContent {
+                    uri: uri.to_string(),
+                    mime_type: Some("application/json".to_string()),
+                    text,
+                }],
+            })
+        }
     }
 }
 
@@ -1168,6 +1333,39 @@ async fn resume_auth_expired(account: Option<&str>) -> anyhow::Result<String> {
         Ok(text)
     } else {
         anyhow::bail!("{text}")
+    }
+}
+
+#[cfg(test)]
+mod health_uri_tests {
+    use super::*;
+
+    #[test]
+    fn a_health_uri_names_its_account_and_tunnel() {
+        assert_eq!(
+            parse_health_uri("gtunnel://tunnels/demo/db/health"),
+            Some(("demo".to_string(), "db".to_string()))
+        );
+        for bad in [
+            "gtunnel://tunnels/demo/health",
+            "gtunnel://tunnels/demo/db/health/",
+            "gtunnel://tunnels/demo/db/health/extra",
+            "gtunnel://tunnels//db/health",
+            "gtunnel://tunnels/demo//health",
+            "http://tunnels/demo/db/health",
+        ] {
+            assert_eq!(parse_health_uri(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_template_is_one_health_entry() {
+        let t = all_resource_templates();
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t[0].uri_template,
+            "gtunnel://tunnels/{account}/{name}/health"
+        );
     }
 }
 

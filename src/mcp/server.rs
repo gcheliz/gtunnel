@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use super::protocol::{
     modern_version, stamp_cacheable, stamp_modern, InitializeResult, JsonRpcError, JsonRpcRequest,
@@ -8,7 +10,10 @@ use super::protocol::{
     INSTRUCTIONS, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, MODERN_PROTOCOL_VERSIONS,
     PARSE_ERROR,
 };
-use super::tools::{all_resources, all_tools, execute_tool, read_resource};
+use super::session::{Negotiated, Session};
+use super::tools::{
+    all_resource_templates, all_resources, all_tools, execute_tool, read_resource, CallOutcome,
+};
 use super::validator::ToolValidator;
 
 /// The line-to-request step on its own, so a property can drive it without
@@ -38,7 +43,7 @@ fn decode(trimmed: &str) -> Result<JsonRpcRequest, (Option<serde_json::Value>, J
 
 /// Handles a single incoming JSON-RPC 2.0 message line.
 /// Returns Some(response) if a response is expected, or None for notifications.
-pub async fn handle_message(line: &str) -> Option<JsonRpcResponse> {
+pub async fn handle_message(session: &Session, line: &str) -> Option<JsonRpcResponse> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -76,15 +81,32 @@ pub async fn handle_message(line: &str) -> Option<JsonRpcResponse> {
                 "server/discover",
                 json!({
                     "supportedVersions": MODERN_PROTOCOL_VERSIONS,
-                    "capabilities": capabilities(),
+                    "capabilities": capabilities(true),
                     "instructions": INSTRUCTIONS,
                 }),
             )),
         ));
     }
 
+    // `resources/subscribe` left the protocol in 2026-07-28: its place is
+    // `subscriptions/listen`, which this server does not serve yet
+    if modern
+        && matches!(
+            req.method.as_str(),
+            "resources/subscribe" | "resources/unsubscribe"
+        )
+    {
+        return Some(JsonRpcResponse::error(
+            id,
+            JsonRpcError::new(
+                METHOD_NOT_FOUND,
+                format!("Method '{}' not found", req.method),
+            ),
+        ));
+    }
+
     let method = req.method.clone();
-    let mut resp = dispatch(req, id).await?;
+    let mut resp = dispatch(session, req, id).await?;
     if modern {
         resp.result = resp
             .result
@@ -93,21 +115,26 @@ pub async fn handle_message(line: &str) -> Option<JsonRpcResponse> {
     Some(resp)
 }
 
-/// One set of capabilities for `initialize` and `server/discover`, so the two
-/// eras cannot advertise different things.
-fn capabilities() -> ServerCapabilities {
+/// The two eras differ on one thing: `resources/subscribe` exists only before
+/// 2026-07-28, so only `initialize` may promise it, and `server/discover` must
+/// not advertise a method it would answer with METHOD_NOT_FOUND.
+fn capabilities(modern: bool) -> ServerCapabilities {
     ServerCapabilities {
         tools: Some(ToolsCapability {
             list_changed: Some(false),
         }),
         resources: Some(ResourcesCapability {
-            subscribe: Some(false),
+            subscribe: Some(!modern),
             list_changed: Some(false),
         }),
     }
 }
 
-async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<JsonRpcResponse> {
+async fn dispatch(
+    session: &Session,
+    req: JsonRpcRequest,
+    id: Option<serde_json::Value>,
+) -> Option<JsonRpcResponse> {
     match req.method.as_str() {
         "initialize" => {
             let requested = req
@@ -116,9 +143,20 @@ async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(serde_json::Value::as_str);
             let version = super::protocol::negotiate_version(requested);
+            session.set_negotiated(Negotiated {
+                version: version.to_string(),
+                modern: false,
+                client: req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("capabilities"))
+                    .filter(|c| c.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
+            });
             let result = InitializeResult {
                 protocol_version: version.to_string(),
-                capabilities: capabilities(),
+                capabilities: capabilities(false),
                 server_info: ServerInfo::for_version(version),
                 instructions: INSTRUCTIONS.to_string(),
             };
@@ -172,8 +210,9 @@ async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<
                 return Some(JsonRpcResponse::error(id, val_err));
             }
 
-            match execute_tool(tool_name, arguments).await {
-                Ok(res) => Some(JsonRpcResponse::success(id, json!(res))),
+            match execute_tool(tool_name, arguments, session, Some(params)).await {
+                Ok(CallOutcome::Done(res)) => Some(JsonRpcResponse::success(id, json!(res))),
+                Ok(CallOutcome::InputRequired(ask)) => Some(JsonRpcResponse::success(id, ask)),
                 Err(err) => Some(JsonRpcResponse::error(id, err)),
             }
         }
@@ -183,6 +222,45 @@ async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<
                 id,
                 json!({ "resources": resources }),
             ))
+        }
+        "resources/templates/list" => Some(JsonRpcResponse::success(
+            id,
+            json!({ "resourceTemplates": all_resource_templates() }),
+        )),
+        "resources/subscribe" | "resources/unsubscribe" => {
+            let uri = match req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("uri"))
+                .and_then(Value::as_str)
+            {
+                Some(u) => u,
+                None => {
+                    return Some(JsonRpcResponse::error(
+                        id,
+                        JsonRpcError::new(
+                            INVALID_PARAMS,
+                            "Missing 'uri' in subscription parameters",
+                        ),
+                    ));
+                }
+            };
+            if req.method == "resources/unsubscribe" {
+                session.unsubscribe(uri);
+                return Some(JsonRpcResponse::success(id, json!({})));
+            }
+            // Reading is the validation: whatever `resources/read` serves can
+            // be watched, and the read is the baseline the watcher compares to
+            match read_resource(uri).await {
+                Ok(res) => {
+                    session.subscribe(
+                        uri.to_string(),
+                        res.contents.first().map_or("", |c| c.text.as_str()),
+                    );
+                    Some(JsonRpcResponse::success(id, json!({})))
+                }
+                Err(err) => Some(JsonRpcResponse::error(id, err)),
+            }
         }
         "resources/read" => {
             let params = match req.params.as_ref() {
@@ -208,7 +286,7 @@ async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<
                 }
             };
 
-            match read_resource(uri) {
+            match read_resource(uri).await {
                 Ok(res) => Some(JsonRpcResponse::success(id, json!(res))),
                 Err(err) => Some(JsonRpcResponse::error(id, err)),
             }
@@ -220,17 +298,78 @@ async fn dispatch(req: JsonRpcRequest, id: Option<serde_json::Value>) -> Option<
     }
 }
 
-/// Runs the Model Context Protocol stdio server loop.
-/// Reads from stdin line-by-line and writes JSON-RPC responses to stdout.
-pub async fn run() -> Result<()> {
-    let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin);
-    let mut raw = Vec::new();
+/// Whether this line is a call that will send `elicitation/create` and so must
+/// leave the in-order queue to wait for the answer. It asks the same predicate
+/// the expose tool does (`asks_first`), so the two cannot disagree: a call that
+/// never asks stays inline and keeps today's strict response order, which
+/// clients and the pipe tests rely on.
+fn may_elicit(session: &Session, line: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+        return false;
+    };
+    v.get("method").and_then(Value::as_str) == Some("tools/call")
+        && v.pointer("/params/name").and_then(Value::as_str) == Some("gtunnel_expose_tunnel")
+        && v.pointer("/params/arguments/public") == Some(&Value::Bool(true))
+        && super::tools::asks_first(session, v.get("params"))
+}
 
-    // Bytes, not `lines()`: a line that is not UTF-8 is one client's mistake,
-    // and `lines()` reports it as an error that a `while let Ok` took for the
-    // end of input, so every request after it went unanswered with exit 0
+/// A client's answer to a server request: an `id`, a `result` or `error`, and
+/// no `method`. Anything else, malformed or not, is the handler's to judge.
+fn as_client_response(line: &[u8]) -> Option<(Value, Result<Value, Value>)> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let o = v.as_object()?;
+    if o.contains_key("method") {
+        return None;
+    }
+    let id = o.get("id")?.clone();
+    if let Some(result) = o.get("result") {
+        return Some((id, Ok(result.clone())));
+    }
+    o.get("error").map(|e| (id, Err(e.clone())))
+}
+
+fn reply(session: &Session, resp: Option<JsonRpcResponse>) -> Result<()> {
+    if let Some(resp) = resp {
+        session.send_line(serde_json::to_string(&resp)?);
+    }
+    Ok(())
+}
+
+/// Runs the Model Context Protocol stdio server.
+///
+/// Three tasks, because a tool call may now wait on the client: the writer is
+/// the only thing that touches stdout, the reader routes the client's answers
+/// to whoever asked and queues everything else, and the handler answers the
+/// queue in order.
+pub async fn run() -> Result<()> {
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    let session = Session::new(out_tx);
+    let writer = tokio::spawn(write_all(out_rx));
+
+    let (queue_tx, queue_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let work = async {
+        let reader = read_all(session.clone(), queue_tx);
+        let handler = handle_all(session.clone(), queue_rx);
+        tokio::try_join!(reader, handler)
+    };
+
+    // The writer outlives the work and never ends it: a client that stops
+    // reading must not abort a call midway, since an expose cut between its
+    // route and its commit leaves a half-built route behind
+    work.await?;
+
+    // Every sender is gone once the tasks end, so the writer drains what is
+    // queued and finishes; waiting for it is what flushes the last responses
+    drop(session);
+    writer.await.context("The writer task failed")?
+}
+
+/// Bytes, not `lines()`: a line that is not UTF-8 is one client's mistake, and
+/// `lines()` reports it as an error that a `while let Ok` took for the end of
+/// input, so every request after it went unanswered with exit 0.
+async fn read_all(session: Session, queue: mpsc::UnboundedSender<Vec<u8>>) -> Result<()> {
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut raw = Vec::new();
     loop {
         raw.clear();
         let read = reader
@@ -238,30 +377,82 @@ pub async fn run() -> Result<()> {
             .await
             .context("Failed to read from stdin")?;
         if read == 0 {
-            break;
+            session.close();
+            return Ok(());
         }
-        let resp = match std::str::from_utf8(&raw) {
-            Ok(line) => handle_message(line).await,
-            Err(e) => Some(JsonRpcResponse::error(
-                None,
-                JsonRpcError::new(PARSE_ERROR, format!("Parse error: {e}")),
-            )),
-        };
-        if let Some(resp) = resp {
-            let serialized = serde_json::to_string(&resp)?;
-            match write_line(&mut stdout, &serialized).await {
-                // The client closed its end: it has gone, which ends the
-                // session rather than failing it
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
-                other => other?,
+        match as_client_response(&raw) {
+            Some((id, outcome)) => {
+                // An answer nobody is waiting for is dropped: a response is
+                // never itself answered
+                session.resolve(&id, outcome);
+            }
+            None => {
+                if queue.send(raw.clone()).is_err() {
+                    return Ok(());
+                }
             }
         }
     }
+}
 
+async fn handle_all(session: Session, mut queue: mpsc::UnboundedReceiver<Vec<u8>>) -> Result<()> {
+    let mut spawned = JoinSet::new();
+    while let Some(raw) = queue.recv().await {
+        match std::str::from_utf8(&raw) {
+            Ok(line) if may_elicit(&session, line) => {
+                let session = session.clone();
+                let line = line.to_string();
+                spawned.spawn(async move {
+                    let resp = handle_message(&session, &line).await;
+                    reply(&session, resp)
+                });
+            }
+            Ok(line) => reply(&session, handle_message(&session, line).await)?,
+            Err(e) => reply(
+                &session,
+                Some(JsonRpcResponse::error(
+                    None,
+                    JsonRpcError::new(PARSE_ERROR, format!("Parse error: {e}")),
+                )),
+            )?,
+        }
+    }
+    // End of input closed the session, so a call waiting on the client has
+    // already resolved as unanswered; its response must still be queued
+    while let Some(done) = spawned.join_next().await {
+        done.context("A tool call task failed")??;
+    }
     Ok(())
 }
 
-async fn write_line(stdout: &mut tokio::io::Stdout, line: &str) -> std::io::Result<()> {
+/// Once the client's end of stdout is gone the lines are discarded, not left
+/// to fail: the loop must keep draining so the senders never block on a call
+/// that is still running, and the call finishes whether or not anyone listens.
+async fn write_all(mut lines: mpsc::UnboundedReceiver<String>) -> Result<()> {
+    drain_to(&mut tokio::io::stdout(), &mut lines).await
+}
+
+async fn drain_to<W: tokio::io::AsyncWrite + Unpin>(
+    out: &mut W,
+    lines: &mut mpsc::UnboundedReceiver<String>,
+) -> Result<()> {
+    let mut open = true;
+    while let Some(line) = lines.recv().await {
+        if !open {
+            continue;
+        }
+        match write_line(out, &line).await {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => open = false,
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
+async fn write_line<W: tokio::io::AsyncWrite + Unpin>(
+    stdout: &mut W,
+    line: &str,
+) -> std::io::Result<()> {
     stdout.write_all(line.as_bytes()).await?;
     stdout.write_all(b"\n").await?;
     stdout.flush().await
@@ -270,6 +461,45 @@ async fn write_line(stdout: &mut tokio::io::Stdout, line: &str) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A writer whose reader is gone: every write fails with a broken pipe.
+    struct Gone;
+
+    impl tokio::io::AsyncWrite for Gone {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_writer_keeps_draining_after_the_client_has_gone() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let drain = tokio::spawn(async move { drain_to(&mut Gone, &mut rx).await });
+        tx.send("first".into()).unwrap();
+        // Still taking lines after the first failed write, so a call that is
+        // running never finds the channel closed under it
+        tokio::task::yield_now().await;
+        assert!(!drain.is_finished());
+        tx.send("second".into()).unwrap();
+        drop(tx);
+        assert!(drain.await.unwrap().is_ok());
+    }
 
     #[test]
     fn two_hundred_nested_arrays_are_a_parse_error_not_a_crash() {

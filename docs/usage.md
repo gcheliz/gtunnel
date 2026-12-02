@@ -706,8 +706,8 @@ in-repo Skill tells the agent how to use them.
 
 ### The native MCP Server
 
-`gtunnel mcp` is a newline-delimited JSON-RPC 2.0 stdio server in the same binary: 14 tools and
-2 live resources, no external runtime.
+`gtunnel mcp` is a newline-delimited JSON-RPC 2.0 stdio server in the same binary: 14 tools,
+2 live resources and 1 resource template, no external runtime.
 Its `initialize` result (and `server/discover`) carries `instructions` for any client, skill or not: confirm before a delete, move, rename or public expose, prefer `gtunnel_run_tunnel` with a short TTL, and read `isError` and `health` before reporting success. `serverInfo` has the title `gtunnel` and, from revision `2025-11-25`, its icon.
 
 <p align="center">
@@ -762,6 +762,9 @@ something the user keeps.
 | Legacy revisions | `initialize` answers the `protocolVersion` the client sent when it is `2025-11-25`, `2025-06-18` or `2024-11-05`; a missing, unknown or newer one gets `2025-11-25`. A request without the modern `_meta` is served exactly as before |
 | Titles and annotations | Every tool has a `title` and all four hints. `readOnlyHint` is true for `gtunnel_list_tunnels`, `gtunnel_get_status`, `gtunnel_get_logs`, `gtunnel_list_accounts` and `gtunnel_doctor`; `destructiveHint` is true for `gtunnel_stop_tunnel`, `gtunnel_restart_tunnel`, `gtunnel_delete_tunnel`, `gtunnel_rename_tunnel`, `gtunnel_move_tunnel` and `gtunnel_expose_tunnel` |
 | Structured output | `gtunnel_list_tunnels`, `gtunnel_get_status`, `gtunnel_run_tunnel`, `gtunnel_expose_tunnel`, `gtunnel_list_accounts` and `gtunnel_doctor` return `structuredContent` and declare an `outputSchema`. The list and the doctor wrap their array as `{"tunnels": [...]}` and `{"findings": [...]}`; the `content[0].text` of every tool is unchanged |
+| Health subscriptions | Revisions `2024-11-05` to `2025-11-25`: `initialize` advertises `resources.subscribe: true`, and `resources/subscribe` takes any URI `resources/read` serves. The server re-reads each subscribed URI every 5 seconds and sends `notifications/resources/updated` with its `uri` when the reading changes; probe latency alone is not a change. A tunnel that is deleted sends one notification and leaves the set. `2026-07-28` keeps `subscribe: false`: its `subscriptions/listen` is not served yet |
+| Progress | A `tools/call` of `gtunnel_run_tunnel` or `gtunnel_expose_tunnel` whose `_meta.progressToken` is a string or an integer gets `notifications/progress` before its result: `spawned`, `published` for a run; `reserving the address`, `adding the route`, `installing the service`, `checking the certificate` and, with `start`, `starting` for an expose. Any other token is ignored. `message` is left out on `2024-11-05`, which does not define it |
+| Public-expose confirmation | `gtunnel_expose_tunnel` with `public: true` asks before it creates anything when the client declares form elicitation. From `2025-06-18` it sends `elicitation/create` with one boolean `confirm`; on `2026-07-28` it returns `resultType: "input_required"` with `inputRequests.confirm_public`, and the client retries the same call with `inputResponses.confirm_public`. Only `accept` with `confirm: true` exposes. Anything else, a closed stdin included, returns `isError: true`, kind `usage`, `Not exposed: <reason>. Nothing was created.` A client without elicitation, or on `2024-11-05`, is not asked |
 | Failures | A failed call under an `outputSchema` returns the `{"error": {"kind", "message"}}` object, which each schema also admits |
 
 A tool that fails returns a normal result with `isError: true` and the whole cause as its
@@ -776,7 +779,7 @@ CLI's `--json` errors carry. Only a call the server cannot act on is a JSON-RPC 
 | A missing or mistyped parameter, a `local_port` outside 1 to 65535, an instance, zone or host that gcloud would read as an option | `error.code` -32602 |
 | A tool name the server does not have | `error.code` -32601 |
 | A line that is not JSON | `error.code` -32700 |
-| A line that is JSON but not a request, such as one with no `method` | `error.code` -32600, with the request's `id` when it has one |
+| A line that is JSON but not a request, such as one with no `method` | `error.code` -32600, with the request's `id` when it has one. A response to a request the server sent (`id` and `result` or `error`) gets no reply |
 | A notification (`notifications/...`) | No reply at all, as JSON-RPC requires |
 
 ```text
@@ -792,6 +795,7 @@ Nothing but JSON-RPC frames is ever written to stdout.
 |---|---|
 | `gtunnel://tunnels` | JSON array of all persistent tunnels |
 | `gtunnel://accounts` | The `gtunnel_list_accounts` object: `selected_account` and `accounts`, plus `impersonate_service_account` and `expose` on an account that sets them |
+| `gtunnel://tunnels/{account}/{name}/health` | One saved tunnel's `account`, `name`, `status`, `health` and `probe_latency_ms`, as `gtunnel_get_status` reports them. Listed by `resources/templates/list`; subscribe to it for change notifications. A tunnel that does not exist is `-32602` |
 
 `resources/read` of `gtunnel://accounts` returns the `gtunnel_list_accounts` object in
 `contents[0].text`; a client that expects a bare array reads `accounts` from it:
@@ -817,7 +821,7 @@ To verify tool definitions and JSON schemas non-interactively:
 
 ```console
 $ gtunnel mcp --validate
-Validated 14 tools and 2 resources successfully.
+Validated 14 tools, 2 resources and 1 resource template successfully.
 
 ```
 

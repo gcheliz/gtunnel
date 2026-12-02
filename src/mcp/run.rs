@@ -190,7 +190,11 @@ fn fresh_run_log(path: &std::path::Path) -> anyhow::Result<(std::fs::File, std::
 /// once it has published its record. The error carries its kind, so a failed
 /// launch reaches the caller through `ToolCallResult::failure` like every
 /// other tool error.
-pub async fn launch(account: &str, req: &RunRequest) -> anyhow::Result<Value> {
+pub async fn launch(
+    account: &str,
+    req: &RunRequest,
+    step: &(dyn Fn(&str) + Sync),
+) -> anyhow::Result<Value> {
     // The child `gtunnel run` checks again under the lock; this early check
     // only returns the refusal without waiting out the launch budget
     let state = crate::state::TunnelState::load()?;
@@ -217,10 +221,12 @@ pub async fn launch(account: &str, req: &RunRequest) -> anyhow::Result<Value> {
         .process_group(0)
         .spawn()
         .map_err(|e| anyhow!("Failed to start gtunnel run: {e}"))?;
+    step("spawned");
 
     let deadline = std::time::Instant::now() + LAUNCH_BUDGET;
     loop {
         if let Some((record, true)) = find_record(account, &req.name) {
+            step("published");
             return Ok(describe(&record));
         }
         if let Ok(Some(status)) = child.try_wait() {

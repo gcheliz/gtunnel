@@ -3,7 +3,9 @@ mod common;
 use common::{alive, sleeper, Harness};
 use std::fs;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 const STUB: &str = r#"#!/bin/sh
 exit 0
@@ -106,11 +108,13 @@ impl Harness {
 }
 
 #[test]
-fn mcp_validate_flag_exits_successfully() {
+fn validate_counts_the_template() {
     let h = Harness::new();
     let (stdout, stderr, success) = h.run_text(&["mcp", "--validate"]);
     assert!(success, "stderr: {stderr}");
-    assert!(stdout.contains("Validated 14 tools and 2 resources successfully."));
+    assert!(
+        stdout.contains("Validated 14 tools, 2 resources and 1 resource template successfully.")
+    );
 }
 
 #[test]
@@ -1633,6 +1637,11 @@ fn modern_cacheable_requests() -> Vec<(&'static str, &'static str, String)> {
             "ReadResourceResult",
             plain("resources/read", r#""uri":"gtunnel://tunnels","#),
         ),
+        (
+            "resources/templates/list",
+            "ListResourceTemplatesResult",
+            plain("resources/templates/list", ""),
+        ),
     ]
 }
 
@@ -1685,29 +1694,41 @@ fn a_legacy_session_gets_no_cache_fields_on_the_same_methods() {
     }
 }
 
-fn schema_for(def: &str) -> serde_json::Value {
-    let fixture: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/mcp-schema-2026-07-28.json"
-        ))
-        .expect("the vendored schema is present"),
-    )
-    .expect("the vendored schema is JSON");
+// One vendored subset per revision (see each file's `$comment`). 2025-06-18
+// is draft-07 and keeps its definitions under `definitions`, the later two
+// are 2020-12 and use `$defs`
+fn schema_for_revision(revision: &str, def: &str) -> serde_json::Value {
+    let path = format!(
+        "{}/tests/fixtures/mcp-schema-{revision}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let fixture: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("the vendored schema is present"))
+            .expect("the vendored schema is JSON");
+    let key = if fixture.get("$defs").is_some() {
+        "$defs"
+    } else {
+        "definitions"
+    };
     serde_json::json!({
         "$schema": fixture["$schema"],
-        "$defs": fixture["$defs"],
-        "$ref": format!("#/$defs/{def}"),
+        key: fixture[key],
+        "$ref": format!("#/{key}/{def}"),
     })
 }
 
-fn assert_valid(def: &str, result: &serde_json::Value) {
-    let validator = jsonschema::validator_for(&schema_for(def)).expect("a valid schema");
+fn assert_valid_in(revision: &str, def: &str, value: &serde_json::Value) {
+    let validator =
+        jsonschema::validator_for(&schema_for_revision(revision, def)).expect("a valid schema");
     let errors: Vec<String> = validator
-        .iter_errors(result)
+        .iter_errors(value)
         .map(|e| format!("{} at {}", e, e.instance_path()))
         .collect();
-    assert!(errors.is_empty(), "{def}: {errors:#?}\n{result}");
+    assert!(errors.is_empty(), "{revision} {def}: {errors:#?}\n{value}");
+}
+
+fn assert_valid(def: &str, result: &serde_json::Value) {
+    assert_valid_in("2026-07-28", def, result);
 }
 
 #[test]
@@ -1720,4 +1741,1212 @@ fn every_modern_cacheable_result_validates_against_the_2026_07_28_schema() {
         r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"gtunnel://accounts",{MODERN_META}}}}}"#
     );
     assert_valid("ReadResourceResult", &one_frame(&h, &accounts)["result"]);
+}
+
+const HEALTH_URI: &str = "gtunnel://tunnels/demo/db/health";
+
+fn legacy_session(requests: &[&str]) -> String {
+    let mut input = String::from(
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+    );
+    input.push('\n');
+    for r in requests {
+        input.push_str(r);
+        input.push('\n');
+    }
+    input
+}
+
+#[test]
+fn templates_list_returns_the_health_template() {
+    let h = Harness::new();
+    let req = r#"{"jsonrpc":"2.0","id":1,"method":"resources/templates/list"}"#;
+    let r = one_frame(&h, req);
+    let result = &r["result"];
+    assert_eq!(
+        result["resourceTemplates"][0]["uriTemplate"], "gtunnel://tunnels/{account}/{name}/health",
+        "{r}"
+    );
+    assert_eq!(
+        result["resourceTemplates"][0]["mimeType"],
+        "application/json"
+    );
+    assert_valid_in("2025-11-25", "ListResourceTemplatesResult", result);
+    assert_valid_in("2025-06-18", "ListResourceTemplatesResult", result);
+}
+
+#[test]
+fn reading_a_saved_tunnels_health_returns_its_status() {
+    let h = Harness::new();
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"{HEALTH_URI}"}}}}"#
+    );
+    let r = one_frame(&h, &req);
+    let contents = r["result"]["contents"].as_array().expect("contents");
+    assert_eq!(contents.len(), 1, "{r}");
+    assert_eq!(contents[0]["mimeType"], "application/json");
+    assert_eq!(contents[0]["uri"], HEALTH_URI);
+    let body: serde_json::Value =
+        serde_json::from_str(contents[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["status"], "stopped", "{body}");
+    assert_eq!(body["name"], "db", "{body}");
+    assert_eq!(body["account"], "demo", "{body}");
+    assert_eq!(body["health"], "stopped", "{body}");
+    assert!(body.get("probe_latency_ms").is_some(), "{body}");
+}
+
+#[test]
+fn reading_the_health_of_an_unknown_tunnel_is_invalid_params() {
+    let h = Harness::new();
+    for uri in [
+        "gtunnel://tunnels/demo/ghost/health",
+        "gtunnel://tunnels/nobody/db/health",
+    ] {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{{"uri":"{uri}"}}}}"#
+        );
+        let r = one_frame(&h, &req);
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(uri), "{r}");
+    }
+}
+
+#[test]
+fn modern_templates_list_is_cacheable() {
+    let h = Harness::new();
+    let modern = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"resources/templates/list","params":{{{MODERN_META}}}}}"#
+    );
+    let r = &one_frame(&h, &modern)["result"];
+    assert_eq!(r["resultType"], "complete", "{r}");
+    assert!(r["ttlMs"].is_u64(), "{r}");
+    assert_eq!(r["cacheScope"], "private", "{r}");
+    assert_eq!(
+        r["resourceTemplates"][0]["uriTemplate"],
+        "gtunnel://tunnels/{account}/{name}/health"
+    );
+
+    let legacy =
+        legacy_session(&[r#"{"jsonrpc":"2.0","id":1,"method":"resources/templates/list"}"#]);
+    let (stdout, stderr, ok) = h.run_mcp_pipe(&legacy);
+    assert!(ok, "stderr: {stderr}");
+    let all = frames(&stdout);
+    let r = &all[1]["result"];
+    assert!(r["resourceTemplates"].is_array(), "{r}");
+    assert!(
+        r.get("ttlMs").is_none() && r.get("cacheScope").is_none(),
+        "{r}"
+    );
+}
+
+#[test]
+fn a_client_response_line_is_no_longer_answered_invalid_request() {
+    let h = Harness::new();
+    let session = legacy_session(&[
+        r#"{"jsonrpc":"2.0","id":"s-9","result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":"s-10","error":{"code":-32601,"message":"no"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+    ]);
+    let (stdout, stderr, ok) = h.run_mcp_pipe(&session);
+    assert!(ok, "stderr: {stderr}");
+    let all = frames(&stdout);
+    let ids: Vec<_> = all.iter().map(|f| f["id"].clone()).collect();
+    assert_eq!(ids, [serde_json::json!(0), serde_json::json!(1)], "{all:?}");
+    assert!(all.iter().all(|f| f.get("error").is_none()), "{all:?}");
+}
+
+/// A running `gtunnel mcp` a test talks to line by line. Lines are read on a
+/// thread into a channel, so no read blocks past the bound the test gives it.
+/// Frames that arrive while a test waits for one reply are kept, in order, for
+/// the next `next`, so a push is never lost to a request that raced it.
+struct McpSession {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    backlog: std::collections::VecDeque<serde_json::Value>,
+    init: serde_json::Value,
+}
+
+const SOON: Duration = Duration::from_secs(10);
+
+impl McpSession {
+    fn start(
+        h: &Harness,
+        version: &str,
+        client_caps: serde_json::Value,
+        envs: &[(&str, &str)],
+    ) -> McpSession {
+        let mut child = h
+            .command(&["mcp"], envs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn gtunnel mcp");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut s = McpSession {
+            child,
+            stdin,
+            lines,
+            backlog: Default::default(),
+            init: serde_json::Value::Null,
+        };
+        s.init = s.request(
+            0,
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": version,
+                "capabilities": client_caps,
+                "clientInfo": {"name": "t", "version": "0"},
+            }),
+        );
+        s.send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        s
+    }
+
+    fn send(&mut self, v: serde_json::Value) {
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        writeln!(stdin, "{v}").expect("write to gtunnel mcp");
+        stdin.flush().expect("flush");
+    }
+
+    /// The next frame from the server, or `None` when nothing arrives in time.
+    fn next(&mut self, within: Duration) -> Option<serde_json::Value> {
+        if let Some(v) = self.backlog.pop_front() {
+            return Some(v);
+        }
+        let line = self.lines.recv_timeout(within).ok()?;
+        Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}")))
+    }
+
+    /// Send a request and return its response, keeping every other frame that
+    /// arrives first.
+    fn request(&mut self, id: u64, method: &str, params: serde_json::Value) -> serde_json::Value {
+        self.send(
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+        let deadline = Instant::now() + SOON;
+        let mut held = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no response to {method}; held {held:?}"));
+            let v: serde_json::Value = serde_json::from_str(&line).expect("JSON frame");
+            if v["id"] == id && v.get("method").is_none() {
+                self.backlog.extend(held);
+                return v;
+            }
+            held.push(v);
+        }
+    }
+
+    /// Close stdin, as a client that goes away does, and collect the exit. A
+    /// server that does not end is killed so the test fails instead of hanging.
+    fn close(mut self) -> Output {
+        drop(self.stdin.take());
+        let ended = common::poll(SOON, || self.child.try_wait().unwrap().is_some());
+        if !ended {
+            let _ = self.child.kill();
+        }
+        self.child.wait_with_output().expect("collect the exit")
+    }
+}
+
+#[cfg(target_os = "macos")]
+const SERVICE_MANAGER: (&str, &str) = (
+    "launchctl",
+    r#"#!/bin/sh
+# `print` is the status read; the test makes the job "run" by creating $STUB_DIR/running
+if [ "$1" = print ]; then
+  if [ -f "$STUB_DIR/running" ]; then
+    printf '\tstate = running\n\tpid = 4242\n'
+    exit 0
+  fi
+  echo "Could not find service" >&2
+  exit 113
+fi
+exit 0
+"#,
+);
+
+#[cfg(not(target_os = "macos"))]
+const SERVICE_MANAGER: (&str, &str) = (
+    "systemctl",
+    r#"#!/bin/sh
+# `--user show` is the status read; the test makes the job "run" by creating $STUB_DIR/running
+if [ "$2" = show ]; then
+  if [ -f "$STUB_DIR/running" ]; then
+    echo ActiveState=active
+    echo MainPID=4242
+  else
+    echo ActiveState=inactive
+  fi
+fi
+exit 0
+"#,
+);
+
+impl Harness {
+    /// The saved tunnel `db`, with a service manager whose answer the test
+    /// flips by creating `stub/running`.
+    fn with_service_manager() -> Harness {
+        Harness::build(&[("gcloud", STUB), SERVICE_MANAGER], CONFIG, Some(TUNNELS))
+            .with_env("GTUNNEL_NO_DISCOVERY", "1")
+    }
+
+    fn start_running(&self) {
+        fs::write(self.root().join("stub/running"), "").unwrap();
+    }
+}
+
+const FAST_POLL: &[(&str, &str)] = &[("GTUNNEL_TEST_MCP_POLL_MS", "50")];
+
+fn subscribe(s: &mut McpSession, id: u64, uri: &str) -> serde_json::Value {
+    s.request(id, "resources/subscribe", serde_json::json!({"uri": uri}))
+}
+
+fn is_update(frame: &serde_json::Value) -> bool {
+    frame["method"] == "notifications/resources/updated"
+}
+
+fn assert_updated_for(frame: &serde_json::Value, uri: &str) {
+    assert!(is_update(frame), "{frame}");
+    assert_eq!(frame["params"]["uri"], uri, "{frame}");
+    assert!(
+        frame.get("id").is_none(),
+        "a notification has no id: {frame}"
+    );
+    assert_valid_in("2025-11-25", "ResourceUpdatedNotification", frame);
+    assert_valid_in("2025-06-18", "ResourceUpdatedNotification", frame);
+}
+
+#[test]
+fn initialize_advertises_subscribe_and_discover_does_not() {
+    let h = Harness::new();
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+    let caps = one_frame(&h, init)["result"]["capabilities"].clone();
+    assert_eq!(caps["resources"]["subscribe"], true, "{caps}");
+    assert_valid_in("2025-11-25", "ServerCapabilities", &caps);
+
+    let discover = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{{MODERN_META}}}}}"#
+    );
+    let caps = &one_frame(&h, &discover)["result"]["capabilities"];
+    assert_eq!(caps["resources"]["subscribe"], false, "{caps}");
+}
+
+#[test]
+fn subscribing_to_an_unknown_uri_is_invalid_params() {
+    let h = Harness::new();
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), &[]);
+    for uri in ["gtunnel://tunnels/demo/ghost/health", "gtunnel://nowhere"] {
+        let r = subscribe(&mut s, 1, uri);
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(uri), "{r}");
+    }
+    let r = s.request(2, "resources/subscribe", serde_json::json!({}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn a_modern_request_cannot_subscribe_or_unsubscribe() {
+    let h = Harness::new();
+    for method in ["resources/subscribe", "resources/unsubscribe"] {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"uri":"{HEALTH_URI}",{MODERN_META}}}}}"#
+        );
+        let r = one_frame(&h, &req);
+        assert_eq!(r["error"]["code"], -32601, "{r}");
+    }
+}
+
+#[test]
+fn subscribing_answers_an_empty_result() {
+    let h = Harness::new();
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), &[]);
+    let r = subscribe(&mut s, 1, HEALTH_URI);
+    assert_eq!(r["result"], serde_json::json!({}), "{r}");
+    let r = s.request(
+        2,
+        "resources/unsubscribe",
+        serde_json::json!({"uri": HEALTH_URI}),
+    );
+    assert_eq!(r["result"], serde_json::json!({}), "{r}");
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn a_health_change_is_pushed_once() {
+    let h = Harness::with_service_manager();
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), FAST_POLL);
+    subscribe(&mut s, 1, HEALTH_URI);
+    // The first read is the baseline: nothing is sent for it
+    assert!(s.next(Duration::from_millis(400)).is_none());
+
+    h.start_running();
+    let frame = s.next(Duration::from_secs(3)).expect("an update");
+    assert_updated_for(&frame, HEALTH_URI);
+    assert!(
+        s.next(Duration::from_millis(300)).is_none(),
+        "a state that did not change again is not news"
+    );
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn an_unsubscribed_uri_stays_quiet() {
+    let h = Harness::with_service_manager();
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), FAST_POLL);
+    subscribe(&mut s, 1, HEALTH_URI);
+    s.request(
+        2,
+        "resources/unsubscribe",
+        serde_json::json!({"uri": HEALTH_URI}),
+    );
+    h.start_running();
+    assert!(s.next(Duration::from_millis(500)).is_none());
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn deleting_a_subscribed_tunnel_says_so_once() {
+    let h = Harness::with_service_manager();
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), FAST_POLL);
+    subscribe(&mut s, 1, HEALTH_URI);
+    let r = s.request(
+        2,
+        "tools/call",
+        serde_json::json!({"name": "gtunnel_delete_tunnel", "arguments": {"name": "db"}}),
+    );
+    assert!(r["result"]["isError"] != true, "{r}");
+
+    let frame = s.next(Duration::from_secs(3)).expect("an update");
+    assert_updated_for(&frame, HEALTH_URI);
+    assert!(
+        s.next(Duration::from_millis(300)).is_none(),
+        "a deleted tunnel leaves the set after one update"
+    );
+    let r = s.request(3, "resources/read", serde_json::json!({"uri": HEALTH_URI}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn a_2024_client_can_subscribe_too() {
+    let h = Harness::with_service_manager();
+    let mut s = McpSession::start(&h, "2024-11-05", serde_json::json!({}), FAST_POLL);
+    assert_eq!(
+        s.init["result"]["capabilities"]["resources"]["subscribe"],
+        true
+    );
+    subscribe(&mut s, 1, HEALTH_URI);
+    h.start_running();
+    let frame = s.next(Duration::from_secs(3)).expect("an update");
+    assert!(is_update(&frame), "{frame}");
+    assert_eq!(frame["params"]["uri"], HEALTH_URI);
+    assert!(s.close().status.success());
+}
+
+#[test]
+fn a_session_with_a_subscription_ends_when_stdin_closes() {
+    let h = Harness::with_service_manager();
+    // A long interval: the watcher is asleep when stdin closes, so only the
+    // close can end it
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({}),
+        &[("GTUNNEL_TEST_MCP_POLL_MS", "60000")],
+    );
+    subscribe(&mut s, 1, HEALTH_URI);
+    let started = Instant::now();
+    let out = s.close();
+    assert!(out.status.success(), "{:?}", out.status);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+// Confirming a public expose. The GCP endpoint is a wiremock server with no
+// routes: it answers every call 404, so "the server was never called" is
+// provable (no recorded request) and "the expose went ahead" is too (it was
+// called, and failed there, not at the confirmation).
+
+use wiremock::MockServer;
+
+fn relay_harness(gcp: &MockServer) -> Harness {
+    // Logged in, so a call that is not stopped gets as far as the API
+    Harness::build(
+        &[("gcloud", common::LOGGED_IN_STUB)],
+        RELAY_CONFIG,
+        Some(TUNNELS),
+    )
+    .with_env("GTUNNEL_NO_DISCOVERY", "1")
+    .with_gcp(gcp)
+}
+
+const EXPOSE_CALL_ID: u64 = 5;
+
+fn send_expose(s: &mut McpSession, public: bool) {
+    s.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": EXPOSE_CALL_ID,
+        "method": "tools/call",
+        "params": {
+            "name": "gtunnel_expose_tunnel",
+            "arguments": {"name": "web", "target": "3000", "public": public},
+        },
+    }));
+}
+
+/// The next frame, which must be the confirmation request.
+fn the_question(s: &mut McpSession) -> serde_json::Value {
+    let ask = s.next(SOON).expect("an elicitation/create request");
+    assert_eq!(ask["method"], "elicitation/create", "{ask}");
+    assert!(ask["id"].is_string(), "{ask}");
+    ask
+}
+
+fn answer(s: &mut McpSession, ask: &serde_json::Value, result: serde_json::Value) {
+    s.send(serde_json::json!({"jsonrpc": "2.0", "id": ask["id"], "result": result}));
+}
+
+/// The tool call's response, skipping nothing it should not: a frame that is
+/// not the response is a failure, since no push is expected after the question.
+fn the_expose_response(s: &mut McpSession) -> serde_json::Value {
+    let frame = s.next(SOON).expect("the tool response");
+    assert!(frame.get("method").is_none(), "{frame}");
+    assert_eq!(frame["id"], EXPOSE_CALL_ID, "{frame}");
+    frame
+}
+
+async fn requests_to(gcp: &MockServer) -> usize {
+    gcp.received_requests().await.unwrap_or_default().len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_expose_asks_before_it_creates() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let before = tunnels_toml(&h);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    send_expose(&mut s, true);
+
+    let ask = the_question(&mut s);
+    assert_eq!(
+        ask["params"]["message"],
+        "Expose web publicly at https://web.example.com? Anyone on the internet can reach it.",
+        "{ask}"
+    );
+    assert!(ask["params"].get("mode").is_none(), "{ask}");
+    // The whole line, as a client of either revision would validate it
+    assert_valid_in("2025-06-18", "ElicitRequest", &ask);
+    assert_valid_in("2025-11-25", "ElicitRequest", &ask);
+    assert_eq!(tunnels_toml(&h), before, "nothing is saved before the yes");
+    assert_eq!(
+        requests_to(&gcp).await,
+        0,
+        "nothing is built before the yes"
+    );
+
+    answer(
+        &mut s,
+        &ask,
+        serde_json::json!({"action": "accept", "content": {"confirm": true}}),
+    );
+    let response = the_expose_response(&mut s);
+    // The empty GCP stand-in fails the build, which is the proof the yes
+    // let the expose proceed: the refusal text never appears
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("Not exposed"), "{response}");
+    assert!(requests_to(&gcp).await > 0, "{response}");
+    assert!(s.close().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declining_creates_nothing() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let before = tunnels_toml(&h);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    send_expose(&mut s, true);
+    let ask = the_question(&mut s);
+    answer(&mut s, &ask, serde_json::json!({"action": "decline"}));
+
+    let response = the_expose_response(&mut s);
+    let result = &response["result"];
+    assert_eq!(result["isError"], true, "{response}");
+    assert_eq!(
+        result["content"][0]["text"],
+        "Not exposed: the person declined. Nothing was created."
+    );
+    assert_eq!(kind(result), "usage", "{response}");
+    assert_valid_in("2025-11-25", "CallToolResult", result);
+    assert_eq!(tunnels_toml(&h), before);
+    assert_eq!(requests_to(&gcp).await, 0);
+    assert!(s.close().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_answer_to_the_question_creates_nothing() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let before = tunnels_toml(&h);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    send_expose(&mut s, true);
+    let ask = the_question(&mut s);
+    s.send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": ask["id"],
+        "error": {"code": -32601, "message": "no elicitation here"},
+    }));
+    let response = the_expose_response(&mut s);
+    assert_eq!(
+        response["result"]["content"][0]["text"],
+        "Not exposed: the client answered with an error. Nothing was created."
+    );
+    assert_eq!(tunnels_toml(&h), before);
+    assert_eq!(requests_to(&gcp).await, 0);
+    assert!(s.close().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_stdin_while_asked_is_a_cancel() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let before = tunnels_toml(&h);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    send_expose(&mut s, true);
+    the_question(&mut s);
+
+    let started = Instant::now();
+    // `close` kills a server still running after SOON, which fails the status
+    let out = s.close();
+    assert!(out.status.success(), "{:?}", out.status);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(tunnels_toml(&h), before);
+    assert_eq!(requests_to(&gcp).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ping_is_answered_while_an_elicitation_waits() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    send_expose(&mut s, true);
+    let ask = the_question(&mut s);
+
+    // The question is still unanswered: this response must not wait for it
+    let pong = s.request(7, "ping", serde_json::json!({}));
+    assert_eq!(pong["result"], serde_json::json!({}), "{pong}");
+
+    answer(&mut s, &ask, serde_json::json!({"action": "cancel"}));
+    let response = the_expose_response(&mut s);
+    assert_eq!(
+        response["result"]["content"][0]["text"],
+        "Not exposed: the person cancelled. Nothing was created."
+    );
+    assert!(s.close().status.success());
+}
+
+// A call that is not asked goes straight to the build, which the empty GCP
+// stand-in fails: the proof is that the response is the first frame
+async fn is_never_asked(version: &str, caps: serde_json::Value, public: bool) {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let mut s = McpSession::start(&h, version, caps, &[]);
+    send_expose(&mut s, public);
+    let response = the_expose_response(&mut s);
+    let text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("Not exposed"), "{response}");
+    assert!(s.close().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_expose_never_asks() {
+    is_never_asked("2025-11-25", serde_json::json!({"elicitation": {}}), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_2024_client_is_never_asked() {
+    is_never_asked("2024-11-05", serde_json::json!({"elicitation": {}}), true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_only_client_is_never_asked() {
+    is_never_asked(
+        "2025-11-25",
+        serde_json::json!({"elicitation": {"url": {}}}),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_modern_request_is_not_sent_an_elicitation_request() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    // Stateless: the capability rides on the request, and the question is the
+    // `input_required` result, not `elicitation/create`
+    let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gtunnel_expose_tunnel","arguments":{"name":"web","target":"3000","public":true},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{"form":{}}}}}}"#;
+    let (stdout, stderr, ok) = h.run_mcp_pipe(&format!("{req}\n"));
+    assert!(ok, "stderr: {stderr}");
+    let all = frames(&stdout);
+    assert!(
+        all.iter().all(|f| f["method"] != "elicitation/create"),
+        "{all:?}"
+    );
+    assert_eq!(all.len(), 1, "{all:?}");
+}
+
+// Confirming a public expose on 2026-07-28. There is no connection to ask on,
+// so the question is a result and the answer is the retry's `inputResponses`.
+
+mod modern_public {
+    use super::*;
+
+    fn line(caps: serde_json::Value, responses: Option<serde_json::Value>) -> String {
+        let mut params = serde_json::json!({
+            "name": "gtunnel_expose_tunnel",
+            "arguments": {"name": "web", "target": "3000", "public": true},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": caps,
+            },
+        });
+        if let Some(r) = responses {
+            params["inputResponses"] = r;
+        }
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+            .to_string()
+    }
+
+    fn form() -> serde_json::Value {
+        serde_json::json!({"elicitation": {"form": {}}})
+    }
+
+    fn accepted() -> serde_json::Value {
+        serde_json::json!({"confirm_public": {"action": "accept", "content": {"confirm": true}}})
+    }
+
+    async fn relay(working: bool) -> (MockServer, Harness) {
+        let gcp = MockServer::start().await;
+        if working {
+            mount_a_working_relay(&gcp).await;
+        }
+        let h = Harness::build(
+            &[("gcloud", common::LOGGED_IN_STUB), SERVICE_MANAGER],
+            RELAY_CONFIG,
+            Some(TUNNELS),
+        )
+        .with_env("GTUNNEL_NO_DISCOVERY", "1")
+        .with_gcp(&gcp);
+        (gcp, h)
+    }
+
+    fn only_frame(h: &Harness, req: String) -> serde_json::Value {
+        let (stdout, stderr, ok) = h.run_mcp_pipe(&format!("{req}\n"));
+        assert!(ok, "stderr: {stderr}");
+        let mut all = frames(&stdout);
+        assert_eq!(all.len(), 1, "{all:?}");
+        let frame = all.remove(0);
+        assert!(frame.get("method").is_none(), "{frame}");
+        frame
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_modern_public_expose_returns_input_required() {
+        let (gcp, h) = relay(false).await;
+        let before = tunnels_toml(&h);
+        let frame = only_frame(&h, line(form(), None));
+        let result = &frame["result"];
+        assert_eq!(result["resultType"], "input_required", "{frame}");
+        let ask = &result["inputRequests"]["confirm_public"];
+        assert_eq!(ask["method"], "elicitation/create", "{frame}");
+        assert_eq!(
+            ask["params"]["message"],
+            "Expose web publicly at https://web.example.com? Anyone on the internet can reach it."
+        );
+        assert!(ask["params"].get("mode").is_none(), "{frame}");
+        assert!(result.get("requestState").is_none(), "{frame}");
+        // A tools/call is not a CacheableResult
+        assert!(result.get("ttlMs").is_none(), "{frame}");
+        assert_valid_in("2026-07-28", "InputRequiredResult", result);
+        assert_valid_in("2026-07-28", "InputRequest", ask);
+        assert_valid_in("2026-07-28", "ElicitRequest", ask);
+        assert_eq!(tunnels_toml(&h), before, "nothing is saved before the yes");
+        assert_eq!(requests_to(&gcp).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_retry_with_an_accepted_answer_exposes() {
+        let (gcp, h) = relay(true).await;
+        let frame = only_frame(&h, line(form(), Some(accepted())));
+        let result = &frame["result"];
+        assert_eq!(result["resultType"], "complete", "{frame}");
+        assert_ne!(result["isError"], true, "{frame}");
+        assert_valid_in("2026-07-28", "CallToolResult", result);
+        assert!(requests_to(&gcp).await > 0);
+        assert!(tunnels_toml(&h).contains("web"), "{}", tunnels_toml(&h));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_retry_with_a_decline_creates_nothing() {
+        let (gcp, h) = relay(false).await;
+        let before = tunnels_toml(&h);
+        let answer = serde_json::json!({"confirm_public": {"action": "decline"}});
+        let frame = only_frame(&h, line(form(), Some(answer)));
+        let result = &frame["result"];
+        assert_eq!(result["resultType"], "complete", "{frame}");
+        assert_eq!(result["isError"], true, "{frame}");
+        assert_eq!(
+            result["content"][0]["text"],
+            "Not exposed: the person declined. Nothing was created."
+        );
+        assert_eq!(kind(result), "usage", "{frame}");
+        assert_valid_in("2026-07-28", "CallToolResult", result);
+        assert_eq!(tunnels_toml(&h), before);
+        assert_eq!(requests_to(&gcp).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_modern_client_without_the_capability_is_not_asked() {
+        let (gcp, h) = relay(false).await;
+        let frame = only_frame(&h, line(serde_json::json!({}), None));
+        assert_eq!(frame["result"]["resultType"], "complete", "{frame}");
+        assert!(frame["result"].get("inputRequests").is_none(), "{frame}");
+        // The empty GCP stand-in fails the build: the expose ran
+        assert!(requests_to(&gcp).await > 0, "{frame}");
+    }
+
+    // Review Focus 5. Nothing signs the first round, so an answer nobody asked
+    // for is as good as one that was: it comes from the client that holds the
+    // person, which is the only party that could have given it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unasked_answer_on_the_first_call_is_honoured() {
+        let (gcp, h) = relay(true).await;
+        let frame = only_frame(&h, line(form(), Some(accepted())));
+        assert_eq!(frame["result"]["resultType"], "complete", "{frame}");
+        assert!(frame["result"].get("inputRequests").is_none(), "{frame}");
+        assert!(requests_to(&gcp).await > 0);
+    }
+}
+
+// Progress while a tool works. The opt-in is a `progressToken` on the call;
+// without a usable one the single response line is all there is.
+
+fn tool_call_line(
+    id: u64,
+    tool: &str,
+    args: serde_json::Value,
+    meta: Option<serde_json::Value>,
+) -> String {
+    let mut params = serde_json::json!({"name": tool, "arguments": args});
+    if let Some(meta) = meta {
+        params["_meta"] = meta;
+    }
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+        .to_string()
+}
+
+fn is_progress(frame: &serde_json::Value) -> bool {
+    frame["method"] == "notifications/progress"
+}
+
+/// The frames of a run launched over the pipe, with the run stopped after so no
+/// test leaves a process for its one-minute TTL.
+fn run_over_pipe(name: &str, meta: Option<serde_json::Value>) -> Vec<serde_json::Value> {
+    let h = Harness::stubbed(RUN_STUB);
+    let args = serde_json::json!({"name": name, "target": "my-vm:5432", "ttl_minutes": 1});
+    let line = tool_call_line(1, "gtunnel_run_tunnel", args, meta);
+    let (stdout, stderr, ok) = h.run_mcp_pipe(&format!("{line}\n"));
+    assert!(ok, "stderr: {stderr}");
+    let out = frames(&stdout);
+    let (_, stderr, ok) = h.run_text(&["stop", name]);
+    assert!(ok, "stderr: {stderr}");
+    out
+}
+
+#[test]
+fn run_tunnel_reports_progress_before_its_result() {
+    let out = run_over_pipe("prog", Some(serde_json::json!({"progressToken": "p1"})));
+    assert_eq!(out.len(), 3, "{out:?}");
+    let (last, pushes) = out.split_last().expect("frames");
+    assert_eq!(last["id"], 1, "the response comes last: {out:?}");
+    assert_ne!(last["result"]["isError"], true, "{last}");
+    let climb: Vec<_> = pushes
+        .iter()
+        .map(|f| f["params"]["progress"].clone())
+        .collect();
+    assert_eq!(climb, vec![serde_json::json!(1), serde_json::json!(2)]);
+    for f in pushes {
+        assert!(is_progress(f), "{f}");
+        assert_eq!(f["params"]["progressToken"], "p1");
+        assert_eq!(f["params"]["total"], 2);
+        assert!(f.get("id").is_none(), "{f}");
+        assert_valid_in("2025-11-25", "ProgressNotification", f);
+        assert_valid_in("2025-06-18", "ProgressNotification", f);
+    }
+    // The pipe never initialised, so no version is known and `message` is
+    // left out; the stage names are asserted on a negotiated session below
+    assert!(pushes.iter().all(|f| f["params"].get("message").is_none()));
+}
+
+#[test]
+fn a_call_without_a_token_sends_only_its_result() {
+    let out = run_over_pipe("notoken", None);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["id"], 1);
+}
+
+#[test]
+fn a_null_token_is_ignored() {
+    let out = run_over_pipe("nulltok", Some(serde_json::json!({"progressToken": null})));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["id"], 1);
+}
+
+#[test]
+fn an_object_token_is_ignored() {
+    let out = run_over_pipe("objtok", Some(serde_json::json!({"progressToken": {}})));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_ne!(out[0]["result"]["isError"], true, "{out:?}");
+}
+
+#[test]
+fn a_modern_call_gets_progress_that_validates_in_its_revision() {
+    let meta = serde_json::json!({
+        "progressToken": 3,
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let out = run_over_pipe("modprog", Some(meta));
+    assert_eq!(out.len(), 3, "{out:?}");
+    for f in &out[..2] {
+        assert!(is_progress(f), "{f}");
+        assert_eq!(f["params"]["progressToken"], 3);
+        assert!(f["params"]["message"].is_string(), "{f}");
+        assert_valid_in("2026-07-28", "ProgressNotification", f);
+    }
+    assert_eq!(out[2]["id"], 1);
+}
+
+#[test]
+fn a_2024_session_is_sent_progress_without_a_message() {
+    let h = Harness::stubbed(RUN_STUB);
+    let mut s = McpSession::start(&h, "2024-11-05", serde_json::json!({}), &[]);
+    let args = serde_json::json!({"name": "old", "target": "my-vm:5432", "ttl_minutes": 1});
+    s.send(
+        serde_json::from_str(&tool_call_line(
+            9,
+            "gtunnel_run_tunnel",
+            args,
+            Some(serde_json::json!({"progressToken": "p"})),
+        ))
+        .unwrap(),
+    );
+    let mut pushes = Vec::new();
+    loop {
+        let f = s.next(SOON).expect("a frame");
+        if is_progress(&f) {
+            pushes.push(f);
+        } else {
+            assert_eq!(f["id"], 9, "{f}");
+            break;
+        }
+    }
+    assert_eq!(pushes.len(), 2);
+    for f in &pushes {
+        assert!(f["params"].get("message").is_none(), "{f}");
+    }
+    assert!(s.close().status.success());
+    let (_, stderr, ok) = h.run_text(&["stop", "old"]);
+    assert!(ok, "stderr: {stderr}");
+}
+
+/// A relay whose GCP side answers every call a private expose makes, so the
+/// whole of `expose_tunnel` runs: a catch-all mock per verb, shaped like
+/// `src/expose/routes.rs`'s own.
+async fn mount_a_working_relay(gcp: &MockServer) {
+    mount_a_slow_relay(gcp, Duration::ZERO).await;
+}
+
+/// [`mount_a_working_relay`] with every write held for `delay`, so a client
+/// can leave while the build is between stages.
+async fn mount_a_slow_relay(gcp: &MockServer, delay: Duration) {
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, ResponseTemplate};
+    let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
+    let done = serde_json::json!({"name": "op-1", "status": "DONE"});
+    for (verb, re, body) in [
+        (
+            "GET",
+            r".*/urlMaps/.*",
+            serde_json::json!({
+                "name": "m", "fingerprint": "fp", "hostRules": [], "pathMatchers": [],
+                "defaultService": "projects/p/global/backendServices/d"
+            }),
+        ),
+        (
+            "GET",
+            r".*/instanceGroups/.*",
+            serde_json::json!({"name": "ig", "fingerprint": "fp", "namedPorts": []}),
+        ),
+        (
+            "GET",
+            r".*/addresses/.*",
+            serde_json::json!({"name": "ip", "address": "203.0.113.7"}),
+        ),
+        ("GET", r".*/rrsets.*", serde_json::json!({"rrsets": []})),
+    ] {
+        Mock::given(method(verb))
+            .and(path_regex(re))
+            .respond_with(ok(body))
+            .mount(gcp)
+            .await;
+    }
+    for verb in ["POST", "PUT", "PATCH"] {
+        Mock::given(method(verb))
+            .respond_with(ok(done.clone()).set_delay(delay))
+            .mount(gcp)
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expose_reports_each_stage() {
+    let gcp = MockServer::start().await;
+    mount_a_working_relay(&gcp).await;
+    let h = Harness::build(
+        &[("gcloud", common::LOGGED_IN_STUB), SERVICE_MANAGER],
+        RELAY_CONFIG,
+        Some(TUNNELS),
+    )
+    .with_env("GTUNNEL_NO_DISCOVERY", "1")
+    .with_gcp(&gcp);
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), &[]);
+    s.send(
+        serde_json::from_str(&tool_call_line(
+            EXPOSE_CALL_ID,
+            "gtunnel_expose_tunnel",
+            serde_json::json!({"name": "web", "target": "3000"}),
+            Some(serde_json::json!({"progressToken": 9})),
+        ))
+        .unwrap(),
+    );
+    let mut pushes = Vec::new();
+    let response = loop {
+        let f = s.next(SOON).expect("a frame");
+        if is_progress(&f) {
+            pushes.push(f);
+        } else {
+            break f;
+        }
+    };
+    assert_eq!(response["id"], EXPOSE_CALL_ID, "{response}");
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let steps: Vec<(i64, &str)> = pushes
+        .iter()
+        .map(|f| {
+            (
+                f["params"]["progress"].as_i64().unwrap(),
+                f["params"]["message"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            (1, "reserving the address"),
+            (2, "adding the route"),
+            (3, "installing the service"),
+            (4, "checking the certificate"),
+        ]
+    );
+    for f in &pushes {
+        assert_eq!(f["params"]["progressToken"], 9);
+        assert_eq!(f["params"]["total"], 4);
+        assert_valid_in("2025-11-25", "ProgressNotification", f);
+    }
+    // Nothing follows the response
+    assert!(s.next(Duration::from_millis(300)).is_none());
+    assert!(s.close().status.success());
+}
+
+/// The responses to `calls` pairs of an expose then a ping, sent back to back
+/// without waiting, as the ids they arrive in.
+fn ids_of_expose_ping_pairs(s: &mut McpSession, calls: u64, public: bool) -> Vec<u64> {
+    for i in 0..calls {
+        s.send(serde_json::json!({
+            "jsonrpc": "2.0", "id": 100 + i, "method": "tools/call",
+            "params": {
+                "name": "gtunnel_expose_tunnel",
+                "arguments": {"name": "web", "target": "3000", "public": public},
+            },
+        }));
+        s.send(serde_json::json!({"jsonrpc": "2.0", "id": 200 + i, "method": "ping"}));
+    }
+    (0..calls * 2)
+        .map(|_| s.next(SOON).expect("a response")["id"].as_u64().unwrap())
+        .collect()
+}
+
+fn in_send_order(calls: u64) -> Vec<u64> {
+    (0..calls).flat_map(|i| [100 + i, 200 + i]).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_without_elicitation_gets_its_responses_in_the_order_it_asked() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let mut s = McpSession::start(&h, "2025-11-25", serde_json::json!({}), &[]);
+    assert_eq!(
+        ids_of_expose_ping_pairs(&mut s, 20, false),
+        in_send_order(20)
+    );
+    assert!(s.close().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_expose_by_a_client_that_can_elicit_keeps_its_place_in_the_queue() {
+    let gcp = MockServer::start().await;
+    let h = relay_harness(&gcp);
+    let mut s = McpSession::start(
+        &h,
+        "2025-11-25",
+        serde_json::json!({"elicitation": {}}),
+        &[],
+    );
+    assert_eq!(
+        ids_of_expose_ping_pairs(&mut s, 20, false),
+        in_send_order(20)
+    );
+    assert!(s.close().status.success());
+}
+
+/// A client that reads one progress line and then closes its end of stdout
+/// must not cut the call short: the build ends committed, with no reservation
+/// left for `doctor` to clear.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expose_finishes_when_the_client_stops_reading_mid_call() {
+    use std::io::{BufRead, BufReader};
+    let gcp = MockServer::start().await;
+    mount_a_slow_relay(&gcp, Duration::from_millis(400)).await;
+    let h = Harness::build(
+        &[("gcloud", common::LOGGED_IN_STUB), SERVICE_MANAGER],
+        RELAY_CONFIG,
+        Some(TUNNELS),
+    )
+    .with_env("GTUNNEL_NO_DISCOVERY", "1")
+    .with_gcp(&gcp);
+    let mut child = h
+        .command(&["mcp"], &[])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn gtunnel mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let init = serde_json::json!({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "t", "version": "0"},
+        },
+    });
+    writeln!(stdin, "{init}").unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        tool_call_line(
+            EXPOSE_CALL_ID,
+            "gtunnel_expose_tunnel",
+            serde_json::json!({"name": "web", "target": "3000"}),
+            Some(serde_json::json!({"progressToken": 9})),
+        )
+    )
+    .unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    assert!(line.contains("notifications/progress"), "{line}");
+
+    // Gone, mid-call: the next frame the server writes has nowhere to go
+    drop(stdout);
+    drop(stdin);
+    let ended = common::poll(Duration::from_secs(20), || {
+        child.try_wait().unwrap().is_some()
+    });
+    if !ended {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    assert!(ended && status.success(), "{status:?}");
+
+    let saved = tunnels_toml(&h);
+    assert!(saved.contains("name = \"web\""), "{saved}");
+    assert!(!saved.contains("reservations"), "{saved}");
+    // The url map is written after the first progress line and the
+    // certificate is read last: both happened though no one was listening
+    let calls = gcp.received_requests().await.unwrap_or_default();
+    let seen = |verb: &str, part: &str| {
+        calls
+            .iter()
+            .any(|r| r.method.as_str() == verb && r.url.path().contains(part))
+    };
+    assert!(seen("PUT", "urlMaps"), "the route was never added");
+    assert!(seen("GET", "certificates"), "the last stage never ran");
 }

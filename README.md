@@ -35,7 +35,7 @@ It orchestrates gcloud instead of reimplementing Google's protocols.
 | **Supervision** | Each tunnel is a user service (launchd on macOS, systemd `--user` on Linux): one supervisor around one gcloud child, one log per tunnel. It outlives the terminal, restarts on failure and can start at login. A **machine watchdog** checks every tunnel every 30s and restarts one that is up but refusing connections |
 | **TUI** | The daily surface: every tunnel with live latency, active connections, load-balancer request counts and its own log |
 | **CLI** | The same ground for scripts, from `gtunnel add` to `gtunnel doctor --fix`, with `--json` where a script needs it |
-| **MCP** | `gtunnel mcp`, a stdio server with 14 tools and 2 resources: an agent lists, starts, exposes and diagnoses tunnels. An expose stays private unless the agent asks for a public one. An agent skill ships in the repo |
+| **MCP** | `gtunnel mcp`, a stdio server with 14 tools, 2 resources and 1 resource template: an agent lists, starts, exposes and diagnoses tunnels. An expose stays private unless the agent asks for a public one, and a client that supports elicitation is asked to confirm it. An agent skill ships in the repo |
 
 All three surfaces share the per-account tunnel list and the same health probe.
 

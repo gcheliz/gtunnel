@@ -80,12 +80,14 @@ pub fn modern_version(params: Option<&Value>) -> Result<Option<&'static str>, Js
 /// for a method whose result is not a `CacheableResult`.
 ///
 /// The tool and resource lists and the discover document are fixed for a
-/// binary, so an hour is safe; `resources/read` serves live tunnel and account
+/// binary (the template list included), so an hour is safe; `resources/read` serves live tunnel and account
 /// state, so it must never be reused. Every one is `private` (see
 /// [`stamp_cacheable`]) because that state belongs to one user.
 pub fn cache_ttl_ms(method: &str) -> Option<u64> {
     match method {
-        "server/discover" | "tools/list" | "resources/list" => Some(3_600_000),
+        "server/discover" | "tools/list" | "resources/list" | "resources/templates/list" => {
+            Some(3_600_000)
+        }
         "resources/read" => Some(0),
         _ => None,
     }
@@ -102,11 +104,19 @@ pub fn stamp_cacheable(method: &str, mut result: Value) -> Value {
     result
 }
 
+/// The question a stateless server asks in place of a result. No
+/// `requestState`: the retry re-sends the arguments, so the server holds
+/// nothing between the rounds and has nothing to sign.
+pub fn stamp_input_required(requests: serde_json::Map<String, Value>) -> Value {
+    serde_json::json!({"resultType": "input_required", "inputRequests": requests})
+}
+
 /// Stamps a modern result: `resultType` and the server identity, merged into
-/// any `_meta` the result already has.
+/// any `_meta` the result already has. A `resultType` already present stays,
+/// or every `input_required` would be rewritten to `complete`.
 pub fn stamp_modern(mut result: Value) -> Value {
     if let Some(obj) = result.as_object_mut() {
-        obj.insert("resultType".into(), "complete".into());
+        obj.entry("resultType").or_insert_with(|| "complete".into());
         let meta = obj
             .entry("_meta")
             .or_insert_with(|| Value::Object(Default::default()));
@@ -428,6 +438,18 @@ pub struct ResourceDefinition {
     pub mime_type: Option<String>,
 }
 
+/// An RFC 6570 URI template a client can fill in to read a resource that is
+/// one of many, so a tunnel is addressable without listing every one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceTemplate {
+    pub uri_template: String,
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub mime_type: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResourceContent {
     pub uri: String,
@@ -600,5 +622,22 @@ mod modern_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stamp_modern_keeps_an_existing_result_type() {
+        let kept = stamp_modern(json!({"resultType": "input_required"}));
+        assert_eq!(kept["resultType"], "input_required");
+        assert_eq!(stamp_modern(json!({}))["resultType"], "complete");
+    }
+
+    #[test]
+    fn an_input_required_result_names_its_requests_and_no_state() {
+        let mut requests = serde_json::Map::new();
+        requests.insert("k".into(), json!({"method": "elicitation/create"}));
+        let out = stamp_input_required(requests);
+        assert_eq!(out["resultType"], "input_required");
+        assert_eq!(out["inputRequests"]["k"]["method"], "elicitation/create");
+        assert!(out.get("requestState").is_none());
     }
 }

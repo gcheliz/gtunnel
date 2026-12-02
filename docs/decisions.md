@@ -646,3 +646,27 @@ unknown until it is counted (`grep -a -c "skipping gcloud's connection check"` o
 A closed port or a revoked IAM binding found on that one restart surfaces on the first client
 connection instead of at start: the watchdog's probe catches it and its asked restart checks
 again; without the watchdog it stays a refusing listener until a person restarts it.
+
+## 26. MCP push is split by protocol era
+
+**Status:** Accepted, 2026-12-02.
+
+The MCP server can now push to a client that asks: a tunnel's health when it changes, progress
+during `gtunnel_run_tunnel` and `gtunnel_expose_tunnel`, and a question before a public expose.
+The handshake revisions and the stateless one define these differently, so each era gets the
+mechanism its own schema has, and a client that declares none of them sees the old server.
+
+| Feature | `2024-11-05` to `2025-11-25` | `2026-07-28` |
+|---|---|---|
+| Health changes | `resources/subscribe` and `notifications/resources/updated` | Not served. `subscriptions/listen` replaces `resources/subscribe` there, and `subscribe` stays `false` until it is built |
+| Progress | `notifications/progress` for a string or integer `progressToken` | The same |
+| Public-expose question | `elicitation/create`, from `2025-06-18`, without `mode` (unknown in `2025-06-18`) | An `input_required` result; the client retries the same call with `inputResponses.confirm_public` |
+
+The stateless retry carries no `requestState`, signed or not. The retry sends the whole
+arguments again, so there is no server state to protect. A client that puts an accepting
+`inputResponses.confirm_public` on its first call skips the question, and that is accepted: the
+answer comes from the same client that would have relayed the person's answer, so a signature
+proves nothing that client could not already say.
+
+The cost. One process now has three tasks and a writer that alone owns stdout, where it had one
+loop. A subscribed running tunnel costs one probe connection to its local port every 5 seconds.
