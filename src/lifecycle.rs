@@ -967,7 +967,7 @@ mod tests {
         let settings = crate::settings::current();
         assert!(
             settings.notifications,
-            "GTUNNEL_NOTIFICATIONS overrides the file"
+            "GTUNNEL_NOTIFICATIONS or GTUNNEL_NO_NOTIFY overrides the file"
         );
         assert_eq!(
             settings.notification_backend,
