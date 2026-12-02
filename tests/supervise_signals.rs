@@ -263,6 +263,232 @@ fn a_group_left_by_a_killed_supervisor_is_swept_before_the_next_spawn() {
     assert!(!dir.path().join("com.gtunnel.dev.db.pgid").exists());
 }
 
+/// A process group the test leaves for a supervisor to find, killed when the
+/// test ends whatever it saw: a supervisor that mishandles the sweep must cost
+/// a failed assertion, not a sleeper left running on the machine.
+struct Stale(i32);
+
+impl Drop for Stale {
+    fn drop(&mut self) {
+        // SAFETY: the id names a group this test made; a gone group is ESRCH.
+        unsafe { libc::kill(-self.0, libc::SIGKILL) };
+    }
+}
+
+/// What a SIGKILLed supervisor leaves behind: a leader that is gone and one
+/// member of its group, running `member`. Returns the group and the member's
+/// pid once the member says it is ready, with the group written down beside
+/// the ready file as the supervisor writes it. A leader that is gone has no
+/// start token to check, so the entry carries a placeholder like the sweep
+/// reads for one.
+fn leave_member(dir: &std::path::Path, member: &str) -> (Stale, i32) {
+    use std::os::unix::process::CommandExt;
+    let script = dir.join("member.sh");
+    fs::write(&script, member.replace("{dir}", dir.to_str().unwrap())).unwrap();
+    // The member's output is redirected so it does not hold the leader's pipe
+    // open, which would keep the read below from ever seeing the end
+    let mut leader = Command::new("sh")
+        .arg("-c")
+        .arg(format!("sh {} >/dev/null 2>&1 & echo $!", script.display()))
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("leader");
+    let mut text = String::new();
+    leader
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut text)
+        .expect("read");
+    leader.wait().expect("reap");
+    let member: i32 = text.trim().parse().expect("the member's pid");
+    let group = Stale(leader.id() as i32);
+    assert!(
+        poll(BOUND, || dir.join("member.ready").exists()),
+        "the member never got as far as its trap"
+    );
+    fs::write(
+        dir.join("run/t.pgid"),
+        format!("{} 0.000000\n", leader.id()),
+    )
+    .unwrap();
+    (group, member)
+}
+
+#[test]
+fn the_group_of_a_running_child_is_written_down_with_its_leaders_start_token() {
+    let (_keep, dir) = run_dir();
+    let mut sup = Supervisor::start_listener_in(
+        &dir,
+        "echo $$ > {dir}/leader; exec sleep 30",
+        LISTENER_FLAGS,
+    );
+    assert!(
+        poll(BOUND, || dir.join("run/t.pgid").exists()
+            && fs::read_to_string(dir.join("leader"))
+                .is_ok_and(|t| t.ends_with('\n'))),
+        "no group was recorded while the child ran"
+    );
+    let leader = fs::read_to_string(dir.join("leader")).unwrap();
+    let recorded = fs::read_to_string(dir.join("run/t.pgid")).unwrap();
+    let mut words = recorded.split_whitespace();
+    // The child leads its own group, so its pid is the group's id
+    assert_eq!(words.next(), Some(leader.trim()), "{recorded:?}");
+    assert!(
+        words.next().is_some_and(|token| !token.is_empty()),
+        "without the leader's start token a later sweep cannot tell a reused id: {recorded:?}"
+    );
+    sup.term();
+    exits(&mut sup);
+    assert!(
+        !dir.join("run/t.pgid").exists(),
+        "a group that was swept is forgotten"
+    );
+}
+
+#[test]
+fn a_group_recorded_by_a_supervisor_that_was_killed_is_swept_by_the_next_one() {
+    // The record is the only thing that lets the next supervisor find the
+    // group, so this runs the whole path: written by one, read by the other
+    let (_keep, dir) = run_dir();
+    let mut first = Supervisor::start_listener_in(
+        &dir,
+        "sleep 30 >/dev/null & echo $! > {dir}/member; wait",
+        LISTENER_FLAGS,
+    );
+    assert!(
+        poll(BOUND, || dir.join("run/t.pgid").exists()
+            && fs::read_to_string(dir.join("member"))
+                .is_ok_and(|t| t.ends_with('\n'))),
+        "the first supervisor never got its child running"
+    );
+    let member: i32 = fs::read_to_string(dir.join("member"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let recorded = fs::read_to_string(dir.join("run/t.pgid")).unwrap();
+    let _group = Stale(recorded.split_whitespace().next().unwrap().parse().unwrap());
+    first.child.kill().expect("SIGKILL");
+    first.child.wait().expect("reap");
+    assert!(alive(member), "SIGKILL of the supervisor leaves its group");
+
+    let mut second = Supervisor::start_listener_in(&dir, "exit 1", LISTENER_FLAGS);
+    assert_eq!(exits(&mut second), Some(1));
+    assert!(
+        poll(Duration::from_secs(2), || !alive(member)),
+        "the stale group's member survived the next supervisor"
+    );
+}
+
+#[test]
+fn a_group_whose_leader_is_not_the_recorded_process_is_left_alone() {
+    // The id alone proves nothing: after a reboot the number may name anyone's
+    // process, and signalling it would kill something that is not ours
+    use std::os::unix::process::CommandExt;
+    let (_keep, dir) = run_dir();
+    let mut stranger = Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("stranger");
+    let _group = Stale(stranger.id() as i32);
+    fs::write(
+        dir.join("run/t.pgid"),
+        format!("{} not-this-leaders-start-token\n", stranger.id()),
+    )
+    .unwrap();
+    let mut sup = Supervisor::start_listener_in(&dir, "exit 1", LISTENER_FLAGS);
+    assert_eq!(exits(&mut sup), Some(1));
+    assert!(
+        stranger.try_wait().unwrap().is_none(),
+        "a process the record does not name was signalled"
+    );
+    assert!(
+        !dir.join("run/t.pgid").exists(),
+        "the record is spent either way"
+    );
+}
+
+#[test]
+fn a_stale_member_that_needs_time_to_wind_down_gets_the_grace_before_sigkill() {
+    // gcloud releases its port in the TERM handler, so a KILL sent at once
+    // leaves the port to the server's idle timeout
+    let (_keep, dir) = run_dir();
+    let (_group, member) = leave_member(
+        &dir,
+        "trap 'sleep 0.4; echo done > {dir}/wound-down; exit 0' TERM\n\
+         echo ready > {dir}/member.ready\n\
+         while :; do sleep 1; done\n",
+    );
+    let mut sup = Supervisor::start_listener_in(&dir, "exit 1", LISTENER_FLAGS);
+    assert_eq!(exits(&mut sup), Some(1));
+    assert!(
+        dir.join("wound-down").exists(),
+        "the member was killed before its handler finished"
+    );
+    assert!(poll(Duration::from_secs(1), || !alive(member)));
+}
+
+#[test]
+fn a_stale_member_that_ignores_term_is_killed_when_the_grace_runs_out() {
+    // Bounded by `exits`: a sweep that waits for the group to leave on its own
+    // never returns, and the tunnel never starts again
+    let (_keep, dir) = run_dir();
+    let (_group, member) = leave_member(
+        &dir,
+        "trap '' TERM\necho ready > {dir}/member.ready\nwhile :; do sleep 1; done\n",
+    );
+    let began = Instant::now();
+    let mut sup = Supervisor::start_listener_in(&dir, "exit 1", LISTENER_FLAGS);
+    assert_eq!(exits(&mut sup), Some(1), "{}", sup.stderr());
+    assert!(
+        began.elapsed() >= Duration::from_secs(2),
+        "killed before the grace ran out: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        poll(Duration::from_secs(1), || !alive(member)),
+        "a member that ignores TERM was left holding the port"
+    );
+}
+
+#[test]
+fn the_probe_ledger_is_opened_beside_the_ready_file_while_the_child_runs() {
+    // Found by what the installer wrote down, not by the supervisor's own
+    // environment: the two differ when a service manager starts it
+    let (_keep, dir) = run_dir();
+    let mut sup = Supervisor::start_listener_in(&dir, "exec sleep 30", LISTENER_FLAGS);
+    assert!(
+        poll(BOUND, || dir.join("run/probes/15001").exists()),
+        "no ledger for port 15001 beside the ready file"
+    );
+    assert!(
+        !dir.join("config/run/probes/15001").exists(),
+        "the ledger followed the environment, not the ready file"
+    );
+    sup.term();
+    exits(&mut sup);
+    assert!(
+        !dir.join("run/probes/15001").exists(),
+        "closed with the supervisor"
+    );
+}
+
+#[test]
+fn without_a_ready_file_the_probe_ledger_is_opened_in_the_config_directory() {
+    let (_keep, dir) = run_dir();
+    let mut sup = Supervisor::start_listener_in(&dir, "exec sleep 30", &["--port", "15001"]);
+    assert!(
+        poll(BOUND, || dir.join("config/run/probes/15001").exists()),
+        "no ledger for port 15001 in the config directory"
+    );
+    sup.term();
+    exits(&mut sup);
+}
+
 // gcloud's own account of a session IAP would not resume: one refusal, and then
 // nothing but retries for as long as it is left alone
 const REFUSED: &str = "echo \"WARNING: [3] Error while connecting [4077: 'takeover']\" >&2; \
@@ -376,6 +602,10 @@ fn a_network_change_ends_the_outage_wait_early() {
     );
     assert_eq!(sup.child.wait().unwrap().code(), Some(1));
     assert!(sup.stderr().contains(CHANGED));
+    assert!(
+        !sup.stderr().contains("did not hold"),
+        "the first early end has no earlier one to blame"
+    );
     // Counted as it always was, and never a failure of the tunnel
     assert_eq!(
         fs::read_to_string(sup.dir.join("run/crash.netfails")).unwrap(),
@@ -443,6 +673,24 @@ fn the_switch_off_keeps_the_full_wait() {
         began.elapsed()
     );
     assert!(!sup.stderr().contains("network changed"));
+}
+
+#[test]
+fn a_switched_off_watch_does_not_blame_an_early_retry_it_never_made() {
+    // The marker is spent either way, but the line tells a person to expect a
+    // watch that is off, so it would send them to the wrong setting
+    let mut sup = Supervisor::start_offline_with(
+        "1",
+        &[
+            ("GTUNNEL_RESTART_BASE_BACKOFF", "1s"),
+            ("GTUNNEL_RESTART_NETWORK_CHANGE", "off"),
+        ],
+        |dir| fs::write(dir.join("run/crash.netearly"), "").unwrap(),
+    );
+    assert_eq!(exits(&mut sup), Some(1));
+    let err = sup.stderr();
+    assert!(!err.contains("did not hold"), "{err}");
+    assert!(!sup.dir.join("run/crash.netearly").exists(), "{err}");
 }
 
 #[test]
