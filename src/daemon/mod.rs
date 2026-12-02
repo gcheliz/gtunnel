@@ -2189,6 +2189,18 @@ mod tests {
         ));
     }
 
+    // The label every command asks the host's service manager about; the
+    // backend's own spelling is pinned above, this pins that the host uses it
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_host_label_off_macos_is_the_systemd_unit_name() {
+        assert_eq!(platform_label("dev", "db"), "gtunnel-dev-db.service");
+        assert_eq!(
+            platform_label("prod-eu", "api"),
+            "gtunnel-prod-eu-api.service"
+        );
+    }
+
     // The joined "<account>-<name>" label cannot be split back apart
     // ("prod-eu-api" is ambiguous), so both parts stay separate
     #[test]
