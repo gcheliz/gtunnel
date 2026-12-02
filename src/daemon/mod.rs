@@ -2699,7 +2699,22 @@ mod tests {
             "[watch]\ninterval = \"45s\"\n",
         )
         .expect("write config");
-        assert_eq!(watch_interval_secs(), 45);
+        assert_eq!(without_watch_interval_var(watch_interval_secs), 45);
+    }
+
+    /// `f` with `GTUNNEL_WATCH_INTERVAL` unset, so a developer's own value
+    /// cannot outrank the config file under test. The caller holds a
+    /// `TempConfigDir`, whose lock guards the environment.
+    fn without_watch_interval_var<R>(f: impl FnOnce() -> R) -> R {
+        let prev = std::env::var_os("GTUNNEL_WATCH_INTERVAL");
+        // SAFETY: the caller's TempConfigDir holds CONFIG_DIR_LOCK.
+        unsafe { std::env::remove_var("GTUNNEL_WATCH_INTERVAL") };
+        let out = f();
+        if let Some(p) = prev {
+            // SAFETY: the lock is still held.
+            unsafe { std::env::set_var("GTUNNEL_WATCH_INTERVAL", p) };
+        }
+        out
     }
 
     #[cfg(target_os = "macos")]
@@ -2741,7 +2756,7 @@ mod tests {
         .expect("write config");
         let program = std::path::Path::new("/usr/local/bin/gtunnel");
 
-        let text = render_watchdog(program).expect("render");
+        let text = without_watch_interval_var(|| render_watchdog(program)).expect("render");
 
         assert!(
             text.contains("<string>com.gtunnel.watchdog</string>"),
