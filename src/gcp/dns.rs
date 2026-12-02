@@ -239,4 +239,33 @@ mod tests {
         .expect("find");
         assert_eq!(got, None);
     }
+
+    // The zone's answer is filtered again by name and by type together: a
+    // record that shares only one of the two is another record
+    #[tokio::test]
+    async fn find_record_set_ignores_a_record_that_shares_only_the_name_or_only_the_type() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "rrsets": [
+                    {"name": "api.dev.example.com.", "type": "TXT", "ttl": 60,
+                     "rrdatas": ["\"v=1\""]},
+                    {"name": "other.dev.example.com.", "type": "A", "ttl": 60,
+                     "rrdatas": ["34.1.2.9"]}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let got = find_record_set(
+            &GcpClient::for_mock(&server),
+            "p",
+            "example-dev",
+            "api.dev.example.com.",
+            "A",
+        )
+        .await
+        .expect("find");
+        assert_eq!(got, None);
+    }
 }
