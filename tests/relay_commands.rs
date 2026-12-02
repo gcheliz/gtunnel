@@ -157,6 +157,87 @@ async fn relay_up_with_several_dns_zones_lists_them_and_takes_the_first() {
     assert!(stdout.contains("Cancelled"), "{stdout}");
 }
 
+/// `gtunnel` run with `input` on its standard input, which is how a person
+/// answers the questions it asks.
+fn run_answering(h: &Harness, args: &[&str], input: &str) -> std::process::Output {
+    use std::io::Write;
+    let mut child = h
+        .command(args, &[])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run gtunnel");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("answer");
+    child.wait_with_output().expect("gtunnel ends")
+}
+
+async fn two_dns_zones() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{PROJECT}/managedZones")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"managedZones": [
+                {"name": "example-zone", "dnsName": "example.com."},
+                {"name": "example-org-zone", "dnsName": "example.org."},
+            ]})),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_second_listed_dns_zone_can_be_chosen_by_its_number() {
+    let server = two_dns_zones().await;
+    let h = harness(&server, CONFIG);
+    // The zone, then the answer to "Create it?"
+    let out = run_answering(&h, &["relay", "up"], "2\nn\n");
+    let stdout = ok(&out);
+    assert!(stdout.contains("Cancelled"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dns_zone_number_outside_the_list_is_refused_by_name() {
+    let server = two_dns_zones().await;
+    let h = harness(&server, CONFIG);
+    for choice in ["0", "3"] {
+        let out = run_answering(&h, &["relay", "up"], &format!("{choice}\n"));
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{choice}: {}",
+            text(&out.stderr)
+        );
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains(&format!("'{choice}' is not one of the listed numbers")),
+            "{stderr}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_dns_zone_is_taken_without_a_question() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{PROJECT}/managedZones")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"managedZones": [{"name": "example-zone", "dnsName": "example.com."}]}),
+        ))
+        .mount(&server)
+        .await;
+    let h = harness(&server, CONFIG);
+    let stdout = ok(&run_answering(&h, &["relay", "up"], "n\n"));
+    assert!(!stdout.contains("Cloud DNS managed zones"), "{stdout}");
+    assert!(stdout.contains("Cancelled"), "{stdout}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn relay_down_asks_first_and_keeps_the_relay() {
     let server = MockServer::start().await;
