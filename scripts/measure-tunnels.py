@@ -236,10 +236,13 @@ def _kill_group(child):
 def time_listening(argv, deadline=90.0):
     """Seconds from launching argv to its listening line, then stop it and its own children.
     A command that exits first gives its exit code and last output line."""
+    # gcloud prints its listening line to stdout, which Python holds in a buffer when
+    # stdout is a pipe; unbuffered, the line arrives when it is printed.
+    env = dict(os.environ, PYTHONUNBUFFERED="1")
     began = time.perf_counter()
     try:
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                                 stderr=subprocess.STDOUT, text=True, start_new_session=True, env=env)
     except OSError as err:
         return {"error": str(err), "exit": None}
     lines = queue.Queue()

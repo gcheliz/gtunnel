@@ -106,6 +106,14 @@ class TimeListening(unittest.TestCase):
         self.assertLess(r["seconds"], 2)
         self.assertLess(time.perf_counter() - began, 5, "the child was not killed after listening")
 
+    def test_time_listening_sees_a_listening_line_a_python_child_left_in_its_stdout_buffer(self):
+        # gcloud prints `Listening on port [N].` with log.out, to stdout, which Python
+        # block-buffers when it is a pipe, and then keeps running.
+        r = m.time_listening([sys.executable, "-c",
+            "import time; print('Listening on port [1].'); time.sleep(30)"], 5)
+        self.assertIn("seconds", r, r)
+        self.assertLess(r["seconds"], 2)
+
     def test_time_listening_reports_a_command_that_dies_first(self):
         r = m.time_listening([sys.executable, "-c", "import sys; print('ERROR: 4003', file=sys.stderr); sys.exit(1)"], 5)
         self.assertEqual(r["exit"], 1)
