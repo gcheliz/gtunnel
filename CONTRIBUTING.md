@@ -51,6 +51,10 @@ you push and you will not be surprised:
 | Verify documentation versions (Linux test job) | an install snippet, `--version` sample or landing-page marker that does not quote the version in `Cargo.toml` |
 | `pr-title` | a pull request title that is not a conventional commit subject, since the squash uses it as the message on `main` |
 
+A `coverage` job also reports line coverage in its summary and fails below 89%. It is
+not required to merge, so read it rather than wait on it. To reproduce it, run
+`cargo llvm-cov nextest --profile ci --summary-only`.
+
 All checks must be green and the branch must be up to date with `main` before a
 pull request can merge. Enable auto-merge and GitHub will do it for you when they pass.
 

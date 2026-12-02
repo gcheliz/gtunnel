@@ -178,6 +178,10 @@ Every action is pinned to a commit SHA with `persist-credentials: false`, the wo
 token is read-only, and only the release job is granted `contents: write`. The release
 build uses no cache, so a pull request run cannot decide what a release is built from.
 
+Coverage is reported but not required. The `coverage` job lives in its own workflow, not in
+`ci.yml`, because `release.yml` calls `ci.yml` as its gate and a coverage dip must not hold a
+release. Its floor guards against a drop; it is not a target.
+
 ## 11. Release assets are named for the machine, not the target triple
 
 **Status:** Accepted, 0.1.0 (2026-10-24)
@@ -413,7 +417,7 @@ because it holds nothing.
 
 ## 20. Restarts belong to launchd and systemd, and readiness is a file
 
-**Status:** Accepted, 2026-10-28, amended 2026-10-28 (the supervisor stops a job that spends its restart budget, #229), amended 2026-10-30 (a network outage is waited out, never counted, #370)
+**Status:** Accepted, 2026-10-28, amended 2026-10-28 (the supervisor stops a job that spends its restart budget, #229), amended 2026-10-30 (a network outage is waited out, never counted, #370), amended 2026-12-01 (a network change ends the wait, #528)
 
 A tunnel's supervisor runs gcloud once and exits with gcloud's status, or 1 when gcloud exits 0
 without being asked to stop (#428). Restarting it is the service manager's job, with fixed settings, and gtunnel does not speak `sd_notify` (#209).
@@ -477,11 +481,12 @@ An outage says nothing about a tunnel, so neither the supervisor nor the watchdo
 | A service manager that errors or times out | `Unknown`, not `Stopped`. A manager that answers "not loaded" is still `Stopped` |
 | A tunnel that was just started | Running, no ready file yet, and the supervisor spawned gcloud less than `start_deadline` ago is `Unknown`, not wedged |
 | A failure stored before the laptop slept | The breaker keeps the time of its last failure; one older than two watch intervals is forgotten before the next is counted. Older breaker files load with no time |
+| A network change during the wait | The supervisor watches the routing socket while it waits (`PF_ROUTE` on macOS, `NETLINK_ROUTE` on Linux, opened for the wait only), settles 2 s, asks the same gate, and retries after a draw from 0-5 s, never past the wait's end. Nothing is counted differently; a captive portal still passes the gate. An early end leaves `run/<label>.netearly`; if the run after it dies before `min_uptime`, the next wait ignores changes and runs in full, so a captive portal or a noisy routing socket cannot hold the retries at a few seconds. A run that lives `min_uptime` removes the file. `restart.network_change = false` turns it off (#528) |
 
 The cost: a captive portal accepts the connection to IAP and fails later, so the gate reads
 it as reachable and the tunnels are judged as usual. A permanent fault that prints a network
 line, such as a wrong hostname behind a DNS error, is retried at the longest wait instead of
-being parked.
+being parked. A captive portal can now end a wait early, and then every other wait at most, while the waits keep growing.
 
 ## 21. An instance's zone is looked up, not asked for
 

@@ -36,12 +36,13 @@ pub struct RuntimeInfo {
 /// `GTUNNEL_RESTART_*` is set when the service is written is written into it,
 /// the way the log level rides on the command line, so the override a person
 /// exported is the one the supervisor sees.
-const RESTART_VARS: [&str; 5] = [
+const RESTART_VARS: [&str; 6] = [
     "GTUNNEL_RESTART_MAX_RESTARTS",
     "GTUNNEL_RESTART_WINDOW",
     "GTUNNEL_RESTART_MIN_UPTIME",
     "GTUNNEL_RESTART_BASE_BACKOFF",
     "GTUNNEL_RESTART_MAX_BACKOFF",
+    "GTUNNEL_RESTART_NETWORK_CHANGE",
 ];
 
 /// The gcloud, proxy and CA variables a supervised gcloud needs and a service
@@ -251,6 +252,12 @@ pub fn net_failures_beside(marker: &std::path::Path) -> PathBuf {
     marker.with_extension("netfails")
 }
 
+/// Present when the last network wait ended early on a network change. The
+/// next wait, if the run between them died fast, runs in full.
+pub fn net_early_beside(marker: &std::path::Path) -> PathBuf {
+    marker.with_extension("netearly")
+}
+
 /// Forget a spent budget: the marker that says why the job is down and the
 /// count that produced it. `start` and `delete` both want exactly this.
 pub fn clear_crash_state(marker: &std::path::Path) {
@@ -258,6 +265,7 @@ pub fn clear_crash_state(marker: &std::path::Path) {
     let _ = std::fs::remove_file(restart_history_beside(marker));
     let _ = std::fs::remove_file(busy_beside(marker));
     let _ = std::fs::remove_file(net_failures_beside(marker));
+    let _ = std::fs::remove_file(net_early_beside(marker));
 }
 
 /// Whether this tunnel's supervisor stopped on purpose for a spent budget.
@@ -798,6 +806,7 @@ mod tests {
             super::restart_history_beside(&marker),
             super::net_failures_beside(&marker),
             super::busy_beside(&marker),
+            super::net_early_beside(&marker),
         ];
         for f in &files {
             std::fs::write(f, "1\n").expect("write");
@@ -1513,6 +1522,18 @@ mod tests {
             env.iter().any(|(k, v)| k == "PYTHONUNBUFFERED" && v == "1"),
             "gcloud is Python and its stdout block-buffers into a redirected \
              file, so a tunnel's lines arrive 4 KiB at a time or at exit\n{env:?}"
+        );
+    }
+
+    #[test]
+    fn turning_off_the_network_change_watch_reaches_the_service() {
+        let get =
+            |name: &str| (name == "GTUNNEL_RESTART_NETWORK_CHANGE").then(|| "off".to_string());
+        let env = daemon_env_with(std::path::Path::new("/opt/homebrew/bin/gcloud"), &get);
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "GTUNNEL_RESTART_NETWORK_CHANGE" && v == "off"),
+            "the supervisor reads it, and a service starts with no shell\n{env:?}"
         );
     }
 

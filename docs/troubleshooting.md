@@ -520,19 +520,26 @@ tunnels are kept, not stopped. They come back by themselves when the network doe
 | Layer | During the outage | When the network returns |
 |---|---|---|
 | Watchdog | Each pass first connects to `tunnel.cloudproxy.app:443`. If that fails, no tunnel is judged and no breaker moves | The next pass judges tunnels as usual |
-| Supervisor | gcloud exits on a network or timeout line. The job waits a random time from zero up to 10 s, then up to 20, 40, and up to 5 minutes, and starts again. None of it counts toward the restart budget | The first start that lives past `min_uptime` clears the wait |
+| Supervisor | gcloud exits on a network or timeout line. The job waits a random time from zero up to 10 s, then up to 20, 40, and up to 5 minutes, and starts again. None of it counts toward the restart budget. While it waits, it watches for a route or address change | Within seconds of a network change: after a 2 s settle, if `tunnel.cloudproxy.app:443` answers, it starts again after a random 0-5 s, never later than the wait would have ended. Without a change, the current wait ends as before, 5 minutes at the latest. After an early start that failed within `min_uptime`, the next wait runs in full. The first start that lives past `min_uptime` clears the wait |
 | Notifications | The watchdog sends no "unhealthy" or "stopped" notification for the outage | A tunnel that stays down afterwards is reported as before |
 
-`gtunnel list` may show a tunnel as down or unhealthy while the wait runs. A tunnel is back
-within 5 minutes of the network returning at the latest, and sooner when the
-outage was short.
+`gtunnel list` may show a tunnel as down or unhealthy while the wait runs. A tunnel is
+usually back seconds after the network, when joining it changed the default route or an
+address; otherwise within 5 minutes at the latest, and sooner when the outage was short. On
+macOS, launchd starts a job no sooner than 10 s after its previous start, so a wait that ends
+early can still take up to 10 s. `restart.network_change = false`
+(`GTUNNEL_RESTART_NETWORK_CHANGE`) keeps the full wait.
 
 | You see | Meaning |
 |---|---|
 | `gtunnel watch --verbose` prints `the network is unreachable: no tunnel is judged this pass` | The gate is closed. The check is the same connect gcloud needs: `nc -zv tunnel.cloudproxy.app 443` |
 | The log shows `Could not resolve host` or `No route to host` over and over | The supervisor is retrying, as intended |
+| The log shows `the network changed and IAP is reachable: retrying now` | A route or address changed during the wait and the IAP connect succeeded, so the wait ended early |
+| The log shows `the network changed but IAP is not reachable yet: still waiting` | Something changed, but the connect failed; the wait keeps its end, and only another change ends it early |
+| The log shows `the last early retry did not hold: waiting the full time` | The previous wait ended early on a network change, and the tunnel failed again within `min_uptime`. This wait ignores network changes, so a captive portal or a noisy link cannot keep the retries fast. A run that lasts `min_uptime` clears it |
+| The log shows `cannot watch for network changes (<error>): waiting the full time` | The routing socket could not be opened; the wait runs its whole length, as it did before |
 | The network is up, `nc` connects, and a tunnel still does not come back | Not an outage. Read `gtunnel logs <name>`; a login problem still stops the job at once (see [What a token or API failure means](#what-a-token-or-api-failure-means)) |
-| A captive portal is open | The connect succeeds, so the gate reads the network as up and tunnels are judged normally |
+| A captive portal is open | The connect succeeds, so the gate reads the network as up and tunnels are judged normally. Joining it can end one supervisor wait early; if the tunnel then fails within `min_uptime`, the next wait runs in full, so the waits still grow |
 
 The design is in [decision 20](decisions.md#20-restarts-belong-to-launchd-and-systemd-and-readiness-is-a-file).
 

@@ -46,9 +46,14 @@ impl Harness {
         Self::stubbed(STUB)
     }
 
+    // The supervisor sleeps its first backoff before launchd reports the
+    // failure: the default 10 s, scaled by a random jitter, made a failed
+    // start take 0-11 s. A variable, not `[restart]` in config.toml: the start
+    // writes it into the job's environment, and the job does not inherit
+    // `GTUNNEL_CONFIG_DIR`
     #[cfg(target_os = "macos")]
     fn failing_gcloud() -> Harness {
-        Self::stubbed(FAILING_STUB)
+        Self::stubbed(FAILING_STUB).with_env("GTUNNEL_RESTART_BASE_BACKOFF", "500ms")
     }
 
     fn logged_out() -> Harness {
@@ -745,6 +750,8 @@ fn add_with_failed_start_keeps_the_record_and_reports_the_failure() {
     );
     let text = frames[0]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("redis failed to start"), "{text}");
+    // The failure must come from launchd's `Error`, not from the deadline
+    assert!(!text.contains("not listening after"), "{text}");
     assert!(tunnels.contains("name = \"redis\""), "{tunnels}");
 }
 

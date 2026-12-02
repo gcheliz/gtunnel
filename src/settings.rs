@@ -230,6 +230,11 @@ const RESTART_TAKEOVER_FAILED_KEY: Key = Key {
     var: "GTUNNEL_RESTART_TAKEOVER_FAILED",
     legacy: None,
 };
+const RESTART_NETWORK_CHANGE_KEY: Key = Key {
+    name: "restart.network_change",
+    var: "GTUNNEL_RESTART_NETWORK_CHANGE",
+    legacy: None,
+};
 const RESTART_SKIP_CONNECTION_CHECK_KEY: Key = Key {
     name: "restart.skip_connection_check",
     var: "GTUNNEL_RESTART_SKIP_CONNECTION_CHECK",
@@ -353,6 +358,7 @@ pub struct Settings {
     pub notification_style: crate::config::NotifyStyle,
     pub notification_osascript: bool,
     pub restart_takeover_failed: bool,
+    pub restart_network_change: bool,
     /// Whether a restart nobody asked for, of a tunnel whose last run was
     /// listening, passes `--iap-tunnel-disable-connection-check`.
     pub restart_skip_connection_check: bool,
@@ -687,6 +693,12 @@ pub fn resolve(config: &Config, env: EnvFn) -> Result<Resolved> {
         config.restart.takeover_failed,
         &mut overrides,
     )?;
+    let restart_network_change = switch_key(
+        env,
+        &RESTART_NETWORK_CHANGE_KEY,
+        config.restart.network_change,
+        &mut overrides,
+    )?;
     let restart_skip_connection_check = switch_key(
         env,
         &RESTART_SKIP_CONNECTION_CHECK_KEY,
@@ -870,6 +882,7 @@ pub fn resolve(config: &Config, env: EnvFn) -> Result<Resolved> {
             notification_style,
             notification_osascript,
             restart_takeover_failed,
+            restart_network_change,
             restart_skip_connection_check,
             notification_backend,
             watch_probe_timeout,
@@ -1224,6 +1237,21 @@ mod tests {
         let text = format!("{err:#}");
         assert!(text.contains("GTUNNEL_NOTIFICATION_BACKEND"), "{text}");
         assert!(text.contains("is not auto or terminal"), "{text}");
+    }
+
+    #[test]
+    fn a_network_change_ends_the_outage_wait_unless_turned_off() {
+        assert!(settings_of("", &[]).restart_network_change);
+        let file = "[restart]\nnetwork_change = false\n";
+        assert!(!settings_of(file, &[]).restart_network_change);
+        assert!(
+            settings_of(file, &[("GTUNNEL_RESTART_NETWORK_CHANGE", "on")]).restart_network_change
+        );
+        assert!(
+            !settings_of("", &[("GTUNNEL_RESTART_NETWORK_CHANGE", "off")]).restart_network_change
+        );
+        let err = resolve_with("", &[("GTUNNEL_RESTART_NETWORK_CHANGE", "soon")]).unwrap_err();
+        assert!(format!("{err:#}").contains("GTUNNEL_RESTART_NETWORK_CHANGE"));
     }
 
     #[test]

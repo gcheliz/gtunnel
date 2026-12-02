@@ -150,6 +150,8 @@ fn a_run_stopped_by_sigterm_leaves_neither_gcloud_nor_its_child() {
 fn a_child_that_ignores_sigterm_is_gone_after_the_grace() {
     let h = Harness::new();
     let n = h.spawn(
+        // Not 1s: the TTL counts whole wall-clock seconds from the record, so
+        // a 1 s TTL can fire before the stub has written its pids
         &["run", "--ttl", "2s", "db", "my-vm:5432"],
         &[("STUB_STUBBORN", "1")],
     );
@@ -262,12 +264,15 @@ impl Harness {
 #[test]
 fn a_run_whose_output_reader_has_gone_keeps_the_tunnel_until_its_ttl() {
     let h = Harness::new();
-    let n = h.spawn_with_closed_stdout(&["run", "--ttl", "4s", "db", "my-vm:5432"]);
+    let n = h.spawn_with_closed_stdout(&["run", "--ttl", "3s", "db", "my-vm:5432"]);
     h.wait_for_stub();
     // The stub's first line has been (or is being) written to a closed pipe: a
-    // run that panicked on it would be gone by now, taking its TTL with it
+    // run that panicked on it would be gone by now, taking its TTL with it. A
+    // panic on the closed pipe ends the run within milliseconds of the stub's
+    // first line. The TTL counts whole seconds from the record, so the window
+    // ends 1-2 s before it, depending on where the second boundary falls
     assert!(
-        h.wait_exit(n, Duration::from_millis(1500)).is_none(),
+        h.wait_exit(n, Duration::from_millis(1000)).is_none(),
         "the run ended when its stdout closed: {}",
         fs::read_to_string(h.root().join(format!("err-{n}"))).unwrap_or_default()
     );
