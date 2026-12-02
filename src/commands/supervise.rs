@@ -344,7 +344,7 @@ pub async fn supervise(
     let busy = lock(&conn).listener_busy(std::time::Instant::now());
     let expired = stopping.is_some();
     if let Some(failure) = stopping
-        && stops_for_credentials(status.success(), expired, asked_to_stop)
+        && stops_for_credentials(status.success(), expired, asked_to_stop, refused.is_some())
     {
         // The slug says which failure it was, so `list` can tell a login the
         // user renews from a key or an impersonation they have to fix
@@ -710,11 +710,18 @@ fn stops_for_budget(verdict: Verdict) -> bool {
     matches!(verdict, Verdict::Stop)
 }
 
-/// Whether this exit is the permanent kind. Only gcloud dying on its own
-/// qualifies: a stop the user asked for, or a clean exit, says nothing about
-/// the login whatever the log held.
-fn stops_for_credentials(succeeded: bool, expired: bool, asked_to_stop: bool) -> bool {
-    expired && !asked_to_stop && !succeeded
+/// Whether this exit is the permanent kind. A stop the user asked for says
+/// nothing about the login. A failure only read from the log counts when gcloud
+/// died on its own, since a clean exit then may be a finished session. When the
+/// supervisor itself stopped gcloud over the refusal, the exit status is
+/// whatever gcloud chose to answer the signal with, so 0 parks too.
+fn stops_for_credentials(
+    succeeded: bool,
+    expired: bool,
+    asked_to_stop: bool,
+    supervisor_stopped: bool,
+) -> bool {
+    expired && !asked_to_stop && (supervisor_stopped || !succeeded)
 }
 
 #[cfg(test)]
@@ -867,12 +874,25 @@ mod tests {
 
     #[test]
     fn a_stop_the_user_asked_for_is_never_an_auth_exit() {
-        assert!(stops_for_credentials(false, true, false));
-        assert!(!stops_for_credentials(false, true, true), "SIGTERM");
-        assert!(!stops_for_credentials(true, true, false), "clean exit");
+        assert!(stops_for_credentials(false, true, false, false));
+        assert!(!stops_for_credentials(false, true, true, false), "SIGTERM");
         assert!(
-            !stops_for_credentials(false, false, false),
+            !stops_for_credentials(true, true, false, false),
+            "a clean exit with the failure only in the log"
+        );
+        assert!(
+            !stops_for_credentials(false, false, false, false),
             "no credential line"
+        );
+    }
+
+    #[test]
+    fn a_stop_the_supervisor_caused_parks_whatever_gcloud_exits_with() {
+        assert!(stops_for_credentials(true, true, false, true), "exit 0");
+        assert!(stops_for_credentials(false, true, false, true), "exit 1");
+        assert!(
+            !stops_for_credentials(true, true, true, true),
+            "the user asked as well"
         );
     }
 

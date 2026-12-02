@@ -609,6 +609,33 @@ fn an_expired_login_after_a_skipped_check_parks_the_tunnel() {
 }
 
 #[test]
+fn an_expired_login_parks_the_tunnel_when_gcloud_answers_the_stop_with_0() {
+    // The supervisor stopped gcloud for the login: how gcloud took the TERM
+    // says nothing about it, so a clean exit parks like any other
+    let (_keep, dir) = run_dir();
+    fs::write(dir.join("run/t.listened"), "").unwrap();
+    let flags = [LISTENER_FLAGS, &["--auth-marker", "{dir}/run/t.auth"]].concat();
+    let script = format!(
+        "trap 'exit 0' TERM; {LISTENING}; sleep 30 >/dev/null & echo $! > {{dir}}/member; \
+         echo 'ERROR:root:Error while receiving from client.' >&2; echo '{REAUTH_TRACE}' >&2; wait"
+    );
+    let mut sup = Supervisor::start_listener_in(&dir, &script, &flags);
+    let park = if cfg!(target_os = "macos") { 0 } else { 78 };
+    let code = exits(&mut sup);
+    let err = fs::read_to_string(dir.join("supervisor.err")).unwrap_or_default();
+    assert_eq!(code, Some(park), "{err}");
+    assert!(!err.contains("on its own"), "{err}");
+    assert_eq!(
+        fs::read_to_string(dir.join("run/t.auth")).unwrap().trim(),
+        "login-expired"
+    );
+    assert!(
+        !dir.join("run/t.listened").exists(),
+        "a parked run is not warm"
+    );
+}
+
+#[test]
 fn a_refused_port_after_a_skipped_check_is_left_to_the_watchdog() {
     let (_keep, dir) = run_dir();
     fs::write(dir.join("run/t.listened"), "").unwrap();
