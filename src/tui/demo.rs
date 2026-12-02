@@ -740,6 +740,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_first_demo_account_has_a_relay() {
+        let mut app = App::new_demo();
+        app.load_demo_account();
+        assert_eq!(app.account, "demo");
+        assert!(app.has_relay);
+        app.next_account();
+        app.load_demo_account();
+        assert_eq!(app.account, "staging");
+        assert!(!app.has_relay);
+    }
+
+    #[test]
     fn a_stopped_row_gains_no_activity_and_reads_stopped() {
         let mut app = App::new_demo();
         app.land_demo_op(&Op::Stop("db".to_string()));
@@ -760,5 +772,109 @@ mod tests {
         assert_eq!(seen, Some(Op::Stop("db".to_string())));
         assert_eq!(app.entries[0].status, TunnelStatus::Stopped);
         assert_eq!(app.entries[0].health, HealthStatus::Unknown);
+    }
+
+    #[test]
+    fn starting_in_the_demo_brings_a_stopped_row_back_healthy() {
+        let mut app = App::new_demo();
+        app.land_demo_op(&Op::Stop("db".to_string()));
+        app.land_demo_op(&Op::Start("db".to_string()));
+        assert_eq!(app.entries[0].status, TunnelStatus::Running);
+        assert_eq!(app.entries[0].health, HealthStatus::Healthy);
+        // An op that is neither leaves every row as it was
+        app.land_demo_op(&Op::Stop("db".to_string()));
+        app.land_demo_op(&Op::Restart("db".to_string()));
+        assert_eq!(app.entries[0].status, TunnelStatus::Stopped);
+    }
+
+    #[test]
+    fn the_load_balancer_classes_add_up_to_its_total() {
+        let lb = lb_stats(1_284);
+        assert_eq!(lb.total, 1_284);
+        assert_eq!(lb.by_class["2xx"], 1_281);
+        assert_eq!(lb.by_class["4xx"], 2);
+        assert_eq!(lb.by_class["5xx"], 1);
+        assert_eq!(lb.by_class.values().sum::<u64>(), lb.total);
+        let api = demo_entries()
+            .into_iter()
+            .find(|e| e.name() == "api")
+            .expect("the api row");
+        assert_eq!(api.metrics.expect("metrics").lb.expect("lb").total, 1_284);
+    }
+
+    #[test]
+    fn the_agent_tunnel_in_the_demo_stops_about_25_minutes_from_now() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let run = demo_entries()
+            .into_iter()
+            .find(|e| e.name() == "gt-3b2c10")
+            .expect("the agent's tunnel");
+        let stop = run.expires_at.expect("an ephemeral row has a stop time");
+        assert!(
+            (now + 25 * 60..=now + 25 * 60 + 5).contains(&stop),
+            "{} s ahead",
+            stop.saturating_sub(now)
+        );
+    }
+
+    #[test]
+    fn each_connection_has_its_own_id_and_client_port() {
+        assert_eq!(source_port(1), 52_118);
+        assert_eq!(source_port(2), 52_119);
+        assert_eq!(source_port(10), 52_127);
+    }
+
+    #[test]
+    fn the_demo_log_opens_one_connection_per_connection_the_metrics_count() {
+        // `db` holds three connections in its metrics, and two are shown open
+        let entry = demo_entries()
+            .into_iter()
+            .find(|e| e.name() == "db")
+            .expect("the db row");
+        let (lines, flow) = demo_log(&entry);
+        let open: Vec<_> = lines.iter().filter(|l| l.contains(" open from ")).collect();
+        assert_eq!(open.len(), 3, "conn 1 and the two held: {lines:?}");
+        assert!(
+            open[1].contains("conn 2 open from 127.0.0.1:52119"),
+            "{lines:?}"
+        );
+        assert!(
+            open[2].contains("conn 3 open from 127.0.0.1:52120"),
+            "{lines:?}"
+        );
+        assert_eq!((flow.id, flow.open), (4, None));
+
+        // One connection held: the next id is 3, not 4
+        let mut one = entry.clone();
+        one.metrics.as_mut().expect("metrics").active_connections = 1;
+        let (lines, flow) = demo_log(&one);
+        assert_eq!(
+            lines.iter().filter(|l| l.contains(" open from ")).count(),
+            2
+        );
+        assert_eq!(flow.id, 3);
+    }
+
+    #[test]
+    fn the_demo_connections_keep_counting_up_beat_after_beat() {
+        let mut app = App::new_demo();
+        ticks(&mut app, EVENT_EVERY * 4);
+        let opened: Vec<u32> = app
+            .logs
+            .iter()
+            .filter(|l| l.contains(" open from "))
+            .map(|l| {
+                l.split("conn ")
+                    .nth(1)
+                    .and_then(|r| r.split(' ').next())
+                    .and_then(|id| id.parse().ok())
+                    .expect("an id")
+            })
+            .collect();
+        // conn 1, the two held, then the two the beats opened
+        assert_eq!(opened, [1, 2, 3, 4, 5], "{:?}", app.logs);
     }
 }
