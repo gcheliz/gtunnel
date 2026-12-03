@@ -186,6 +186,11 @@ pub fn to_json(err: &anyhow::Error) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_exit_the_command_already_explained_names_its_status() {
+        assert_eq!(Exited(7).to_string(), "exited with status 7");
+    }
     use super::*;
     use anyhow::Context;
 

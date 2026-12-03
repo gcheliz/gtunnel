@@ -1290,6 +1290,32 @@ mod tests {
         assert!(text.contains("is not auto or terminal"), "{text}");
     }
 
+    // `doctor` prints these two strings next to the variable that won, so an
+    // override reads as "file said X, the variable made it Y"
+    #[test]
+    fn an_overridden_notification_setting_is_shown_as_the_file_and_the_variable_spell_it() {
+        let r = resolve_with(
+            "[notifications]\nbackend = \"terminal\"\nstyle = \"rich\"\n",
+            &[
+                ("GTUNNEL_NOTIFICATION_BACKEND", "auto"),
+                ("GTUNNEL_NOTIFICATION_STYLE", "plain"),
+            ],
+        )
+        .expect("resolves");
+        let seen: Vec<_> = r
+            .overrides
+            .iter()
+            .map(|o| (o.key, o.file.as_str(), o.effective.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("notifications.backend", "terminal", "auto"),
+                ("notifications.style", "rich", "plain"),
+            ]
+        );
+    }
+
     #[test]
     fn a_network_change_ends_the_outage_wait_unless_turned_off() {
         assert!(settings_of("", &[]).restart_network_change);

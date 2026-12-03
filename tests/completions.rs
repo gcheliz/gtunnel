@@ -153,3 +153,32 @@ fn name_completion_with_no_config_offers_no_names_and_succeeds() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(names_in(&out.stdout).is_empty(), "{}", text(&out.stdout));
 }
+
+// Only a reader that left is quiet. Any other failed write, here a full disk,
+// is the user's output lost and has to say so
+#[cfg(target_os = "linux")]
+#[test]
+fn a_script_that_cannot_be_written_is_an_error_not_a_quiet_success() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full");
+    let out = Command::new(env!("CARGO_BIN_EXE_gtunnel"))
+        .args(["completions", "bash"])
+        .env("HOME", dir.path())
+        .env("GTUNNEL_CONFIG_DIR", dir.path().join("config"))
+        .env("GTUNNEL_NO_NOTIFY", "1")
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(full)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run gtunnel");
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).to_lowercase().contains("space"),
+        "{}",
+        text(&out.stderr)
+    );
+}

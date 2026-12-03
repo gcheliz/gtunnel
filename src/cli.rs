@@ -733,6 +733,16 @@ mod tests {
     }
 
     #[test]
+    fn only_the_commands_with_a_json_flag_want_a_json_failure() {
+        assert!(parse(&["gtunnel", "list", "--json"]).wants_json());
+        assert!(!parse(&["gtunnel", "list"]).wants_json());
+        assert!(parse(&["gtunnel", "doctor", "--json"]).wants_json());
+        assert!(parse(&["gtunnel", "account", "list", "--json"]).wants_json());
+        assert!(!parse(&["gtunnel", "account", "list"]).wants_json());
+        assert!(!parse(&["gtunnel", "start", "db"]).wants_json());
+    }
+
+    #[test]
     fn start_takes_a_name_or_auth_expired_and_never_both_or_neither() {
         assert!(Cli::try_parse_from(["gtunnel", "start", "db"]).is_ok());
         assert!(Cli::try_parse_from(["gtunnel", "start", "--auth-expired"]).is_ok());

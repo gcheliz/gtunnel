@@ -2492,4 +2492,175 @@ mod tests {
         record("gt-fine").save().unwrap();
         assert!(unreadable_records().unwrap().is_empty());
     }
+
+    #[test]
+    fn a_malformed_ttl_is_a_usage_error_and_an_out_of_range_one_is_not() {
+        for bad in ["m", "h", "s", "", "x5m"] {
+            let err = parse_ttl(bad).expect_err(bad);
+            assert_eq!(
+                crate::error::kind_of(&err).exit_code(),
+                2,
+                "{bad:?}: {err:#}"
+            );
+            assert!(
+                format!("{err:#}").contains("Invalid TTL"),
+                "{bad:?}: {err:#}"
+            );
+        }
+        let err = parse_ttl("0").expect_err("zero");
+        assert!(format!("{err:#}").contains("longer than zero"), "{err:#}");
+        let err = parse_ttl("25h").expect_err("a day and an hour");
+        assert!(format!("{err:#}").contains("24h maximum"), "{err:#}");
+    }
+
+    #[test]
+    fn removing_a_record_twice_is_not_an_error_but_a_directory_in_its_place_is() {
+        let _temp = TempConfigDir::new();
+        let run = record("gt-rm0001");
+        run.save().unwrap();
+        run.remove().expect("first");
+        run.remove().expect("already gone");
+        let path = run.path().unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let err = run.remove().expect_err("a directory is not a record");
+        assert!(format!("{err:#}").contains("Failed to remove"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_is_dropped_armed_stops_its_gcloud_and_a_disarmed_one_does_not() {
+        let spawn = || {
+            let mut cmd = tokio::process::Command::new("/bin/sleep");
+            cmd.arg("30").process_group(0);
+            let child = cmd.spawn().expect("spawn");
+            let pid = child.id().expect("pid") as i32;
+            (child, pid)
+        };
+        let (child, pid) = spawn();
+        drop(ChildGuard::new(child, Some(pid)));
+        let gone = async {
+            while crate::proc::group_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), gone)
+            .await
+            .expect("an armed guard stops the group");
+
+        let (child, pid) = spawn();
+        let mut guard = ChildGuard::new(child, Some(pid));
+        guard.disarm();
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(crate::proc::group_alive(pid), "a disarmed guard leaves it");
+        crate::proc::signal_group(pid, libc::SIGKILL);
+    }
+
+    // A leader that has died leaves its children in a group nobody owns
+    fn leaderless_group() -> (u32, Option<String>) {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30 & sleep 30 & wait"])
+            .process_group(0)
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        let token = loop {
+            if let Some(t) = crate::proc::start_token(pid) {
+                break Some(t);
+            }
+        };
+        // Both sleeps are started once the group has more than its leader
+        std::thread::sleep(Duration::from_millis(300));
+        // SAFETY: kill with a pid this test spawned
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        child.wait().expect("reap the leader");
+        (pid, token)
+    }
+
+    #[tokio::test]
+    async fn a_group_whose_leader_is_gone_is_stopped_when_the_record_names_its_start() {
+        let (pid, token) = leaderless_group();
+        assert!(crate::proc::group_alive(pid as i32), "the children remain");
+        let run = EphemeralRecord {
+            pid,
+            pid_start: token,
+            ..record("gt-lead001")
+        };
+        stop_leaderless_group(&run).await;
+        assert!(
+            !crate::proc::group_alive(pid as i32),
+            "the group is stopped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leaderless_group_is_left_alone_without_a_recorded_start() {
+        let (pid, _) = leaderless_group();
+        let run = EphemeralRecord {
+            pid,
+            pid_start: None,
+            ..record("gt-lead002")
+        };
+        stop_leaderless_group(&run).await;
+        assert!(crate::proc::group_alive(pid as i32), "no proof it is ours");
+        crate::proc::signal_group(pid as i32, libc::SIGKILL);
+    }
+
+    #[tokio::test]
+    async fn a_pid_that_is_in_use_again_is_not_treated_as_a_leaderless_group() {
+        // The leader is alive, so its pid is taken: whatever it is, it is not
+        // a group left behind
+        let (pid, token) = group_leader_sleep();
+        let run = EphemeralRecord {
+            pid,
+            pid_start: token,
+            ..record("gt-lead003")
+        };
+        stop_leaderless_group(&run).await;
+        assert!(crate::proc::group_alive(pid as i32), "still running");
+        crate::proc::signal_group(pid as i32, libc::SIGKILL);
+    }
+
+    #[tokio::test]
+    async fn reaping_a_run_whose_leader_is_gone_stops_what_it_left_in_the_group() {
+        let _temp = TempConfigDir::new();
+        let (pid, token) = leaderless_group();
+        let run = owned_by_a_stranger(EphemeralRecord {
+            pid,
+            pid_start: token,
+            ..record("gt-lead004")
+        });
+        run.save().unwrap();
+        let report = reap_with(vec![run], now_secs(), async |_| Ok(())).await;
+        assert!(!crate::proc::group_alive(pid as i32));
+        assert_eq!(report, vec!["Stopped run gt-lead004 (its process is gone)"]);
+    }
+
+    #[tokio::test]
+    async fn an_orphan_that_ignores_sigterm_is_killed_after_the_grace() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+            .process_group(0)
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(300));
+        let token = crate::proc::start_token(pid);
+        std::thread::spawn(move || child.wait());
+        let run = EphemeralRecord {
+            pid,
+            pid_start: token,
+            ..record("gt-stub001")
+        };
+        stop_orphan(&run).await;
+        let gone = async {
+            while crate::proc::group_alive(pid as i32) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), gone)
+            .await
+            .expect("killed, not just asked");
+    }
 }
