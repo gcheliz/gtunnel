@@ -1270,6 +1270,121 @@ mod tests {
     }
 
     #[test]
+    fn a_cap_window_ends_when_it_has_run_its_whole_length_and_not_before() {
+        let t0 = Instant::now();
+        let mut cap = RateCap::new(1, Duration::from_secs(60));
+        assert!(cap.admit(t0));
+        assert!(!cap.admit(t0));
+        assert!(!cap.admit(t0));
+        assert_eq!(cap.roll(t0 + Duration::from_millis(59_999)), None);
+        assert_eq!(cap.roll(t0 + Duration::from_secs(60)), Some(2));
+        // The window starts over: the first line of the next is admitted
+        assert!(cap.admit(t0 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_window_that_swallowed_nothing_owes_no_summary() {
+        let t0 = Instant::now();
+        let mut cap = RateCap::new(5, Duration::from_secs(60));
+        assert!(cap.admit(t0));
+        assert_eq!(cap.roll(t0 + Duration::from_secs(60)), None);
+        assert_eq!(cap.roll(t0 + Duration::from_secs(600)), None);
+    }
+
+    #[test]
+    fn the_end_of_a_run_says_what_is_still_open_and_settles_the_cap() {
+        let mut c = Correlator::new(LogLevel::Info).with_cap(1, Duration::from_secs(60));
+        let t0 = Instant::now();
+        // Two complete clients: four lines against a cap of one, so three are
+        // swallowed
+        let mut out = Vec::new();
+        for n in 0..2 {
+            out.extend(c.feed(&format!("INFO: [{n}] Connecting with URL ['x']"), t0));
+            out.extend(c.feed(
+                &format!(
+                    "INFO: [{n}] Client closed connection from [('127.0.0.1', {})].",
+                    40000 + n
+                ),
+                t0,
+            ));
+        }
+        assert_eq!(out.len(), 1, "{out:?}");
+        // A third is still open when the child goes
+        assert!(c.feed("INFO: [9] Connecting with URL ['x']", t0).is_empty());
+        let out = c.finish();
+        assert_eq!(
+            bodies(&out),
+            vec![
+                "gtunnel: conn ... 3 more in the last minute".to_string(),
+                "gtunnel: conn 3 open".to_string(),
+            ],
+            "{out:?}"
+        );
+        // Nothing is owed twice
+        assert!(c.finish().is_empty());
+    }
+
+    #[test]
+    fn every_gcloud_teardown_marker_is_dropped_on_its_own() {
+        for marker in [
+            "iap_tunnel_lightweight_websocket",
+            "iap_tunnel_websocket_helper",
+            "AttributeError: 'NoneType' object has no attribute 'close'",
+            "OSError: [Errno 9] Bad file descriptor",
+            "self._wait_for_socket_to_ready",
+            "self._websocket.run_forever",
+            "self.sock.close()",
+            "select.select([self.sock]",
+            "During handling of the above exception, another exception occurred:",
+        ] {
+            let line = format!("    noise before {marker} noise after");
+            assert_eq!(classify(&line), Line::Drop, "{marker}");
+        }
+    }
+
+    #[test]
+    fn a_reset_line_is_read_as_a_reset_only_when_both_halves_are_there() {
+        let reset = "ERROR: [5] Error during local connection to [('127.0.0.1', 8443)]: [Errno 104] Connection reset by peer";
+        assert!(
+            matches!(classify_iap_reset(reset), Some(Line::Conn(ev)) if ev.phase == Phase::Reset)
+        );
+        // The right start with another reason is a failure to show
+        assert!(classify_iap_reset(
+            "ERROR: [5] Error during local connection to [('127.0.0.1', 8443)]: [Errno 111] Connection refused"
+        )
+        .is_none());
+        // The right reason after another start is not this event
+        assert!(classify_iap_reset(
+            "ERROR: [5] Something else entirely: [Errno 104] Connection reset by peer"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn each_kind_of_traceback_line_is_held_with_its_traceback() {
+        // Each line is one only one of the tests the filter applies, so a
+        // condition that lets one of them through unheld ends the traceback
+        // there
+        for held in [
+            "  File \"/x/y.py\", line 3, in run",
+            "    self.sock.send(data)",
+            "Traceback (most recent call last):",
+            "During handling of the above exception, another exception occurred:",
+            "",
+            "SomeCustomError: boom",
+        ] {
+            let mut f = Filter::new();
+            let mut c = Correlator::new(LogLevel::Info);
+            assert!(f
+                .process_line("Traceback (most recent call last):", &mut c)
+                .is_empty());
+            assert!(f.process_line(held, &mut c).is_empty(), "{held:?}");
+            assert!(f.in_traceback, "{held:?} ended the traceback");
+            assert_eq!(f.traceback_buf.last().map(String::as_str), Some(held));
+        }
+    }
+
+    #[test]
     fn quiet_drops_connection_lines() {
         let mut c = Correlator::new(LogLevel::Quiet);
         let t0 = Instant::now();

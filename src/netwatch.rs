@@ -500,6 +500,344 @@ mod tests {
         assert!(!netlink_relevant(&buf[..buf.len() - 1]));
     }
 
+    /// Runs `f` on a thread of its own and waits five seconds for it. A walk
+    /// that never leaves its loop on a short length field then fails the test
+    /// where it would otherwise hang it, which a mutation run counts as a
+    /// timeout, not as caught.
+    fn within_five_seconds<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the walk over the buffer never ended")
+    }
+
+    #[test]
+    fn a_darwin_message_exactly_as_long_as_the_shared_prefix_is_still_read() {
+        let mut m = u16::try_from(darwin::PREFIX)
+            .unwrap()
+            .to_ne_bytes()
+            .to_vec();
+        m.extend([5, RTM_NEWADDR]);
+        assert_eq!(m.len(), 4);
+        assert!(darwin_relevant(&m));
+    }
+
+    #[test]
+    fn a_darwin_length_shorter_than_the_prefix_ends_the_walk_whatever_follows() {
+        let mut m = vec![0u8; 32];
+        m[0..2].copy_from_slice(&3u16.to_ne_bytes());
+        m[3] = RTM_NEWADDR;
+        assert!(!within_five_seconds(move || darwin_relevant(&m)));
+        assert!(!within_five_seconds(|| darwin_relevant(&[0u8; 32])));
+    }
+
+    #[test]
+    fn a_route_is_a_change_only_when_it_is_a_gateway_route_the_kernel_did_not_clone() {
+        // A route to a directly connected network has no gateway
+        assert!(!darwin_relevant(&darwin_msg(RTM_ADD, RTF_UP | RTF_STATIC)));
+        // A gateway route to one host is a neighbour, not a way out
+        assert!(!darwin_relevant(&darwin_msg(
+            RTM_ADD,
+            RTF_UP | RTF_GATEWAY | RTF_HOST
+        )));
+        assert!(!darwin_relevant(&darwin_msg(
+            RTM_ADD,
+            RTF_UP | RTF_GATEWAY | RTF_WASCLONED
+        )));
+    }
+
+    /// An `nlmsghdr` and an `rtmsg` with each field at the offset the kernel
+    /// puts it, written out here and not read from the parser's own constants
+    fn netlink_route(dst_len: u8, table: u8) -> Vec<u8> {
+        let mut m = vec![0u8; 28];
+        m[0..4].copy_from_slice(&28u32.to_ne_bytes());
+        m[4..6].copy_from_slice(&24u16.to_ne_bytes()); // RTM_NEWROUTE
+        m[16] = 2; // rtm_family: AF_INET
+        m[17] = dst_len;
+        m[20] = table;
+        m
+    }
+
+    #[test]
+    fn a_default_route_is_found_where_the_kernel_puts_its_prefix_length_and_table() {
+        assert!(netlink_relevant(&netlink_route(0, 254)));
+        // A prefix length is read from its own byte, not from a neighbour's
+        assert!(!netlink_relevant(&netlink_route(24, 254)));
+        // And so is the table
+        assert!(!netlink_relevant(&netlink_route(0, 255)));
+        assert!(!netlink_relevant(&netlink_route(0, 0)));
+    }
+
+    #[test]
+    fn a_netlink_message_with_nothing_after_its_header_is_still_read() {
+        let mut m = vec![0u8; 16];
+        m[0..4].copy_from_slice(&16u32.to_ne_bytes());
+        m[4..6].copy_from_slice(&20u16.to_ne_bytes()); // RTM_NEWADDR
+        assert!(netlink_relevant(&m));
+    }
+
+    #[test]
+    fn a_netlink_length_shorter_than_the_header_ends_the_walk_whatever_follows() {
+        let mut m = vec![0u8; 32];
+        m[0..4].copy_from_slice(&8u32.to_ne_bytes());
+        m[4..6].copy_from_slice(&20u16.to_ne_bytes()); // RTM_NEWADDR
+        assert!(!within_five_seconds(move || netlink_relevant(&m)));
+        assert!(!within_five_seconds(|| netlink_relevant(&[0u8; 32])));
+    }
+
+    // ---- the reader and the socket ----
+
+    /// A message this platform's parser takes for a change, and one it does not
+    #[cfg(target_os = "linux")]
+    fn change_message() -> Vec<u8> {
+        netlink_msg(netlink::RTM_NEWADDR, 0, 0)
+    }
+    #[cfg(target_os = "linux")]
+    fn noise_message() -> Vec<u8> {
+        netlink_msg(RTM_NEWROUTE, 24, RT_TABLE_MAIN)
+    }
+    #[cfg(target_os = "macos")]
+    fn change_message() -> Vec<u8> {
+        darwin_msg(RTM_NEWADDR, 0)
+    }
+    #[cfg(target_os = "macos")]
+    fn noise_message() -> Vec<u8> {
+        darwin_msg(RTM_ADD, RTF_HOST | RTF_WASCLONED)
+    }
+
+    /// What a reader task did, seen from the test's own thread
+    struct Reader {
+        changes: Receiver<()>,
+        ended: std::sync::mpsc::Receiver<()>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Heard {
+        Change,
+        Silence,
+        Closed,
+    }
+
+    impl Reader {
+        /// `read_changes` over `fd`, on a thread and a runtime of its own: a
+        /// reader that spins on a failing socket then never takes the test's
+        /// runtime down with it
+        fn start(fd: OwnedFd) -> Self {
+            let (tx, changes) = channel(1);
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                rt.block_on(async move {
+                    // SAFETY: the `OwnedFd` is moved into the `AsyncFd`, which
+                    // is then the descriptor's only owner, as in `spawn_reader`.
+                    let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+                        .expect("register");
+                    read_changes(fd, tx).await;
+                    let _ = done.send(());
+                });
+            });
+            Self { changes, ended }
+        }
+
+        /// A datagram socket the test writes to, read as a routing socket is
+        fn over_a_socket_pair() -> (std::os::unix::net::UnixDatagram, Self) {
+            let (kernel, ours) = std::os::unix::net::UnixDatagram::pair().expect("pair");
+            ours.set_nonblocking(true).expect("nonblocking");
+            (kernel, Self::start(OwnedFd::from(ours)))
+        }
+
+        fn hear(&mut self, wait: Duration) -> Heard {
+            let until = std::time::Instant::now() + wait;
+            loop {
+                match self.changes.try_recv() {
+                    Ok(()) => return Heard::Change,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        return Heard::Closed
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                }
+                if std::time::Instant::now() >= until {
+                    return Heard::Silence;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn has_ended(&self, within: Duration) -> bool {
+            self.ended.recv_timeout(within).is_ok()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_relevant_read_is_one_change_and_the_reader_ends_with_its_receiver() {
+        let (kernel, mut reader) = Reader::over_a_socket_pair();
+        kernel.send(&change_message()).expect("send");
+        assert_eq!(reader.hear(Duration::from_secs(5)), Heard::Change);
+        let Reader { changes, ended } = reader;
+        drop(changes);
+        assert!(
+            ended.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the reader outlived its receiver"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_read_of_noise_is_no_change_and_the_next_relevant_one_still_is() {
+        let (kernel, mut reader) = Reader::over_a_socket_pair();
+        kernel.send(&noise_message()).expect("send");
+        assert_eq!(reader.hear(Duration::from_millis(300)), Heard::Silence);
+        // Not a reader that gave up: the next message is read
+        kernel.send(&change_message()).expect("send");
+        assert_eq!(reader.hear(Duration::from_secs(5)), Heard::Change);
+    }
+
+    #[test]
+    fn a_socket_that_fails_ends_the_reader_and_says_nothing_changed() {
+        use std::io::Write;
+        // `recv` on a pipe fails with ENOTSOCK: neither an interrupted call
+        // nor a full buffer, so the reader has no business going on
+        let (read, mut write) = std::io::pipe().expect("pipe");
+        write.write_all(b"x").expect("write");
+        let mut reader = Reader::start(OwnedFd::from(read));
+        assert!(
+            reader.has_ended(Duration::from_secs(5)),
+            "the reader kept going on a socket that fails"
+        );
+        assert_eq!(reader.hear(Duration::from_millis(50)), Heard::Closed);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_route_socket_is_non_blocking_and_closed_on_exec() {
+        let fd = open_route_socket().expect("open");
+        // SAFETY: `fcntl` with these commands takes an integer and no pointer,
+        // and `fd` is open for the calls.
+        let (status, descriptor) = unsafe {
+            (
+                libc::fcntl(fd.as_raw_fd(), libc::F_GETFL),
+                libc::fcntl(fd.as_raw_fd(), libc::F_GETFD),
+            )
+        };
+        assert!(status >= 0 && status & libc::O_NONBLOCK != 0, "{status:#x}");
+        assert!(
+            descriptor >= 0 && descriptor & libc::FD_CLOEXEC != 0,
+            "{descriptor:#x}"
+        );
+    }
+
+    /// One integer socket option, or the errno
+    #[cfg(target_os = "linux")]
+    fn sock_opt(fd: &OwnedFd, name: libc::c_int) -> libc::c_int {
+        let mut value: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `value` and `len` are live and `len` is the size of `value`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw mut value).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        value
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_route_socket_is_a_raw_netlink_route_socket_subscribed_to_the_five_groups() {
+        let fd = open_route_socket().expect("open");
+        assert_eq!(sock_opt(&fd, libc::SO_DOMAIN), libc::AF_NETLINK);
+        assert_eq!(sock_opt(&fd, libc::SO_TYPE), libc::SOCK_RAW);
+        assert_eq!(sock_opt(&fd, libc::SO_PROTOCOL), libc::NETLINK_ROUTE);
+        // SAFETY: `addr` and `len` are live and `len` is the size of `addr`.
+        let groups = unsafe {
+            let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+            let rc = libc::getsockname(fd.as_raw_fd(), (&raw mut addr).cast(), &raw mut len);
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            addr.nl_groups
+        };
+        // RTMGRP_LINK, RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE,
+        // RTMGRP_IPV6_IFADDR and RTMGRP_IPV6_ROUTE, from <linux/rtnetlink.h>
+        assert_eq!(groups, 0x1 | 0x10 | 0x40 | 0x100 | 0x400, "{groups:#x}");
+    }
+
+    // The two failures of `socket(2)` that `open_route_socket` has to tell
+    // apart from success, each in a copy of this binary that has had its
+    // descriptors arranged first: closing descriptor 0, or lowering the limit
+    // on open descriptors, in the shared test process would hit every test
+    // running beside this one.
+    const SCENARIO: &str = "GTUNNEL_TEST_ROUTE_SOCKET_SCENARIO";
+    const THIS_SCENARIO_TEST: &str = "netwatch::tests::the_route_socket_scenarios_run_in_a_child";
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn in_a_child(scenario: &str) {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", THIS_SCENARIO_TEST, "--test-threads=1"])
+            .env(SCENARIO, scenario)
+            .output()
+            .expect("run the scenario alone");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}{stderr}");
+        // A filter that matched nothing would pass with nothing proved
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_route_socket_may_be_descriptor_zero() {
+        in_a_child("descriptor-zero");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_route_socket_the_process_has_no_descriptor_for_is_an_error_not_a_descriptor() {
+        in_a_child("no-descriptor-left");
+    }
+
+    // Does nothing unless a parent test set SCENARIO for it
+    #[test]
+    fn the_route_socket_scenarios_run_in_a_child() {
+        let Some(scenario) = std::env::var_os(SCENARIO) else {
+            return;
+        };
+        match scenario.to_str() {
+            Some("descriptor-zero") => {
+                // SAFETY: closing the descriptor of the child's own stdin, which
+                // nothing here reads
+                unsafe { libc::close(0) };
+                let fd = open_route_socket().expect("a socket at descriptor 0 is a socket");
+                assert_eq!(fd.as_raw_fd(), 0);
+            }
+            Some("no-descriptor-left") => {
+                // SAFETY: `dup`, `close` and `setrlimit` take integers and a
+                // pointer to a live `rlimit`
+                unsafe {
+                    let next = libc::dup(0);
+                    assert!(next > 0);
+                    libc::close(next);
+                    let mut limit: libc::rlimit = std::mem::zeroed();
+                    assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
+                    limit.rlim_cur = next as libc::rlim_t;
+                    assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
+                }
+                let err = open_route_socket().expect_err("no descriptor was left");
+                assert_eq!(err.raw_os_error(), Some(libc::EMFILE), "{err}");
+            }
+            other => panic!("no scenario {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn the_route_socket_opens_and_closes_with_its_receiver() {
         // The reader task owns the socket, so its end is the socket's close

@@ -1616,6 +1616,380 @@ ssh      2148     you   10u  IPv4 0x5              0t0  TCP 127.0.0.1:15432->127
 ssh      2150     you    7u  IPv4 0x6              0t0  TCP 127.0.0.1:5432 (LISTEN)
 ";
 
+    // ---- the credential tail, the restart watch, the probe ledger ----
+
+    fn log_with_a_credential_line_followed_by(
+        filler_bytes: usize,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("tunnel.log");
+        let mut text = String::from("ERROR: Reauthentication required.\n");
+        // Lines of a hundred bytes, none of which is a failure
+        for _ in 0..filler_bytes / 100 {
+            text.push_str(&format!("{}\n", "x".repeat(99)));
+        }
+        std::fs::write(&log, text).expect("write log");
+        (dir, log)
+    }
+
+    #[test]
+    fn a_credential_line_two_kib_from_the_end_of_the_log_is_still_read() {
+        let (_dir, log) = log_with_a_credential_line_followed_by(2_000);
+        assert_eq!(failed_health(&log, None), HealthStatus::AuthExpired);
+    }
+
+    #[test]
+    fn a_credential_line_beyond_the_eight_kib_tail_is_not_read() {
+        let (_dir, log) = log_with_a_credential_line_followed_by(9_000);
+        assert_eq!(failed_health(&log, None), HealthStatus::Unhealthy);
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs)
+    }
+
+    #[test]
+    fn a_count_that_stays_where_it_was_is_not_a_reinstall() {
+        let mut w = RestartWatch::default();
+        assert!(!w.observe(at(0), 0));
+        assert!(!w.observe(at(10), 2));
+        // The same count again: the old samples are still the baseline
+        assert!(!w.observe(at(20), 2));
+        assert!(
+            w.observe(at(30), 3),
+            "three restarts since the first sample"
+        );
+    }
+
+    #[test]
+    fn a_sample_exactly_one_window_old_is_still_the_baseline() {
+        let mut w = RestartWatch::default();
+        assert!(!w.observe(at(0), 0));
+        assert!(!w.observe(at(10), 1));
+        // The second sample is now exactly CRASH_WINDOW old, and a sample is
+        // dropped only once it is older than that
+        let edge = 10 + CRASH_WINDOW.as_secs();
+        assert!(w.observe(at(edge), 3));
+        // A second later it is older, and the baseline moves up to it
+        let mut w = RestartWatch::default();
+        assert!(!w.observe(at(0), 0));
+        assert!(!w.observe(at(10), 1));
+        assert!(!w.observe(at(edge + 1), 3));
+    }
+
+    #[test]
+    fn probes_register_under_the_run_directory_of_the_config() {
+        let cfg = crate::config::testing::TempConfigDir::new();
+        assert_eq!(probes_dir(), Some(cfg.path().join("run").join("probes")));
+    }
+
+    #[test]
+    fn a_probe_of_a_watched_local_port_leaves_its_source_port_for_the_supervisor() {
+        let _cfg = crate::config::testing::TempConfigDir::new();
+        let dir = probes_dir().expect("dir");
+        watch_probes(&dir, 18443).expect("watch");
+        register_probe("127.0.0.1:18443", 51234);
+        assert!(is_probe_in(&dir, 18443, 51234));
+        // An address that is not this machine's is nobody's ledger
+        watch_probes(&dir, 18444).expect("watch");
+        register_probe("10.0.0.10:18444", 51235);
+        assert!(!is_probe_in(&dir, 18444, 51235));
+        // And a port no supervisor watches writes nothing anywhere
+        register_probe("127.0.0.1:18445", 51236);
+        assert!(!dir.join("18445").exists());
+    }
+
+    #[test]
+    fn the_ledger_keeps_a_fresh_entry_and_drops_one_past_its_time_to_live() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        watch_probes(dir.path(), 9000).expect("watch");
+        let now = unix_now();
+        std::fs::write(
+            dir.path().join("9000"),
+            format!("1111 {now}\n2222 {}\n", now - 100),
+        )
+        .expect("write");
+        register_probe_in(dir.path(), 9000, 3333);
+        let text = std::fs::read_to_string(dir.path().join("9000")).expect("read");
+        let ports: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.split_once(' ').map(|x| x.0))
+            .collect();
+        assert_eq!(ports, ["1111", "3333"], "{text}");
+    }
+
+    #[test]
+    fn a_local_tool_that_runs_answers_with_its_output_and_one_that_cannot_start_does_not() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf hello"]);
+        let out = local_tool(cmd, "sh").expect("answered");
+        assert_eq!(out.stdout, b"hello");
+        assert!(local_tool(std::process::Command::new("/nonexistent/tool"), "x").is_none());
+    }
+
+    #[tokio::test]
+    async fn blocking_work_comes_back_to_the_caller() {
+        assert_eq!(blocking(|| 7).await, Some(7));
+    }
+
+    // ---- measure ----
+
+    fn access_tunnel(local_port: u16) -> PersistentTunnel {
+        PersistentTunnel {
+            name: "demo".to_string(),
+            account_name: "dev".to_string(),
+            auto_start: false,
+            spec: TunnelSpec::Access {
+                target: crate::state::AccessTarget::Instance {
+                    instance: "bastion".to_string(),
+                    zone: "europe-west1-b".to_string(),
+                },
+                remote_port: 22,
+                local_port,
+            },
+        }
+    }
+
+    fn silent_trail() -> Trail {
+        Trail {
+            log: std::path::PathBuf::new(),
+            marker: None,
+            timeout: Duration::from_millis(200),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_reports_the_restarts_the_availability_and_the_clients_it_was_given() {
+        let t = access_tunnel(18080);
+        let peaks = HashMap::from([(18080u16, 4u64)]);
+        let running = measure(
+            &Config::default(),
+            &t,
+            false,
+            TunnelStatus::Running,
+            daemon::RuntimeInfo {
+                pid: None,
+                restarts: 3,
+            },
+            Some(&peaks),
+            &silent_trail(),
+            false,
+        )
+        .await;
+        assert_eq!(running.restarts, 3);
+        assert_eq!(running.active_connections, 4);
+        assert!(running.available);
+        assert_eq!(running.uptime, None);
+        assert_eq!(running.health, None, "no probe ran");
+
+        let stopped = measure(
+            &Config::default(),
+            &t,
+            false,
+            TunnelStatus::Stopped,
+            daemon::RuntimeInfo::default(),
+            Some(&peaks),
+            &silent_trail(),
+            false,
+        )
+        .await;
+        assert!(!stopped.available);
+    }
+
+    #[tokio::test]
+    async fn an_exposed_tunnel_whose_public_address_fails_is_not_available_though_its_service_runs()
+    {
+        // Nothing listens there, so the request fails whatever the service says
+        let port = testing::refused_addr().port();
+        let t = PersistentTunnel {
+            name: "site".to_string(),
+            account_name: "dev".to_string(),
+            auto_start: false,
+            spec: TunnelSpec::Expose {
+                local_target: "127.0.0.1:3000".to_string(),
+                domain: "example.com".to_string(),
+                hostname: format!("127.0.0.1:{port}"),
+                relay_port: 30123,
+                private: false,
+            },
+        };
+        let m = measure(
+            &Config::default(),
+            &t,
+            false,
+            TunnelStatus::Running,
+            daemon::RuntimeInfo::default(),
+            None,
+            &silent_trail(),
+            false,
+        )
+        .await;
+        assert_eq!(m.health, Some(HealthStatus::Unhealthy));
+        assert!(!m.available);
+    }
+
+    // ---- the tools probe asks by name ----
+    //
+    // `ps`, `lsof`, `ss` and the service manager are found on PATH, which is
+    // process-wide, so each case runs in a copy of this test binary whose PATH
+    // starts with a directory of stand-ins. Nothing here reaches the machine's
+    // own tools or service manager, and no other test sees the stand-ins.
+    const SCENARIO: &str = "GTUNNEL_TEST_PROBE_TOOLS_SCENARIO";
+    const THIS_SCENARIO_TEST: &str = "probe::tests::the_tool_scenarios_run_in_a_child";
+
+    fn in_a_child_with(scenario: &str, tools: &[(&str, String)]) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, body) in tools {
+            let script = dir.path().join(name);
+            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+        }
+        let mut path = vec![dir.path().to_path_buf()];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", THIS_SCENARIO_TEST, "--test-threads=1"])
+            .env(SCENARIO, scenario)
+            .env("PATH", std::env::join_paths(path).expect("join PATH"))
+            .output()
+            .expect("run the scenario alone");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}{stderr}");
+        // A filter that matched nothing would pass with nothing proved
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// A stand-in that prints `text` whatever it is asked
+    fn printing(text: &str) -> String {
+        format!("cat <<'END_OF_STUB'\n{text}END_OF_STUB")
+    }
+
+    /// `ps -o etime= -p 4242` as procps and macOS print it; any other pid is
+    /// one that is gone
+    const PS: &str =
+        "case \"$*\" in\n  \"-o etime= -p 4242\") echo '  01:02:03' ;;\n  *) exit 1 ;;\nesac";
+    const UPTIME: Duration = Duration::from_secs(3_723);
+
+    /// What the service manager of this platform says about a running job
+    /// with pid 4242 and two restarts
+    fn service_manager() -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "systemctl",
+                "echo ActiveState=active; echo MainPID=4242; echo NRestarts=2".to_string(),
+            ),
+            (
+                "launchctl",
+                "printf '\\tstate = running\\n\\tpid = 4242\\n\\truns = 3\\n'".to_string(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_whole_listing_is_what_lsof_printed_and_its_holders_and_counts_come_from_it() {
+        in_a_child_with("listing", &[("lsof", printing(ONE_HOG))]);
+    }
+
+    #[test]
+    fn the_clients_of_a_port_are_the_rows_lsof_lists_for_it() {
+        in_a_child_with("clients-from-lsof", &[("lsof", printing(ONE_HOG))]);
+    }
+
+    #[test]
+    fn without_lsof_the_clients_of_a_port_are_the_rows_ss_lists_and_a_blank_line_is_none() {
+        in_a_child_with(
+            "clients-from-ss",
+            &[
+                ("lsof", "exit 1".to_string()),
+                (
+                    "ss",
+                    printing("0 0 127.0.0.1:8443 127.0.0.1:50000\n\n0 0 127.0.0.1:8443 127.0.0.1:50001\n"),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_process_uptime_is_what_ps_printed_for_it_and_none_when_ps_failed() {
+        in_a_child_with("uptime", &[("ps", PS.to_string())]);
+    }
+
+    #[test]
+    fn a_managed_tunnels_metrics_come_from_its_service_manager_and_ps() {
+        let mut tools = service_manager();
+        tools.push(("ps", PS.to_string()));
+        in_a_child_with("managed-metrics", &tools);
+    }
+
+    #[test]
+    fn an_unmanaged_tunnels_metrics_come_from_its_pid_and_ps() {
+        in_a_child_with("unmanaged-metrics", &[("ps", PS.to_string())]);
+    }
+
+    // Does nothing unless a parent test set SCENARIO for it
+    #[tokio::test]
+    async fn the_tool_scenarios_run_in_a_child() {
+        let Some(scenario) = std::env::var_os(SCENARIO) else {
+            return;
+        };
+        let pid = std::process::id();
+        let peaks = HashMap::from([(18080u16, 5u64)]);
+        match scenario.to_str() {
+            Some("listing") => {
+                assert_eq!(lsof_listing().as_deref(), Some(ONE_HOG));
+                let by_port = established_by_port();
+                assert!(!by_port.is_empty());
+                assert_eq!(by_port, parse_lsof_by_port(ONE_HOG, Some(pid)));
+                let holders = holders_for_port(8443);
+                assert!(!holders.is_empty());
+                assert_eq!(holders, parse_lsof_holders(ONE_HOG, 8443, Some(pid)));
+            }
+            Some("clients-from-lsof") => {
+                assert_eq!(active_connections(8443), 4);
+            }
+            Some("clients-from-ss") => {
+                assert_eq!(active_connections(8443), 2);
+            }
+            Some("uptime") => {
+                assert_eq!(process_uptime(4242), Some(UPTIME));
+                assert_eq!(process_uptime(4243), None);
+            }
+            Some("managed-metrics") => {
+                let m = collect_metrics(
+                    &Config::default(),
+                    &access_tunnel(18080),
+                    false,
+                    Some(&peaks),
+                    false,
+                )
+                .await;
+                assert_eq!(m.restarts, 2);
+                assert_eq!(m.uptime, Some(UPTIME));
+                assert_eq!(m.active_connections, 5);
+                assert!(m.available);
+            }
+            Some("unmanaged-metrics") => {
+                let m = collect_unmanaged(
+                    &Config::default(),
+                    &access_tunnel(18080),
+                    4242,
+                    Some(&peaks),
+                    false,
+                )
+                .await;
+                assert_eq!(m.restarts, 0, "nothing restarts an unmanaged tunnel");
+                assert_eq!(m.uptime, Some(UPTIME));
+                assert_eq!(m.active_connections, 5);
+                assert!(m.available);
+            }
+            other => panic!("no scenario {other:?}"),
+        }
+    }
+
     // The sampler against a real listing, where nothing is a fixture: it
     // proves the arguments still match, that the parse reads what `lsof`
     // prints on this machine, and that a connection this process opened is
