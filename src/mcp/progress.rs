@@ -147,6 +147,18 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_or_very_large_whole_number_is_a_token_too() {
+        // Whole numbers outside the range both integer types share
+        for token in [json!(-5), json!(u64::MAX)] {
+            let (s, mut rx) = session(Some("2025-11-25"));
+            Progress::from_request(&s, Some(&call(token.clone())), 2).step("one");
+            let sent = drain(&mut rx);
+            assert_eq!(sent.len(), 1, "{token}");
+            assert_eq!(sent[0]["params"]["progressToken"], token);
+        }
+    }
+
+    #[test]
     fn progress_climbs_and_stops_at_total() {
         let (s, mut rx) = session(Some("2025-11-25"));
         let p = Progress::from_request(&s, Some(&call(json!("p"))), 2);

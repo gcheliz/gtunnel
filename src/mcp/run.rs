@@ -339,6 +339,29 @@ mod tests {
     }
 
     #[test]
+    fn the_log_tail_is_the_last_twenty_lines_and_says_when_there_are_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.log");
+        let many: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&path, many).unwrap();
+        let tail = log_tail(&path);
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), 20, "{tail}");
+        assert_eq!(lines[0], "line 11");
+        assert_eq!(lines[19], "line 30");
+
+        std::fs::write(&path, "only line\n").unwrap();
+        assert_eq!(log_tail(&path), "only line");
+
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(log_tail(&path), "(the log is empty)");
+        assert_eq!(
+            log_tail(&dir.path().join("missing.log")),
+            "(the log is empty)"
+        );
+    }
+
+    #[test]
     fn a_runs_log_is_still_there_once_its_handles_are_closed() {
         use std::io::Write;
         let _dir = crate::config::testing::TempConfigDir::new();

@@ -1136,6 +1136,141 @@ mod tests {
         assert_eq!(requests(&server, "POST", "/global/firewalls").await, 2);
     }
 
+    fn not_found() -> ResponseTemplate {
+        ResponseTemplate::new(404).set_body_json(serde_json::json!({
+            "error": {"code": 404, "message": "not found"}
+        }))
+    }
+
+    // The mirror of a relay that already matches: a project with no relay, where
+    // every resource has to be created and each is created once
+    #[tokio::test]
+    async fn relay_up_creates_each_resource_that_is_missing() {
+        let server = MockServer::start().await;
+        for pattern in [
+            r".*/urlMaps/.*",
+            r".*/targetHttpsProxies/.*",
+            r".*/global/forwardingRules/.*",
+        ] {
+            Mock::given(method("GET"))
+                .and(path_regex(pattern))
+                .respond_with(not_found())
+                .mount(&server)
+                .await;
+        }
+        // The address is reserved on the first call and read back with its IP
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/addresses/.*"))
+            .respond_with(not_found())
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        // The group is not there at first and is there once it has been made
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/instanceGroups/.*"))
+            .respond_with(not_found())
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/instanceGroups/.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "gt-dev-ig",
+                "selfLink": "https://example.test/ig",
+                "fingerprint": "fp-ig",
+                "namedPorts": []
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/rrsets.*"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"rrsets": []})),
+            )
+            .mount(&server)
+            .await;
+        relay_mocks(&server).await;
+
+        relay_up(&GcpClient::for_mock(&server), &account(), &options())
+            .await
+            .expect("relay up");
+
+        for (verb, resource) in [
+            ("POST", "/addInstances"),
+            ("POST", "/setNamedPorts"),
+            ("POST", "/urlMaps"),
+            ("POST", "/targetHttpsProxies"),
+            ("POST", "/forwardingRules"),
+            ("POST", "/rrsets"),
+        ] {
+            assert_eq!(
+                requests(&server, verb, resource).await,
+                1,
+                "{verb} {resource}"
+            );
+        }
+        // Inserting the group is the one request that ends at the collection
+        let inserts = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/instanceGroups"))
+            .count();
+        assert_eq!(inserts, 1, "POST instanceGroups");
+    }
+
+    // A stopped relay takes the new script at its next boot: it is rewritten
+    // and nothing is read from its serial console or run on it over ssh
+    #[tokio::test]
+    async fn relay_up_rewrites_the_script_of_a_stopped_relay_without_touching_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/instances/.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "gt-dev-relay",
+                "status": "TERMINATED",
+                "machineType": "zones/europe-west1-b/machineTypes/e2-micro",
+                "metadata": {
+                    "fingerprint": "fp-meta",
+                    "items": [{"key": "startup-script", "value": "#!/bin/sh\n# an older gtunnel's"}]
+                }
+            })))
+            .mount(&server)
+            .await;
+        relay_mocks(&server).await;
+
+        relay_up(&GcpClient::for_mock(&server), &account(), &options())
+            .await
+            .expect("relay up");
+
+        assert_eq!(requests(&server, "POST", "/setMetadata").await, 1);
+        assert_eq!(requests(&server, "GET", "/serialPort").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_finds_nothing_is_done_and_any_other_failure_stops_the_teardown() {
+        let server = relay_server().await;
+        let client = GcpClient::for_mock(&server);
+        assert!(drop_resource(&client, "relay instance x", Ok(None))
+            .await
+            .is_ok());
+        let gone = Err(anyhow::Error::new(crate::gcp::client::GcpError::NotFound));
+        assert!(drop_resource(&client, "relay instance x", gone)
+            .await
+            .is_ok());
+        let err = drop_resource(&client, "relay instance x", Err(anyhow::anyhow!("quota")))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "quota");
+        // A delete that was accepted is waited for and reported as done
+        let op: crate::gcp::Operation =
+            serde_json::from_value(serde_json::json!({"name": "op-9", "status": "DONE"})).unwrap();
+        assert!(drop_resource(&client, "relay instance x", Ok(Some(op)))
+            .await
+            .is_ok());
+    }
+
     #[tokio::test]
     async fn relay_up_recreate_deletes_and_reinserts_the_instance() {
         let server = MockServer::start().await;

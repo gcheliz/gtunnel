@@ -1607,3 +1607,59 @@ mod expose_tests {
         assert_eq!(started["started"], true);
     }
 }
+
+#[cfg(test)]
+mod resume_auth_expired_tests {
+    use super::*;
+
+    const ACCOUNT: &str = "selected_account = \"demo\"\n\n[[accounts]]\nname = \"demo\"\n\
+        gcloud_configuration = \"work\"\nproject = \"example-dev-1a2b\"\n\
+        default_zone = \"europe-west1-b\"\n";
+    const TUNNELS: &str = "[[tunnels]]\nname = \"db\"\naccount_name = \"demo\"\n\n\
+        [tunnels.spec]\nmode = \"access\"\nremote_port = 5432\nlocal_port = 15432\n\n\
+        [tunnels.spec.target]\nkind = \"instance\"\ninstance = \"postgres-1\"\n\
+        zone = \"europe-west1-b\"\n";
+
+    fn configured() -> crate::config::testing::TempConfigDir {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let root = crate::config::config_dir().unwrap();
+        std::fs::write(root.join("config.toml"), ACCOUNT).unwrap();
+        std::fs::write(root.join("tunnels.toml"), TUNNELS).unwrap();
+        dir
+    }
+
+    fn park(slug: &str) {
+        let root = crate::config::config_dir().unwrap();
+        let label = daemon::platform_label("demo", "db");
+        let marker = daemon::auth_marker_in(&root, &label);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, slug).unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_tunnel_stopped_on_a_login_says_so() {
+        let _dir = configured();
+        assert_eq!(
+            resume_auth_expired(None).await.unwrap(),
+            "No tunnel is stopped on an expired login"
+        );
+        assert_eq!(
+            resume_auth_expired(Some("demo")).await.unwrap(),
+            "No tunnel is stopped on an expired login"
+        );
+        assert!(resume_auth_expired(Some("nobody")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_stopped_on_something_else_is_reported_and_left_alone() {
+        let _dir = configured();
+        park("key-invalid");
+        // Nothing to resume, but one tunnel to name: that is a report, not
+        // "nothing is stopped", and not a failure either
+        let text = resume_auth_expired(None).await.unwrap();
+        assert_eq!(
+            text,
+            "left demo.db stopped: key-invalid needs fixing first, a new login does not help"
+        );
+    }
+}

@@ -682,3 +682,98 @@ mod routing {
         );
     }
 }
+
+/// What the process-wide flush waits for: a chain that is still delivering when
+/// the process is about to exit
+#[test]
+fn the_process_flush_waits_for_the_chains_it_has_been_handed() {
+    let dir = tempfile::tempdir().unwrap();
+    let hand_over = |name: &str| {
+        let marker = dir.path().join(name);
+        let script = format!("sleep 0.3; touch '{}'", marker.display());
+        super::dispatch::PENDING.track(spawn_chain(vec![Step::new("sh", &["-c", &script])]));
+        marker
+    };
+    let first = hand_over("first");
+    assert!(!first.exists(), "the chain had not run yet");
+    super::dispatch::flush();
+    assert!(first.exists(), "dispatch::flush returned before the chain");
+
+    let second = hand_over("second");
+    assert!(!second.exists(), "the chain had not run yet");
+    super::flush();
+    assert!(second.exists(), "notify::flush returned before the chain");
+}
+
+#[test]
+fn a_program_that_is_not_installed_is_told_apart_from_one_that_failed_to_start() {
+    use super::backend::run_outcome;
+    let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+    assert_eq!(
+        run_outcome(Err(anyhow::Error::new(missing))),
+        Err("not installed".to_string())
+    );
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let why = run_outcome(Err(anyhow::Error::new(denied))).unwrap_err();
+    assert_ne!(why, "not installed");
+    assert_eq!(
+        run_outcome(Err(anyhow::anyhow!("no answer within 5s"))),
+        Err("no answer within 5s".to_string())
+    );
+}
+
+/// With the session bus pointed at nothing, every way of speaking to it says
+/// so: a notification is never reported as sent, and `doctor` never reports a
+/// machine that cannot show one as ready. One test, because the variable is the
+/// process's.
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_is_reported_as_sent_or_ready_when_there_is_no_session_bus() {
+    let before = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+    // SAFETY: this is the only test that sets the variable, and it puts it back
+    unsafe {
+        std::env::set_var(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/gtunnel-bus",
+        )
+    };
+
+    let ready = super::check();
+    let sent = linux_bus::send(
+        "t",
+        "b",
+        &linux_bus::Hints::default(),
+        &linux_bus::Look::default(),
+        std::time::Duration::from_secs(2),
+    );
+    let plain = Step::Bus {
+        title: "t".into(),
+        body: "b".into(),
+        hints: linux_bus::Hints::default(),
+        rich: None,
+    }
+    .run();
+    let rich = Step::Bus {
+        title: "t".into(),
+        body: "b".into(),
+        hints: linux_bus::Hints::default(),
+        rich: Some(super::backend::Rich {
+            group: Some("dev/db".into()),
+        }),
+    }
+    .run();
+
+    // SAFETY: as above
+    unsafe {
+        match before {
+            Some(value) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", value),
+            None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
+        }
+    }
+
+    let why = ready.unwrap_err();
+    assert!(why.contains("no session D-Bus"), "{why}");
+    assert!(sent.is_err());
+    assert!(plain.is_err());
+    assert!(rich.is_err());
+}

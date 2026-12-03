@@ -84,4 +84,44 @@ mod tests {
         // Another account's relay is not in the way
         assert!(route_guard("prod").is_ok());
     }
+
+    #[test]
+    fn only_a_lock_held_by_another_process_is_reported_as_held() {
+        assert!(is_held(&anyhow::anyhow!(
+            "/x/relay-dev.lock is held by another gtunnel process"
+        )));
+        assert!(!is_held(&anyhow::anyhow!(
+            "Failed to lock /x/relay-dev.lock"
+        )));
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_taken_for_another_reason_is_not_blamed_on_a_teardown() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the lock's directory should be: nothing can be created
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        TEST_DIR.with(|d| *d.borrow_mut() = Some(blocker.join("locks")));
+        for err in [
+            route_guard("dev").unwrap_err(),
+            teardown_guard("dev").unwrap_err(),
+        ] {
+            let text = format!("{err:#}");
+            assert!(text.contains("Failed to create"), "{text}");
+            assert!(!text.contains("being torn down"), "{text}");
+            assert!(!text.contains("still being built"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_route_still_being_built_holds_a_teardown_off_with_its_own_message() {
+        let dir = tempfile::tempdir().unwrap();
+        TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
+        let _route = route_guard("dev").unwrap();
+        let err = teardown_guard("dev").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "a route or `relay up` for 'dev' is still being built; try again in a moment"
+        );
+    }
 }

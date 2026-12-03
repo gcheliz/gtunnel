@@ -119,6 +119,39 @@ mod tests {
     }
 
     #[test]
+    fn a_banner_file_is_named_for_the_group_and_its_stable_hash() {
+        let dir = Path::new("state");
+        let name = |group: &str| {
+            id_file(dir, group)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        // Letters, digits and `-` stay readable, anything else is `_`; the FNV-1a
+        // of the whole group follows, and is the same in every process
+        assert_eq!(name("dev/db"), "dev_db-3c9e44919dcf2aef");
+        assert_eq!(name("a-b"), "a-b-e61ab31904644883");
+        assert_eq!(
+            id_file(dir, "a-b").parent().unwrap(),
+            dir.join("run").join("notify-ids")
+        );
+    }
+
+    #[test]
+    fn a_long_group_is_cut_to_forty_readable_characters() {
+        let group = "g".repeat(60);
+        let name = id_file(Path::new("state"), &group)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (readable, hash) = name.rsplit_once('-').unwrap();
+        assert_eq!(readable, "g".repeat(40));
+        assert_eq!(hash.len(), 16);
+    }
+
+    #[test]
     fn an_unreadable_id_is_a_new_banner() {
         let dir = tempfile::tempdir().unwrap();
         remember_id_in(dir.path(), "g", 5).unwrap();
