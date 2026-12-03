@@ -132,6 +132,30 @@ fn a_run_stopped_by_its_ttl_leaves_neither_gcloud_nor_its_child() {
 }
 
 #[test]
+fn a_run_given_only_a_target_names_itself() {
+    let h = Harness::new();
+    let n = h.spawn(&["run", "--ttl", "2s", "my-vm:5432"], &[]);
+    // The record is written once gcloud is up, and read before the ttl ends it
+    assert!(h.wait_for_records(1), "no record for a run with no name");
+    let records = h.records();
+    let name = records[0]["name"].as_str().expect("a name");
+    assert!(
+        name.starts_with("gt-") && name.len() == "gt-".len() + 6,
+        "not a generated name: {name}"
+    );
+    let status = h.wait_exit(n, BOUND).expect("the run ended by itself");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        h.stdout(n),
+        h.stderr(n)
+    );
+    assert!(!h.stderr(n).contains("Usage"), "stderr: {}", h.stderr(n));
+    h.assert_nothing_left();
+}
+
+#[test]
 fn a_run_stopped_by_sigterm_leaves_neither_gcloud_nor_its_child() {
     let h = Harness::new();
     let n = h.spawn(&["run", "db", "my-vm:5432"], &[]);
