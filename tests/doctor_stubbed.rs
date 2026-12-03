@@ -500,6 +500,10 @@ async fn a_port_held_by_someone_else_while_the_tunnel_is_stopped_is_a_conflict()
         )),
         "{stdout}"
     );
+    assert!(
+        !stdout.contains("can be fixed with"),
+        "a finding with no fix offers none: {stdout}"
+    );
 
     // The same port, held by the tunnel's own running service, is no conflict
     let out = h.run_with_env(&["doctor"], &[("SYSTEMCTL_SHOW", "ActiveState=active")]);
