@@ -3797,3 +3797,344 @@ mod follow_up_tests {
         assert!(app.follow_up_at.is_none());
     }
 }
+
+#[cfg(test)]
+mod mutant_tests {
+    use super::*;
+
+    const ALL_MODES: [InputMode; 24] = [
+        InputMode::Normal,
+        InputMode::ChooseMode,
+        InputMode::AddName,
+        InputMode::AddInstance,
+        InputMode::AddJumpHost,
+        InputMode::AddRemotePort,
+        InputMode::AddLocalPort,
+        InputMode::AddZone,
+        InputMode::AddLocalTarget,
+        InputMode::AddDomain,
+        InputMode::ChooseEdit,
+        InputMode::EditTarget,
+        InputMode::RenameTo,
+        InputMode::MoveTo,
+        InputMode::MoveRename,
+        InputMode::Confirm,
+        InputMode::Help,
+        InputMode::Config,
+        InputMode::Accounts,
+        InputMode::AccountConfiguration,
+        InputMode::AccountConfigurationPick,
+        InputMode::AccountName,
+        InputMode::AccountProject,
+        InputMode::AccountProjectPick,
+    ];
+
+    #[test]
+    fn only_the_prompts_that_read_a_line_are_text_modes() {
+        let text = [
+            InputMode::AddName,
+            InputMode::AddJumpHost,
+            InputMode::AddRemotePort,
+            InputMode::AddLocalPort,
+            InputMode::AddZone,
+            InputMode::AddLocalTarget,
+            InputMode::EditTarget,
+            InputMode::RenameTo,
+            InputMode::MoveRename,
+            InputMode::AccountConfiguration,
+            InputMode::AccountName,
+            InputMode::AccountProject,
+            InputMode::AccountZone,
+        ];
+        for mode in ALL_MODES.iter().chain([&InputMode::AccountZone]) {
+            assert_eq!(mode.is_text(), text.contains(mode), "{mode:?}");
+        }
+        for mode in [InputMode::AccountZonePick, InputMode::AccountConfirm] {
+            assert!(!mode.is_text(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn each_prompt_says_what_it_asks() {
+        let prompts = [
+            (InputMode::AccountConfiguration, "gcloud configuration:"),
+            (InputMode::AccountName, "Account name:"),
+            (InputMode::AccountProject, "Project (Enter keeps it):"),
+            (InputMode::AccountZone, "Default zone (Enter keeps it):"),
+            (InputMode::AddName, "Name:"),
+            (InputMode::AddInstance, "Instance (type to filter):"),
+            (
+                InputMode::AddJumpHost,
+                "Target private host (Enter for the instance itself):",
+            ),
+            (InputMode::AddRemotePort, "Remote port:"),
+            (
+                InputMode::AddLocalPort,
+                "Local port (Enter keeps the suggestion):",
+            ),
+            (InputMode::AddZone, "Zone (Enter keeps it):"),
+            (
+                InputMode::AddLocalTarget,
+                "Local target (e.g. localhost:3000):",
+            ),
+            (InputMode::AddDomain, "Domain:"),
+            (InputMode::EditTarget, "Ports (remote:local):"),
+            (InputMode::RenameTo, "New name:"),
+            (InputMode::MoveTo, "Move it to which account:"),
+            (
+                InputMode::MoveRename,
+                "New name on the destination account:",
+            ),
+            (InputMode::Normal, ""),
+        ];
+        for (mode, text) in prompts {
+            assert_eq!(mode.prompt(), text, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn each_field_knows_its_place_in_its_form() {
+        use TunnelMode::{Access, Public};
+        let steps = [
+            (InputMode::AccountConfiguration, Access, Some((1, 2))),
+            (InputMode::AccountName, Access, Some((2, 2))),
+            (InputMode::AccountProject, Access, Some((1, 2))),
+            (InputMode::AccountProjectPick, Access, Some((1, 2))),
+            (InputMode::AccountZone, Access, Some((2, 2))),
+            (InputMode::AddName, Access, Some((1, 5))),
+            (InputMode::AddInstance, Access, Some((2, 5))),
+            (InputMode::AddJumpHost, Access, Some((3, 5))),
+            (InputMode::AddRemotePort, Access, Some((4, 5))),
+            (InputMode::AddLocalPort, Access, Some((5, 5))),
+            (InputMode::AddZone, Access, Some((6, 6))),
+            (InputMode::AddName, Public, Some((1, 3))),
+            (InputMode::AddLocalTarget, Public, Some((2, 3))),
+            (InputMode::AddDomain, Public, Some((3, 3))),
+            (InputMode::AddName, TunnelMode::Socks, Some((1, 3))),
+            (InputMode::AddInstance, TunnelMode::Socks, Some((2, 3))),
+            (InputMode::AddLocalPort, TunnelMode::Socks, Some((3, 3))),
+            (InputMode::AddZone, TunnelMode::Socks, Some((4, 4))),
+            (InputMode::Normal, Access, None),
+            (InputMode::RenameTo, Access, None),
+        ];
+        for (mode, tunnel, step) in steps {
+            assert_eq!(mode.step(tunnel), step, "{mode:?} {tunnel:?}");
+        }
+    }
+
+    #[test]
+    fn the_spinner_walks_its_frames_and_comes_back_to_the_first() {
+        let mut spinner = Spinner::new();
+        assert_eq!(spinner.frame(), '⠋');
+        spinner.tick();
+        assert_eq!(spinner.frame(), '⠙');
+        spinner.tick();
+        assert_eq!(spinner.frame(), '⠹');
+        for _ in 0..8 {
+            spinner.tick();
+        }
+        assert_eq!(spinner.frame(), '⠋', "ten ticks make a lap");
+    }
+
+    #[test]
+    fn a_pause_does_not_wait_for_a_thread_that_is_already_parked() {
+        let gate = Arc::new(InputGate::default());
+        gate.mark_live();
+        // The input thread's own turn: it saw the gate up and parked
+        gate.paused.store(true, Ordering::SeqCst);
+        assert!(gate.hold());
+        let started = std::time::Instant::now();
+        let guard = gate.pause();
+        assert!(
+            started.elapsed() < PARK_WAIT / 2,
+            "waited {:?} for a thread that had parked",
+            started.elapsed()
+        );
+        assert!(gate.is_paused());
+        drop(guard);
+        assert!(!gate.is_paused());
+    }
+
+    #[test]
+    fn a_pause_with_no_input_thread_does_not_wait_at_all() {
+        let gate = Arc::new(InputGate::default());
+        let started = std::time::Instant::now();
+        let _guard = gate.pause();
+        assert!(started.elapsed() < PARK_WAIT / 2);
+        assert!(gate.is_paused());
+    }
+
+    #[test]
+    fn the_four_list_failures_are_told_from_any_other_status() {
+        for prefix in [
+            LIST_FAILURE,
+            PROJECT_LIST_FAILURE,
+            CONFIGURATION_LIST_FAILURE,
+            ZONE_LIST_FAILURE,
+        ] {
+            assert!(is_list_failure(&format!("{prefix}timed out")), "{prefix}");
+        }
+        assert!(!is_list_failure("db running on localhost:15432"));
+        assert!(!is_list_failure(""));
+        assert!(!is_list_failure("Could not start db"));
+    }
+
+    #[test]
+    fn an_op_is_named_by_its_verb_and_what_it_acts_on() {
+        assert_eq!(Op::Start("db".into()).label(), "start db");
+        assert_eq!(Op::Stop("db".into()).label(), "stop db");
+        assert_eq!(Op::StopRun("gt-1".into()).label(), "stop gt-1");
+        assert_eq!(Op::Restart("db".into()).label(), "restart db");
+        assert_eq!(Op::Delete("db".into()).label(), "delete db");
+        assert_eq!(Op::ToggleAutoStart("db".into()).label(), "auto-start db");
+        assert_eq!(Op::Import("gt-1".into()).label(), "import gt-1");
+        assert_eq!(Op::ClearLog("db".into()).label(), "clear log db");
+        assert_eq!(
+            Op::AccountRemove("prod".into()).label(),
+            "remove account prod"
+        );
+        assert_eq!(
+            Op::AccountSelect("prod".into()).label(),
+            "select account prod"
+        );
+    }
+
+    #[test]
+    fn an_unmanaged_row_with_no_known_port_has_no_url_to_show() {
+        let spec = |local_port| TunnelSpec::Access {
+            target: crate::state::AccessTarget::Instance {
+                instance: "cache-1".to_string(),
+                zone: "europe-west1-b".to_string(),
+            },
+            remote_port: 6379,
+            local_port,
+        };
+        let row = |kind, local_port| {
+            TunnelEntry::new(
+                PersistentTunnel {
+                    name: "cache".to_string(),
+                    account_name: "dev".to_string(),
+                    auto_start: false,
+                    spec: spec(local_port),
+                },
+                TunnelStatus::Running,
+                kind,
+            )
+        };
+        assert_eq!(row(TunnelKind::External, 0).url(), "-");
+        assert_eq!(row(TunnelKind::External, 15379).url(), "localhost:15379");
+        assert_eq!(row(TunnelKind::Managed, 0).url(), "localhost:0");
+    }
+
+    #[test]
+    fn the_account_key_cycles_through_three_accounts_and_stays_put_with_one() {
+        let mut app = App::new("a");
+        app.accounts = vec!["a".into(), "b".into(), "c".into()];
+        app.next_account();
+        assert_eq!(app.account, "b");
+        app.next_account();
+        assert_eq!(app.account, "c");
+        app.next_account();
+        assert_eq!(app.account, "a");
+
+        let mut one = App::new("a");
+        one.accounts = vec!["a".into()];
+        one.selected = 0;
+        one.take_account_switched();
+        one.next_account();
+        assert!(
+            !one.take_account_switched(),
+            "one account is nothing to cycle"
+        );
+    }
+    #[test]
+    fn a_failed_instance_list_frees_only_the_instance_loading_flag() {
+        let mut app = App::new("dev");
+        app.list_loading = Some("instances");
+        app.instances_failed("boom");
+        assert_eq!(app.list_loading, None);
+        app.list_loading = Some("projects");
+        app.instances_failed("boom");
+        assert_eq!(app.list_loading, Some("projects"));
+    }
+
+    #[test]
+    fn a_project_list_for_an_account_with_no_project_adds_no_blank_choice() {
+        let mut app = crate::tui::tests::at_the_project_step();
+        app.projects.insert("dev".to_string(), String::new());
+        app.input.clear();
+        app.projects_arrived(
+            "dev",
+            crate::tui::tests::listed_projects(&["alpha-1", "beta-2"]),
+        );
+        assert_eq!(app.projects_list.len(), 2);
+        assert_eq!(app.project_selected, 0);
+    }
+
+    #[test]
+    fn a_missing_config_file_is_an_empty_page_and_an_unreadable_one_is_an_error() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let mut app = App::new("dev");
+        app.load_config_file(ConfigFile::Config)
+            .expect("a missing file is a page that says so");
+        assert!(app.config_view.text.is_none());
+        std::fs::create_dir(dir.path().join(ConfigFile::Config.file_name())).unwrap();
+        let err = app
+            .load_config_file(ConfigFile::Config)
+            .expect_err("a directory is not a file to read")
+            .to_string();
+        assert!(err.contains("could not read"), "{err}");
+    }
+
+    static COPIED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    fn remember_copy(text: &str) -> anyhow::Result<()> {
+        *COPIED.lock().unwrap_or_else(|e| e.into_inner()) = text.to_string();
+        Ok(())
+    }
+
+    #[test]
+    fn copying_the_log_prefers_the_file_on_disk_to_the_lines_in_memory() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let mut app = crate::tui::tests::app_with_two();
+        app.clipboard = remember_copy;
+        app.logs = vec!["from memory".to_string()];
+        let path = app.entries[0].tunnel.log_path().unwrap();
+        assert!(path.starts_with(dir.path()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "from disk\n").unwrap();
+        app.copy_logs();
+        assert_eq!(*COPIED.lock().unwrap(), "from disk");
+        // With no file, what the pane holds is what is copied
+        std::fs::remove_file(&path).unwrap();
+        app.copy_logs();
+        assert_eq!(*COPIED.lock().unwrap(), "from memory");
+    }
+
+    #[test]
+    fn a_finishing_op_is_announced_only_while_quitting_with_ops_left() {
+        let mut app = App::new("dev");
+        app.op_started("one".to_string());
+        app.op_started("two".to_string());
+        app.op_finished("one");
+        assert!(
+            !app.status.as_deref().unwrap_or("").contains("finishing"),
+            "not quitting: nothing to say: {:?}",
+            app.status
+        );
+        app.quitting = true;
+        app.op_finished("two");
+        assert!(
+            !app.status.as_deref().unwrap_or("").contains("finishing"),
+            "nothing left to wait for: {:?}",
+            app.status
+        );
+        app.op_started("three".to_string());
+        app.op_started("four".to_string());
+        app.op_finished("three");
+        assert_eq!(
+            app.status.as_deref(),
+            Some("finishing four; q again to quit now")
+        );
+    }
+}

@@ -3612,3 +3612,646 @@ fn a_configurations_failure_is_not_an_empty_list() {
         Msg::ConfigurationsFailed(_)
     ));
 }
+
+// Each begin takes the next number, so a result can be matched to its round
+#[test]
+fn each_round_begins_under_the_next_generation() {
+    let mut p = Poller::due_now();
+    assert_eq!(p.begin(), 1);
+    assert_eq!(p.begin(), 2);
+    p.invalidate();
+    assert_eq!(p.begin(), 4);
+}
+
+// A clock a whole hour in the past is due at once; a clock in the future never is
+#[test]
+fn the_timers_start_and_restart_an_hour_in_the_past() {
+    let hour = Duration::from_secs(3600);
+    let mut timers = Timers::due();
+    assert!(timers.sample.elapsed() >= hour);
+    assert!(timers.lb.elapsed() >= hour);
+
+    timers.sample = Instant::now();
+    timers.lb = Instant::now();
+    timers.force();
+    assert!(
+        timers.sample.elapsed() >= hour,
+        "the sampler was not forced"
+    );
+    assert!(
+        timers.lb.elapsed() >= hour,
+        "the load balancer was not forced"
+    );
+}
+
+#[test]
+fn the_log_follows_a_metrics_round_only_while_it_is_fresh() {
+    let mut timers = Timers::due();
+    assert!(!timers_logs_due(&timers), "the round began an hour ago");
+    timers.metrics.begin();
+    assert!(timers_logs_due(&timers), "the round began just now");
+}
+
+fn measured_db() -> Vec<(String, crate::probe::TunnelMetrics)> {
+    vec![(
+        "db".to_string(),
+        crate::probe::TunnelMetrics {
+            latency: Some(Duration::from_millis(7)),
+            ..Default::default()
+        },
+    )]
+}
+
+// A round that did not probe carries the last measured latency; one that did
+// probe, or that measured a latency of its own, shows what it found
+#[test]
+fn only_a_round_that_neither_probed_nor_timed_carries_the_last_latency() {
+    let land = |app: &mut App, timers: &mut Timers, latency, health| {
+        let generation = timers.metrics.begin();
+        let round = vec![(
+            "db".to_string(),
+            crate::probe::TunnelMetrics {
+                latency,
+                health,
+                ..Default::default()
+            },
+        )];
+        apply_polled(
+            app,
+            timers,
+            Msg::Metrics("dev".to_string(), generation, round),
+        );
+        app.entries[0].metrics.as_ref().and_then(|m| m.latency)
+    };
+    let seven = Some(Duration::from_millis(7));
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+    assert_eq!(land(&mut app, &mut timers, seven, None), seven);
+    assert_eq!(
+        land(&mut app, &mut timers, None, None),
+        seven,
+        "a round that measured nothing keeps the last latency"
+    );
+    assert_eq!(
+        land(&mut app, &mut timers, None, Some(HealthStatus::Healthy)),
+        None,
+        "a probe with no timing has no latency to show"
+    );
+    let two = Some(Duration::from_millis(2));
+    assert_eq!(land(&mut app, &mut timers, two, None), two);
+}
+
+// Both halves of the guard matter: an older round for the right account and the
+// current round for another account each land on the wrong list
+#[test]
+fn a_metrics_round_lands_only_when_it_is_current_and_for_this_account() {
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+    let older = timers.metrics.begin();
+    timers.metrics.invalidate();
+    apply_polled(
+        &mut app,
+        &mut timers,
+        Msg::Metrics("dev".to_string(), older, measured_db()),
+    );
+    assert!(app.entries[0].metrics.is_none(), "an older round landed");
+
+    let current = timers.metrics.begin();
+    apply_polled(
+        &mut app,
+        &mut timers,
+        Msg::Metrics("prod".to_string(), current, measured_db()),
+    );
+    assert!(
+        app.entries[0].metrics.is_none(),
+        "another account's round landed"
+    );
+
+    let current = timers.metrics.begin();
+    apply_polled(
+        &mut app,
+        &mut timers,
+        Msg::Metrics("dev".to_string(), current, measured_db()),
+    );
+    assert!(app.entries[0].metrics.is_some());
+}
+
+// A verdict dated after the round began is newer than the round and stays;
+// one dated at the start, or before it, is replaced
+#[test]
+fn a_health_round_keeps_a_verdict_newer_than_itself_and_replaces_an_older_one() {
+    let health_of = |app: &mut App, timers: &mut Timers, at: Option<Instant>| {
+        let generation = timers.health.begin();
+        app.entries[0].health = HealthStatus::Healthy;
+        app.entries[0].health_at = at.or(Some(timers.health.last));
+        if let Some(at) = at {
+            app.entries[0].health_at = Some(at);
+        }
+        apply_polled(
+            app,
+            timers,
+            Msg::Health(
+                "dev".to_string(),
+                generation,
+                vec![("db".to_string(), HealthStatus::Unhealthy)],
+            ),
+        );
+        app.entries[0].health
+    };
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+
+    let later = Instant::now() + Duration::from_secs(60);
+    assert_eq!(
+        health_of(&mut app, &mut timers, Some(later)),
+        HealthStatus::Healthy,
+        "a newer verdict was overwritten"
+    );
+    let earlier = Instant::now() - Duration::from_secs(60);
+    assert_eq!(
+        health_of(&mut app, &mut timers, Some(earlier)),
+        HealthStatus::Unhealthy,
+        "an older verdict stood"
+    );
+    // Dated at the round's own start: not newer than it
+    assert_eq!(
+        health_of(&mut app, &mut timers, None),
+        HealthStatus::Unhealthy,
+        "a verdict from the same instant was kept"
+    );
+}
+
+#[test]
+fn the_load_balancer_is_asked_for_once_a_period() {
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+    let first = metrics_round(&mut app, &mut timers).expect("due");
+    assert!(first.include_lb, "the first round asks for it");
+
+    timers.metrics.in_flight = false;
+    timers.metrics.last = Instant::now() - app::METRICS_EVERY;
+    let second = metrics_round(&mut app, &mut timers).expect("due again");
+    assert!(!second.include_lb, "asked twice in one period");
+
+    timers.metrics.in_flight = false;
+    timers.metrics.last = Instant::now() - app::METRICS_EVERY;
+    timers.lb = Instant::now() - app::LB_EVERY;
+    assert!(
+        metrics_round(&mut app, &mut timers)
+            .expect("due")
+            .include_lb
+    );
+}
+
+// Only the selected row is probed ahead of its idle interval, so which row is
+// selected decides who is asked
+#[test]
+fn a_health_round_probes_the_selected_row_ahead_of_its_idle_interval() {
+    let mut app = App::new("dev");
+    app.entries = vec![
+        TunnelEntry::new(
+            access("db", 15432),
+            TunnelStatus::Running,
+            TunnelKind::Managed,
+        ),
+        TunnelEntry::new(
+            access("cache", 16379),
+            TunnelStatus::Running,
+            TunnelKind::Managed,
+        ),
+    ];
+    for e in &mut app.entries {
+        e.health = HealthStatus::Healthy;
+        e.health_at = Some(Instant::now());
+    }
+    app.health_stale = true;
+    let mut timers = Timers::due();
+
+    app.selected = 1;
+    let probed = health_round(&mut app, &mut timers);
+    let names: Vec<_> = probed.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["cache"]);
+}
+
+// A health round already out keeps its begin instant: its verdicts are dated by it
+#[test]
+fn a_metrics_round_leaves_a_health_round_in_flight_dated_as_it_was() {
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+    timers.health.begin();
+    let began = timers.health.last;
+    let polls = plan_probes(&mut app, &mut timers);
+    assert!(polls.metrics.is_some());
+    assert_eq!(timers.health.last, began, "the begin instant was reset");
+
+    // With none in flight, a metrics round brings the health clock round too, so
+    // the row it does not cover is probed on the same tick
+    let mut app = app_with_two();
+    app.entries.push(TunnelEntry::new(
+        access("pid-1", 0),
+        TunnelStatus::Running,
+        TunnelKind::External,
+    ));
+    let mut timers = Timers::due();
+    timers.health.last = Instant::now();
+    let polls = plan_probes(&mut app, &mut timers);
+    let health: Vec<_> = polls.health.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(health, ["pid-1"], "the health clock was not brought round");
+}
+
+// `schedule` with nothing due: the sampler stays asleep unless a port on
+// screen can have clients, and no health round starts for no one
+#[tokio::test]
+async fn a_tick_with_nothing_to_probe_starts_no_round() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = App::new("dev");
+    let mut timers = Timers::due();
+    timers.entries.begin();
+    timers.metrics.begin();
+    let sampled = timers.sample;
+    schedule(&mut app, &mut timers, &tx);
+    assert!(
+        !timers.health.in_flight,
+        "a health round started for no row"
+    );
+    assert_eq!(timers.sample, sampled, "the sampler ran for no port");
+    drop(tx);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn the_sampler_runs_when_its_clock_is_due_and_a_port_is_on_screen() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+    timers.entries.begin();
+    timers.metrics.begin();
+    timers.health.begin();
+
+    schedule(&mut app, &mut timers, &tx);
+    assert!(
+        timers.sample.elapsed() < app::SAMPLE_EVERY,
+        "a due sampler did not run"
+    );
+
+    // Not due yet: left alone however many ports there are
+    timers.sample = Instant::now() - app::SAMPLE_EVERY / 2;
+    schedule(&mut app, &mut timers, &tx);
+    assert!(
+        timers.sample.elapsed() >= app::SAMPLE_EVERY / 4,
+        "a sampler that was not due ran"
+    );
+}
+
+// ---- The pickers and the accounts page, key by key ----
+
+fn press(app: &mut App, code: KeyCode) -> Option<Op> {
+    app.handle_key(key(code))
+}
+
+fn instance(name: &str, zone: &str, hidden: bool) -> InstanceChoice {
+    InstanceChoice {
+        name: name.to_string(),
+        zone: zone.to_string(),
+        hidden,
+        iap: true,
+    }
+}
+
+fn at_the_instance_picker() -> App {
+    let mut app = app_with_two();
+    app.instances = vec![
+        instance("bastion", "europe-west1-b", false),
+        instance("jump", "europe-west1-c", false),
+        instance("node-1", "europe-west1-d", true),
+    ];
+    app.input_mode = InputMode::AddInstance;
+    app
+}
+
+#[test]
+fn the_instance_picker_moves_filters_and_shows_what_is_hidden() {
+    let mut app = at_the_instance_picker();
+    assert_eq!(app.hidden_instances(), 1);
+    assert_eq!(
+        app.filtered_instances().len(),
+        2,
+        "a hidden row is not offered"
+    );
+
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.instance_selected, 1);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.instance_selected, 1, "stops on the last row");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.instance_selected, 0);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.instance_selected, 0);
+
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.input, "jx");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "j");
+    assert_eq!(
+        app.instance_selected, 0,
+        "a changed filter starts at the top"
+    );
+    assert_eq!(app.filtered_instances()[0].name, "jump");
+}
+
+#[test]
+fn the_name_of_a_hidden_instance_typed_whole_brings_it_back() {
+    let mut app = at_the_instance_picker();
+    app.input = "node-1".to_string();
+    let shown = app.filtered_instances();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].name, "node-1");
+}
+
+#[test]
+fn a_filter_that_matches_nothing_does_not_bring_back_every_hidden_instance() {
+    let mut app = at_the_instance_picker();
+    app.instances = vec![
+        instance("old-1", "europe-west1-b", true),
+        instance("old-2", "europe-west1-c", true),
+    ];
+    // No filter and nothing shown is an empty list, not the hidden ones
+    assert!(app.filtered_instances().is_empty());
+    assert_eq!(app.hidden_instances(), 2);
+    app.instances
+        .push(instance("live", "europe-west1-d", false));
+    assert_eq!(
+        app.hidden_instances(),
+        2,
+        "only the hidden ones are counted"
+    );
+    app.instances.clear();
+    assert_eq!(app.hidden_instances(), 0);
+}
+
+#[test]
+fn a_reload_keeps_the_selected_tunnel_and_otherwise_starts_at_the_top() {
+    let mut app = a_stopped_app();
+    let rows = || {
+        ["a", "b", "c"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                TunnelEntry::new(
+                    access(name, 15400 + i as u16),
+                    TunnelStatus::Running,
+                    TunnelKind::Managed,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    app.replace_entries(rows(), HashSet::new());
+    assert_eq!(app.selected, 0, "a first load starts at the top");
+    app.selected = 2;
+    app.replace_entries(rows(), HashSet::new());
+    assert_eq!(app.selected, 2, "the same tunnel stays selected");
+    app.selected = 1;
+    app.replace_entries(rows().into_iter().take(1).collect(), HashSet::new());
+    assert_eq!(app.selected, 0);
+}
+
+// ---- projects, zones and configurations ----
+
+fn project(id: &str, name: &str) -> ProjectChoice {
+    ProjectChoice {
+        project_id: id.to_string(),
+        name: name.to_string(),
+    }
+}
+
+#[test]
+fn a_project_filter_matches_the_id_or_the_name_alone() {
+    let mut app = app_with_two();
+    app.projects_list = vec![project("alpha-1", "Zed"), project("beta-2", "Gamma")];
+    app.input = "alp".to_string();
+    assert_eq!(app.filtered_projects().len(), 1, "the id alone");
+    app.input = "gam".to_string();
+    assert_eq!(app.filtered_projects().len(), 1, "the name alone");
+    app.input = "zzz".to_string();
+    assert!(app.filtered_projects().is_empty());
+    app.input.clear();
+    assert_eq!(app.filtered_projects().len(), 2);
+}
+
+#[test]
+fn the_project_picker_edits_moves_and_refuses_an_empty_choice() {
+    let mut app = app_with_two();
+    app.projects_list = vec![project("alpha-1", ""), project("beta-2", "")];
+    app.input_mode = InputMode::AccountProjectPick;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.project_selected, 1);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.project_selected, 0);
+    press(&mut app, KeyCode::Char('b'));
+    press(&mut app, KeyCode::Char('z'));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "b");
+
+    // Nothing matches and nothing is typed: Enter has nothing to take
+    let mut empty = app_with_two();
+    empty.input_mode = InputMode::AccountProjectPick;
+    empty.account_draft.project = "kept".to_string();
+    press(&mut empty, KeyCode::Enter);
+    assert_eq!(empty.input_mode, InputMode::AccountProjectPick);
+    assert_eq!(empty.account_draft.project, "kept");
+}
+
+#[test]
+fn the_zone_picker_leaves_edits_moves_and_refuses_an_empty_choice() {
+    let mut app = app_with_two();
+    app.zones_list = vec!["europe-west1-b".into(), "europe-west1-c".into()];
+    app.input_mode = InputMode::AccountZonePick;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.zone_selected, 1);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.zone_selected, 0);
+    press(&mut app, KeyCode::Char('c'));
+    press(&mut app, KeyCode::Char('9'));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "c");
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(
+        app.input_mode,
+        InputMode::Accounts,
+        "Esc goes back to the page"
+    );
+
+    let mut empty = app_with_two();
+    empty.input_mode = InputMode::AccountZonePick;
+    empty.draft_error = None;
+    press(&mut empty, KeyCode::Enter);
+    assert_eq!(empty.input_mode, InputMode::AccountZonePick);
+    assert!(empty.draft_error.is_none());
+}
+
+fn configuration(name: &str, project: Option<&str>) -> ConfigurationChoice {
+    ConfigurationChoice {
+        name: name.to_string(),
+        project: project.map(str::to_string),
+        is_active: false,
+    }
+}
+
+#[test]
+fn a_configuration_filter_matches_the_name_or_the_project_alone() {
+    let mut app = app_with_two();
+    app.configurations_list = vec![
+        configuration("work", Some("example-dev-1a2b")),
+        configuration("home", None),
+    ];
+    app.input = "wor".to_string();
+    assert_eq!(app.filtered_configurations().len(), 1, "the name alone");
+    app.input = "1a2b".to_string();
+    assert_eq!(app.filtered_configurations().len(), 1, "the project alone");
+    app.input = "zzz".to_string();
+    assert!(app.filtered_configurations().is_empty());
+}
+
+#[test]
+fn the_configuration_picker_moves_edits_and_takes_only_one_with_a_project() {
+    let mut app = app_with_two();
+    app.configurations_list = vec![
+        configuration("home", None),
+        configuration("work", Some("example-dev-1a2b")),
+    ];
+    app.input_mode = InputMode::AccountConfigurationPick;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.configuration_selected, 1);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.configuration_selected, 0);
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.input, "");
+
+    // `home` has no project: refused, with the command that sets one
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.input_mode, InputMode::AccountConfigurationPick);
+    assert!(app
+        .draft_error
+        .as_deref()
+        .unwrap()
+        .contains("has no project"));
+
+    // `work` has one: taken
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.input_mode, InputMode::AccountName);
+    assert_eq!(app.account_draft.configuration, "work");
+    assert!(app.draft_error.is_none());
+
+    // Nothing listed, nothing typed: nothing to take
+    let mut empty = app_with_two();
+    empty.input_mode = InputMode::AccountConfigurationPick;
+    press(&mut empty, KeyCode::Enter);
+    assert_eq!(empty.input_mode, InputMode::AccountConfigurationPick);
+}
+
+#[test]
+fn the_domain_and_account_choosers_move_and_leave() {
+    let mut app = app_with_two();
+    app.domains = vec!["a.example.com".into(), "b.example.com".into()];
+    app.input_mode = InputMode::AddDomain;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.domain_selected, 1);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.domain_selected, 1);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.domain_selected, 0);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.input_mode, InputMode::Normal);
+
+    let mut app = app_with_two();
+    app.accounts = vec!["dev".into(), "prod".into(), "qa".into()];
+    app.input_mode = InputMode::MoveTo;
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.move_selected, 1);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(
+        app.move_selected, 1,
+        "two other accounts, so row 1 is the last"
+    );
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.move_selected, 0);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.input_mode, InputMode::Normal);
+}
+
+#[test]
+fn escape_leaves_the_edit_chooser() {
+    let mut app = app_with_two();
+    app.input_mode = InputMode::ChooseEdit;
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.input_mode, InputMode::Normal);
+}
+
+#[test]
+fn the_accounts_page_closes_on_q_colon_or_escape_and_moves_with_k_and_up() {
+    for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char(':')] {
+        let mut app = app_with_two();
+        app.accounts = vec!["dev".into(), "prod".into()];
+        app.input_mode = InputMode::Accounts;
+        app.account_notice = Some(Notice {
+            text: "x".to_string(),
+            ok: true,
+        });
+        press(&mut app, code);
+        assert_eq!(app.input_mode, InputMode::Normal, "{code:?}");
+        assert!(app.account_notice.is_none(), "{code:?}");
+    }
+    for code in [KeyCode::Up, KeyCode::Char('k')] {
+        let mut app = app_with_two();
+        app.accounts = vec!["dev".into(), "prod".into()];
+        app.input_mode = InputMode::Accounts;
+        app.account_selected = 1;
+        press(&mut app, code);
+        assert_eq!(app.account_selected, 0, "{code:?}");
+    }
+}
+
+#[test]
+fn a_confirmation_with_no_account_named_removes_nothing() {
+    let mut app = app_with_two();
+    app.input_mode = InputMode::AccountConfirm;
+    assert!(app.account_draft.name.is_empty());
+    assert_eq!(press(&mut app, KeyCode::Char('y')), None);
+    assert_eq!(app.input_mode, InputMode::Accounts);
+
+    app.account_draft.name = "prod".to_string();
+    app.input_mode = InputMode::AccountConfirm;
+    assert_eq!(
+        press(&mut app, KeyCode::Char('y')),
+        Some(Op::AccountRemove("prod".to_string()))
+    );
+}
+
+#[test]
+fn only_a_list_failure_in_the_error_slot_is_cleared_by_typing_a_name() {
+    let mut app = at_the_instance_picker();
+    // An error that is not the list's stays
+    app.set_error("Could not start db");
+    app.input = "bastion".to_string();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.status.as_deref(), Some("Could not start db"));
+
+    // A status that reads like the list's, but is not an error, stays
+    let mut app = at_the_instance_picker();
+    app.set_status("Could not list instances: timed out");
+    app.input = "bastion".to_string();
+    press(&mut app, KeyCode::Enter);
+    assert!(app.status.is_some());
+
+    // The list's own error goes
+    let mut app = at_the_instance_picker();
+    app.set_error("Could not list instances: timed out");
+    app.input = "bastion".to_string();
+    press(&mut app, KeyCode::Enter);
+    assert!(app.status.is_none());
+    assert!(!app.status_error);
+}

@@ -4512,3 +4512,792 @@ fn a_steady_sub_millisecond_latency_puts_a_chart_on_screen() {
         );
     }
 }
+
+// Boundaries of the layout arithmetic in `ui.rs`: each assertion sits on the
+// exact cell where a comparison or a sum changes the answer.
+
+fn painted(
+    width: u16,
+    height: u16,
+    paint: impl FnOnce(&mut ratatui::Frame),
+) -> ratatui::buffer::Buffer {
+    let backend = ratatui::backend::TestBackend::new(width, height);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(paint).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn buffer_row(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+    row_chars(buffer, y).into_iter().collect()
+}
+
+fn entries_named(count: usize) -> Vec<TunnelEntry> {
+    (0..count)
+        .map(|i| {
+            TunnelEntry::new(
+                access(&format!("tun{i}"), 15000 + i as u16),
+                TunnelStatus::Running,
+                TunnelKind::Managed,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_captions_appear_at_the_exact_width_they_fit_and_not_a_cell_before() {
+    let mark = ui::MARK_WIDTH as usize;
+    let field = 20;
+    // margin, mark, field, margin, the five-cell divider and the longer caption
+    let needed = 1 + mark + field + 1 + 5 + "Google Cloud Platform".chars().count();
+    assert!(ui::caption_spans(needed, mark, field).is_some());
+    assert!(ui::caption_spans(needed - 1, mark, field).is_none());
+}
+
+#[test]
+fn a_header_too_narrow_for_the_lockup_keeps_as_much_of_the_account_as_there_is_room_for() {
+    let line = |width: u16| line_text(&ui::header_lines(width, 24, "abcdefgh", "proj")[0]);
+    assert_eq!(line(9), "gtunnel", "two cells left: the name alone");
+    assert_eq!(line(10), "gtunnel  a");
+    assert_eq!(line(12), "gtunnel  abc");
+}
+
+#[test]
+fn the_details_column_needs_a_row_of_figures_under_it_and_something_to_show() {
+    assert_eq!(ui::column_heights(14, 10), Some((10, 4)));
+    assert_eq!(ui::column_heights(13, 10), None);
+    assert_eq!(ui::column_heights(10, 0), None, "nothing to hold");
+}
+
+#[test]
+fn a_one_line_header_leaves_the_update_notice_to_the_footer_rule() {
+    let mut app = App::new(&"a".repeat(30));
+    app.update = Some(sample_notice());
+    assert_eq!(ui::header_height(40, 24, &app.account, app.project()), 1);
+    let rows: Vec<String> = (0..24)
+        .map(|y| buffer_row(&screen(&app, 40, 24), y))
+        .collect();
+    assert!(rows[0].starts_with("gtunnel"), "{:?}", rows[0]);
+    assert!(!rows[0].contains("9.9.9"), "{:?}", rows[0]);
+    assert!(rows[22].contains("9.9.9"), "{:?}", rows[22]);
+}
+
+#[test]
+fn a_pane_keeps_its_right_border_when_the_title_is_longer_than_the_pane() {
+    let mut inner = ratatui::layout::Rect::default();
+    let buffer = painted(20, 5, |f| {
+        inner = ui::pane_noted(f, f.area(), "abcdefghijklmnopqrstuvwxyzabcd", "", None);
+    });
+    assert_eq!(
+        buffer[(19, 1)].symbol(),
+        "\u{2502}",
+        "{}",
+        buffer_row(&buffer, 1)
+    );
+    assert_eq!(inner, ratatui::layout::Rect::new(2, 2, 16, 2));
+}
+
+#[test]
+fn a_pane_with_no_width_left_inside_its_border_hands_back_the_padded_area() {
+    let mut inner = ratatui::layout::Rect::default();
+    painted(4, 5, |f| {
+        inner = ui::pane_noted(f, f.area(), "title", "", None);
+    });
+    // No row is taken for the heading when there is nowhere to draw it
+    assert_eq!(inner, ratatui::layout::Rect::new(2, 1, 0, 3));
+}
+
+#[test]
+fn a_pane_note_takes_its_own_width_and_two_cells_of_air_from_the_title() {
+    let buffer = painted(22, 4, |f| {
+        ui::pane_noted(f, f.area(), "alpha beta gamma", "wxyz", None);
+    });
+    let row = buffer_row(&buffer, 1);
+    assert!(row.contains("ALPHA BETA\u{2026}  wxyz"), "{row:?}");
+}
+
+#[test]
+fn a_summary_is_drawn_on_the_border_only_when_the_pane_is_wide_and_tall_enough() {
+    let mut app = App::new("dev");
+    app.entries = entries_named(2);
+    for (width, height) in [(4u16, 6u16), (10, 1)] {
+        let area = ratatui::layout::Rect::new(0, 0, width, height);
+        let with = painted(width, height, |f| {
+            ui::render_tunnels(f, &app, area, Some(&app.entries[0]));
+        });
+        let without = painted(width, height, |f| {
+            ui::render_tunnels(f, &app, area, None);
+        });
+        assert_eq!(with, without, "{width}x{height} has no room for a summary");
+    }
+}
+
+#[test]
+fn a_selection_past_the_last_row_scrolls_to_the_last_entry_and_no_further() {
+    let mut app = App::new("dev");
+    app.entries = entries_named(5);
+    app.selected = 10;
+    let area = ratatui::layout::Rect::new(0, 0, 60, 7);
+    painted(60, 7, |f| ui::render_tunnels(f, &app, area, None));
+    // Three rows are visible, so the last entry (4) shows from offset 2
+    assert_eq!(app.list_offset.get(), 2);
+}
+
+#[test]
+fn a_selection_above_the_window_pulls_the_window_up_to_it() {
+    let mut app = App::new("dev");
+    app.entries = entries_named(5);
+    app.selected = 0;
+    app.list_offset.set(3);
+    let area = ratatui::layout::Rect::new(0, 0, 60, 6);
+    painted(60, 6, |f| ui::render_tunnels(f, &app, area, None));
+    assert_eq!(app.list_offset.get(), 0);
+}
+
+#[test]
+fn a_list_with_no_rows_to_show_does_not_scroll_past_the_selection() {
+    let mut app = App::new("dev");
+    app.entries = entries_named(5);
+    app.selected = 2;
+    // Border, header row, and nothing left for entries
+    let area = ratatui::layout::Rect::new(0, 0, 60, 3);
+    painted(60, 3, |f| ui::render_tunnels(f, &app, area, None));
+    assert_eq!(app.list_offset.get(), 0);
+}
+
+// The frame a dialog drew: its top-left corner and its size, read off the
+// plain `┌ ┐ └` corners (the panes behind it use the rounded ones)
+fn frame_of(buffer: &ratatui::buffer::Buffer) -> ratatui::layout::Rect {
+    let (mut x0, mut y0) = (None, None);
+    'find: for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            if buffer[(x, y)].symbol() == "\u{250c}" {
+                (x0, y0) = (Some(x), Some(y));
+                break 'find;
+            }
+        }
+    }
+    let (x0, y0) = (x0.expect("a dialog frame"), y0.unwrap());
+    let x1 = (x0..buffer.area.width)
+        .find(|x| buffer[(*x, y0)].symbol() == "\u{2510}")
+        .expect("the frame's top right corner");
+    let y1 = (y0..buffer.area.height)
+        .find(|y| buffer[(x0, *y)].symbol() == "\u{2514}")
+        .expect("the frame's bottom left corner");
+    ratatui::layout::Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+}
+
+fn all_rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
+    (0..buffer.area.height)
+        .map(|y| buffer_row(buffer, y))
+        .collect()
+}
+
+#[test]
+fn the_help_groups_are_told_apart_by_one_blank_row_and_none_leads_the_page() {
+    let rows = ui::help_stack(&[ui::Group::Tunnel, ui::Group::List]);
+    let blanks: Vec<usize> = (0..rows.len())
+        .filter(|i| line_text(&rows[*i]).is_empty())
+        .collect();
+    assert_eq!(blanks.len(), 1, "one gap between two groups");
+    assert!(
+        blanks[0] > 1,
+        "the first group's heading and rows come first"
+    );
+    assert!(!line_text(&rows[0]).is_empty());
+}
+
+#[test]
+fn a_path_is_shown_whole_when_it_fits_and_cut_from_the_front_when_it_does_not() {
+    let path = std::path::Path::new("/etc/gtunnel/config.toml");
+    assert_eq!(ui::shorten_path(path, 100), "/etc/gtunnel/config.toml");
+    assert_eq!(ui::shorten_path(path, 24), "/etc/gtunnel/config.toml");
+    assert_eq!(ui::shorten_path(path, 23), ".../gtunnel/config.toml");
+}
+
+#[test]
+fn a_path_under_the_home_directory_is_written_from_the_tilde() {
+    let Some(home) = dirs::home_dir() else { return };
+    let path = home.join("gtunnel-fixture").join("config.toml");
+    assert_eq!(
+        ui::shorten_path(&path, 100),
+        "~/gtunnel-fixture/config.toml"
+    );
+}
+
+#[test]
+fn the_session_paths_name_the_config_the_tunnels_and_the_logs() {
+    let dir = crate::config::testing::TempConfigDir::new();
+    let rows: Vec<String> = ui::help_paths(80).iter().map(line_text).collect();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0], "SESSION PATHS");
+    assert!(rows[1].starts_with("Config "), "{rows:?}");
+    assert!(rows[2].starts_with("Tunnels "), "{rows:?}");
+    assert!(rows[3].starts_with("Logs "), "{rows:?}");
+    let root = dir.path().display().to_string();
+    for row in &rows[1..] {
+        assert!(row.contains(&root), "{row:?} is not under {root}");
+    }
+}
+
+#[test]
+fn the_help_footer_takes_a_second_row_one_cell_before_it_stops_fitting() {
+    let count = format!(
+        "{} keys bound - the footer shows at most {}",
+        ui::keys_bound(),
+        ui::footer_most()
+    );
+    let one_row = count.chars().count() + 2 + "Esc back  q back".chars().count();
+    assert_eq!(ui::help_footer(one_row).len(), 1);
+    assert_eq!(ui::help_footer(one_row - 1).len(), 2);
+}
+
+#[test]
+fn a_help_page_with_no_row_for_a_body_draws_no_counter() {
+    // Two rows: the blank one above the footer, and the footer itself
+    let page = ui::help_page(100, 2, 0);
+    assert_eq!(
+        page.lines.len(),
+        2,
+        "{:?}",
+        page.lines.iter().map(line_text).collect::<Vec<_>>()
+    );
+    assert_eq!(page.view, 0);
+}
+
+#[test]
+fn the_cadence_lines_need_two_spare_rows_and_a_page_that_does_not_scroll() {
+    let tall = ui::help_page(100, 1000, 0);
+    let cadence = ui::help_cadence().len();
+    assert!(cadence > 0);
+    let bare = tall.lines.len() - cadence;
+    assert_eq!(ui::help_page(100, bare + 1, 0).lines.len(), bare);
+    assert_eq!(ui::help_page(100, bare + 2, 0).lines.len(), bare + cadence);
+    // A page that scrolls is full already, so the cadence never joins it
+    let cut = ui::help_page(100, 12, 0);
+    assert!(cut.max_scroll > 0);
+    assert_eq!(cut.lines.len(), 12);
+}
+
+#[test]
+fn the_scroll_hint_is_dropped_when_it_would_not_fit_the_row() {
+    let text = |width| line_text(&ui::help_counter(0, 3, 10, width));
+    assert_eq!(text(26), "1-3 of 10 rows  j/k scroll");
+    assert_eq!(text(25), "1-3 of 10 rows");
+}
+
+#[test]
+fn the_keys_modal_is_centred_and_sized_to_its_page() {
+    let mut app = App::new("dev");
+    app.handle_key(key(KeyCode::Char('?')));
+    let buffer = screen(&app, 120, 60);
+    let frame = frame_of(&buffer);
+    let page = ui::help_page(ui::help_inner_width(120), 56, 0);
+    assert_eq!(frame.width, ui::help_modal_width(120));
+    assert_eq!(frame.height as usize, page.lines.len() + 2);
+    assert_eq!(frame.x, (120 - frame.width) / 2);
+    assert_eq!(frame.y, (60 - frame.height) / 2);
+}
+
+#[test]
+fn a_dialog_is_centred_on_the_screen_it_is_given() {
+    let screen = ratatui::layout::Rect::new(3, 2, 100, 30);
+    assert_eq!(
+        ui::dialog_rect(screen, 50, 10),
+        ratatui::layout::Rect::new(28, 12, 50, 10)
+    );
+    // Wider than the terminal less its margin: held back from the edge
+    let narrow = ui::dialog_rect(ratatui::layout::Rect::new(0, 0, 40, 20), 200, 4);
+    assert_eq!((narrow.x, narrow.width), (2, 36));
+}
+
+#[test]
+fn a_dialog_asks_for_its_widest_line_its_title_and_a_floor_plus_the_border() {
+    assert_eq!(ui::dialog_width(10, "t"), 42);
+    assert_eq!(ui::dialog_width(100, "t"), 74);
+    let long_title = "a".repeat(50);
+    assert_eq!(ui::dialog_width(0, &long_title), 56);
+}
+
+#[test]
+fn a_dialog_frame_is_as_tall_as_its_lines_and_its_border() {
+    let buffer = painted(80, 24, |f| {
+        ui::render_dialog(f, "T", 42, |_, _| {
+            vec![
+                ratatui::text::Line::raw("a"),
+                ratatui::text::Line::raw("b"),
+                ratatui::text::Line::raw("c"),
+            ]
+        })
+    });
+    assert_eq!(frame_of(&buffer), ratatui::layout::Rect::new(19, 9, 42, 5));
+}
+
+#[test]
+fn sections_are_stacked_with_blank_rows_between_them_only_when_that_fits() {
+    let section = |s: &str| vec![ratatui::text::Line::raw(s.to_string())];
+    let sections = [section("a"), section("b"), section("c")];
+    let text = |rows: Option<Vec<ratatui::text::Line<'static>>>| -> Option<Vec<String>> {
+        rows.map(|r| r.iter().map(line_text).collect())
+    };
+    assert_eq!(
+        text(ui::stacked(&sections, 5)),
+        Some(vec![
+            "a".into(),
+            "".into(),
+            "b".into(),
+            "".into(),
+            "c".into()
+        ])
+    );
+    assert_eq!(
+        text(ui::stacked(&sections, 4)),
+        Some(vec!["a".into(), "b".into(), "c".into()])
+    );
+    assert_eq!(text(ui::stacked(&sections, 3)).map(|r| r.len()), Some(3));
+    assert_eq!(text(ui::stacked(&sections, 2)), None);
+}
+
+#[test]
+fn a_chooser_is_as_wide_as_its_longest_option_and_its_lead() {
+    let buffer = painted(100, 24, |f| {
+        ui::render_chooser(f, "T", &[("1", "0123456789")]);
+    });
+    assert_eq!(frame_of(&buffer).width, 42);
+}
+
+#[test]
+fn the_accounts_hint_is_one_row_at_exactly_the_width_it_needs() {
+    assert_eq!(ui::account_keys_cells(), 59);
+    assert_eq!(ui::account_key_rows(59).len(), 1);
+    assert_eq!(ui::account_key_rows(58).len(), 2);
+}
+
+fn accounts_app(names: &[String]) -> App {
+    let mut app = App::new(&names[0]);
+    app.accounts = names.to_vec();
+    app.handle_key(key(KeyCode::Char(':')));
+    app
+}
+
+#[test]
+fn the_accounts_page_is_as_wide_as_its_longest_row() {
+    let app = accounts_app(&["a".repeat(58), "dev".to_string()]);
+    // "* " and the name make a row of 60 cells; the frame adds two and a border
+    let buffer = screen(&app, 100, 24);
+    assert_eq!(frame_of(&buffer).width, 64);
+}
+
+#[test]
+fn the_accounts_page_keeps_its_keys_when_there_are_more_accounts_than_rows() {
+    let names: Vec<String> = (0..10).map(|i| format!("acct{i}")).collect();
+    let app = accounts_app(&names);
+    let rows = all_rows(&screen(&app, 80, 12)).join("\n");
+    assert!(rows.contains("Esc back"), "{rows}");
+}
+
+#[test]
+fn the_accounts_page_scrolls_to_keep_the_selected_account_in_view() {
+    let names: Vec<String> = (0..10).map(|i| format!("acct{i}")).collect();
+    let mut app = accounts_app(&names);
+    app.account_selected = 9;
+    let rows = all_rows(&screen(&app, 80, 12)).join("\n");
+    assert!(rows.contains("acct9"), "{rows}");
+    assert!(!rows.contains("acct0"), "{rows}");
+}
+
+#[test]
+fn only_the_selected_account_is_drawn_bold() {
+    let names = vec!["alpha".to_string(), "bravo".to_string()];
+    let mut app = accounts_app(&names);
+    app.account_selected = 1;
+    let buffer = screen(&app, 80, 24);
+    let bold_at = |name: &str| {
+        let frame = frame_of(&buffer);
+        let (x, y) = (frame.y..frame.y + frame.height)
+            .flat_map(|y| (frame.x..frame.x + frame.width).map(move |x| (x, y)))
+            .find(|(x, y)| {
+                row_chars(&buffer, *y)[*x as usize..]
+                    .iter()
+                    .collect::<String>()
+                    .starts_with(name)
+            })
+            .expect(name);
+        buffer[(x, y)]
+            .modifier
+            .contains(ratatui::style::Modifier::BOLD)
+    };
+    assert!(bold_at("bravo"));
+    assert!(!bold_at("alpha"));
+}
+
+#[test]
+fn each_prompt_is_titled_for_what_it_edits() {
+    let titled = |mode: InputMode| {
+        let app = App::new("dev");
+        let buffer = painted(100, 30, |f| ui::render_prompt(f, &app, mode));
+        buffer_row(&buffer, frame_of(&buffer).y)
+    };
+    assert!(titled(InputMode::EditTarget).contains(" Edit "));
+    assert!(titled(InputMode::RenameTo).contains(" Rename "));
+    assert!(titled(InputMode::MoveRename).contains(" Move "));
+    assert!(titled(InputMode::AccountProject).contains(" Edit account "));
+    assert!(titled(InputMode::AccountZone).contains(" Edit account "));
+}
+
+#[test]
+fn a_prompt_is_as_wide_as_what_was_typed_into_it_and_the_hint() {
+    let width = |input: &str| {
+        let mut app = App::new("dev");
+        app.input = input.to_string();
+        let buffer = painted(120, 30, |f| ui::render_prompt(f, &app, InputMode::RenameTo));
+        frame_of(&buffer).width
+    };
+    assert_eq!(width(""), 42);
+    assert_eq!(width(&"x".repeat(50)), 55);
+}
+
+#[test]
+fn a_picker_lays_out_one_name_column_and_the_others_at_their_own_width() {
+    let row = |cells: &[&str]| cells.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    // A column with nothing in it takes no room, so the name is not cut for it
+    let (laid, cut) = ui::picker_columns(&[row(&[&"a".repeat(20), ""])], 22);
+    assert_eq!(laid, vec!["a".repeat(20)]);
+    assert!(!cut);
+    // Nor does it add a gap between the columns either side of it
+    let (laid, _) = ui::picker_columns(&[row(&["x", "", "z"])], 40);
+    assert_eq!(laid, vec!["x z".to_string()]);
+    // A row that exactly fills the frame is not a cut one
+    let (laid, cut) = ui::picker_columns(&[row(&[&"a".repeat(10), "bbb"])], 16);
+    assert_eq!(laid, vec![format!("{} bbb", "a".repeat(10))]);
+    assert!(!cut);
+    // Other columns wider than the frame are cut, and the cut is reported
+    let (laid, cut) = ui::picker_columns(&[row(&["ab", &"c".repeat(20)])], 12);
+    assert!(cut);
+    assert_eq!(laid[0].chars().count(), 10);
+}
+
+#[test]
+fn a_pickers_natural_width_is_its_widest_row_and_its_indent() {
+    let row = |cells: &[&str]| cells.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    assert_eq!(ui::picker_natural_width(&[row(&["alpha", "1234"])]), 12);
+    assert_eq!(ui::picker_natural_width(&[]), 0);
+}
+
+fn picker<'a>(prompt: &'a str, rows: Vec<Vec<String>>, selected: usize) -> ui::Picker<'a> {
+    ui::Picker {
+        title: "T",
+        prompt,
+        description: "",
+        filter: "",
+        rows,
+        selected,
+        error: None,
+        loading: None,
+    }
+}
+
+fn one_column(names: &[&str]) -> Vec<Vec<String>> {
+    names.iter().map(|n| vec![n.to_string()]).collect()
+}
+
+#[test]
+fn a_picker_is_as_wide_as_its_prompt_and_its_counter() {
+    // Wider than the dialog's minimum, so the prompt and counter set the width
+    let prompt = "p".repeat(50);
+    let buffer = painted(100, 30, |f| {
+        ui::render_picker(f, picker(&prompt, one_column(&["a", "b", "c"]), 0))
+    });
+    assert_eq!(frame_of(&buffer).width, 57);
+}
+
+#[test]
+fn an_empty_picker_says_nothing_matches_under_its_filter_and_a_blank_row() {
+    let buffer = painted(100, 30, |f| ui::render_picker(f, picker("", Vec::new(), 0)));
+    let frame = frame_of(&buffer);
+    // The prompt's row (empty here), the filter, a blank row, the message
+    assert_eq!(frame.height, 6);
+    let rows = all_rows(&buffer);
+    let at = frame.y as usize;
+    assert!(rows[at + 2].contains('_'), "{:?}", rows[at + 2]);
+    assert!(rows[at + 3]
+        .trim_matches(|c| c == ' ' || c == '\u{2502}')
+        .is_empty());
+    assert!(
+        rows[at + 4].contains("nothing matches"),
+        "{:?}",
+        rows[at + 4]
+    );
+}
+
+#[test]
+fn a_stale_selection_scrolls_a_long_picker_like_the_last_pick() {
+    let names: Vec<String> = (0..20).map(|n| format!("row{n:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let rows_for = |selected: usize| {
+        let buffer = painted(100, 12, |f| {
+            ui::render_picker(f, picker("Pick:", one_column(&names), selected))
+        });
+        all_rows(&buffer)
+            .into_iter()
+            .filter(|r| r.contains("row"))
+            .collect::<Vec<_>>()
+    };
+    let last = rows_for(19);
+    assert!(last.len() > 2, "{last:?}");
+    assert_eq!(rows_for(500), last);
+}
+
+#[test]
+fn a_selection_past_the_last_pick_still_shows_the_last_two_rows() {
+    let buffer = painted(100, 10, |f| {
+        ui::render_picker(
+            f,
+            picker("Pick:", one_column(&["row0", "row1", "row2"]), 10),
+        )
+    });
+    let text = all_rows(&buffer).join("\n");
+    assert!(text.contains("row1") && text.contains("row2"), "{text}");
+}
+
+#[test]
+fn a_picker_spends_its_rows_on_the_list_then_the_description_then_the_error() {
+    let words = |ch: char, n: usize| ch.to_string().repeat(n);
+    let description = ["d1".repeat(15), "d2".repeat(15)].join(" ");
+    let error = [words('x', 40), words('y', 40), words('z', 40)].join(" ");
+    let draw = |height: u16| {
+        let mut p = picker("Pick:", one_column(&["row0", "row1", "row2"]), 0);
+        p.description = &description;
+        p.error = Some(&error);
+        let buffer = painted(100, height, |f| ui::render_picker(f, p));
+        all_rows(&buffer).join("\n")
+    };
+    // Eight rows inside the frame: prompt, two of description, the filter,
+    // three of error and one row of the list. Nothing is left for a blank one.
+    let text = draw(12);
+    for needle in [
+        "d1".repeat(15),
+        "d2".repeat(15),
+        words('x', 40),
+        words('y', 40),
+        words('z', 40),
+        "row0".to_string(),
+    ] {
+        assert!(text.contains(&needle), "{needle}:\n{text}");
+    }
+    assert!(!text.contains("row1"), "{text}");
+    // One row fewer and the description goes, not the list
+    let text = draw(11);
+    assert!(!text.contains(&"d1".repeat(15)), "{text}");
+    assert!(
+        text.contains(&words('z', 40)) && text.contains("row0"),
+        "{text}"
+    );
+}
+
+fn config_view(text: Option<&str>, file: ConfigFile) -> ConfigView {
+    ConfigView {
+        file,
+        text: text.map(str::to_string),
+        path: "/fixture/config.toml".to_string(),
+        ..ConfigView::default()
+    }
+}
+
+fn numbered(lines: usize) -> String {
+    (1..=lines).map(|n| format!("line {n}\n")).collect()
+}
+
+fn page_text(page: &ui::ConfigPage) -> Vec<String> {
+    page.lines.iter().map(line_text).collect()
+}
+
+fn spans_text(spans: &[ratatui::text::Span<'_>]) -> String {
+    spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+#[test]
+fn the_config_keys_shed_tab_then_edit_and_never_the_way_out() {
+    let keys = |width, failed| spans_text(&ui::config_keys(width, failed));
+    assert_eq!(keys(27, false), "e edit  Tab files  Esc back");
+    assert_eq!(keys(26, false), "e edit  Esc back");
+    assert_eq!(keys(16, false), "e edit  Esc back");
+    assert_eq!(keys(15, false), "Esc back");
+    assert_eq!(keys(0, false), "Esc back");
+    // A refused edit has no way to another file
+    assert_eq!(keys(80, true), "e edit again  Esc discard");
+}
+
+#[test]
+fn the_config_footer_is_one_row_only_where_the_count_and_the_keys_fit_side_by_side() {
+    let view = config_view(Some(&numbered(5)), ConfigFile::Config);
+    // "5-5 of 5 lines  j/k scroll", two cells of air, and the 27 cells of keys
+    let one = page_text(&ui::config_page(55, 40, &view));
+    let last = one.last().unwrap();
+    assert!(
+        last.contains("5 lines") && last.contains("Esc back"),
+        "{last:?}"
+    );
+    let two = page_text(&ui::config_page(54, 40, &view));
+    assert!(two[two.len() - 1].starts_with("e edit"), "{two:?}");
+    assert!(two[two.len() - 2].contains("5 lines"), "{two:?}");
+}
+
+#[test]
+fn a_one_row_footer_pads_the_keys_flush_right() {
+    let view = config_view(Some(&numbered(5)), ConfigFile::Config);
+    let rows = page_text(&ui::config_page(80, 40, &view));
+    let last = rows.last().unwrap();
+    assert_eq!(last.chars().count(), 80, "{last:?}");
+    assert!(last.ends_with("Esc back"));
+}
+
+#[test]
+fn a_single_row_for_the_page_goes_to_the_keys_and_the_message_waits() {
+    let mut view = config_view(Some(&numbered(5)), ConfigFile::Config);
+    view.error = Some("boom".to_string());
+    let page = ui::config_page(30, 1, &view);
+    assert_eq!(
+        page_text(&page),
+        vec!["e edit again  Esc discard".to_string()]
+    );
+    let page = ui::config_page(30, 0, &view);
+    assert!(page.lines.is_empty());
+}
+
+#[test]
+fn the_scroll_hint_rides_the_count_only_while_the_file_scrolls_and_the_row_has_room() {
+    let long = config_view(Some(&numbered(10)), ConfigFile::Config);
+    // 58 cells hold "10-10 of 10 lines  j/k scroll", two of air and the keys
+    let wide = page_text(&ui::config_page(58, 5, &long));
+    let last = wide.last().unwrap();
+    assert!(last.starts_with("1-4 of 10 lines  j/k scroll"), "{wide:?}");
+    assert!(last.ends_with("Esc back"), "{last:?}");
+    // One cell less and the footer takes two rows, the count without the hint
+    let narrow = page_text(&ui::config_page(57, 6, &long));
+    assert_eq!(narrow[narrow.len() - 2], "1-4 of 10 lines", "{narrow:?}");
+    // A file that fits has nothing to scroll, so nothing to hint at
+    let short = config_view(Some(&numbered(3)), ConfigFile::Config);
+    let rows = page_text(&ui::config_page(80, 10, &short));
+    assert!(!rows.last().unwrap().contains("j/k"), "{rows:?}");
+    assert!(rows.last().unwrap().starts_with("3 lines"));
+}
+
+#[test]
+fn a_missing_files_longer_count_is_the_one_cell_that_does_not_fit_beside_the_keys() {
+    let missing = config_view(None, ConfigFile::Tunnels);
+    // One row of the two the message wraps to, and the footer
+    let at = |width| page_text(&ui::config_page(width, 2, &missing));
+    assert_eq!(
+        at(55).last().unwrap().chars().take(15).collect::<String>(),
+        "not created yet"
+    );
+    assert!(!at(55).last().unwrap().contains("j/k"), "{:?}", at(55));
+    assert!(
+        at(56).last().unwrap().contains("j/k scroll"),
+        "{:?}",
+        at(56)
+    );
+}
+
+#[test]
+fn a_long_refusal_is_cut_to_the_rows_the_page_can_spare_and_says_so() {
+    let mut view = config_view(Some(&numbered(20)), ConfigFile::Config);
+    let words: Vec<String> = (0..12).map(|n| format!("reason{n:02}word")).collect();
+    view.error = Some(words.join(" "));
+    // Thirty cells: the footer takes two rows, so six are left and three go to
+    // the message
+    let page = ui::config_page(30, 8, &view);
+    let bad: Vec<String> = page
+        .lines
+        .iter()
+        .filter(|l| l.style.fg == Some(theme::BAD))
+        .map(line_text)
+        .collect();
+    assert_eq!(bad.len(), 3, "{:?}", page_text(&page));
+    assert!(bad[2].ends_with('\u{2026}'), "{bad:?}");
+    assert!(!bad[0].contains('\u{2026}') && !bad[1].contains('\u{2026}'));
+}
+
+#[test]
+fn a_refusal_that_fills_its_rows_exactly_is_not_marked_as_cut() {
+    let mut view = config_view(Some(&numbered(20)), ConfigFile::Config);
+    view.error = Some("short".to_string());
+    // "not saved: short" is one row; with eight rows to give it stays one
+    let page = ui::config_page(40, 8, &view);
+    let bad: Vec<String> = page
+        .lines
+        .iter()
+        .filter(|l| l.style.fg == Some(theme::BAD))
+        .map(line_text)
+        .collect();
+    assert_eq!(bad, vec!["not saved: short".to_string()]);
+    // Two rows of message in a cap of two: whole, with no mark
+    view.error = Some("a".repeat(22));
+    let page = ui::config_page(30, 6, &view);
+    let bad: Vec<String> = page
+        .lines
+        .iter()
+        .filter(|l| l.style.fg == Some(theme::BAD))
+        .map(line_text)
+        .collect();
+    assert_eq!(bad.len(), 2, "{:?}", page_text(&page));
+    assert!(!bad[1].contains('\u{2026}'), "{bad:?}");
+}
+
+#[test]
+fn the_restart_note_needs_room_for_itself_and_three_rows_of_the_file() {
+    let view = config_view(Some(&numbered(20)), ConfigFile::Config);
+    let note_rows = ui::wrap_words(ui::CONFIG_NOTE, 40).len();
+    // The footer takes two rows at this width
+    let has_note = |height: usize| {
+        page_text(&ui::config_page(40, height, &view))
+            .iter()
+            .any(|r| r.contains("A saved edit"))
+    };
+    assert!(has_note(2 + note_rows + 3));
+    assert!(!has_note(2 + note_rows + 2));
+}
+
+#[test]
+fn a_blank_row_closes_the_file_only_when_something_follows_it_and_the_file_keeps_three_rows() {
+    let note_rows = ui::wrap_words(ui::CONFIG_NOTE, 40).len();
+    // A file that fits, with the note dropped for want of room: no spacer
+    let five = config_view(Some(&numbered(5)), ConfigFile::Config);
+    let rows = page_text(&ui::config_page(40, 7, &five));
+    assert_eq!(rows.len(), 7);
+    assert!(rows[..5].iter().all(|r| r.starts_with("line ")), "{rows:?}");
+    // A refusal under a long file: the spacer appears above three rows of file
+    // only when there is a fourth to spare
+    let mut long = config_view(Some(&numbered(20)), ConfigFile::Config);
+    long.error = Some("boom".to_string());
+    assert_eq!(ui::config_page(40, 6, &long).view, 3);
+    assert!(!page_text(&ui::config_page(40, 6, &long))
+        .iter()
+        .any(String::is_empty));
+    assert_eq!(ui::config_page(40, 7, &long).view, 3);
+    assert!(page_text(&ui::config_page(40, 7, &long))
+        .iter()
+        .any(String::is_empty));
+    let _ = note_rows;
+}
+
+#[test]
+fn a_config_path_is_cut_from_the_front_to_the_width_it_is_given() {
+    assert_eq!(ui::tail_fit("abcdefgh", 4), "\u{2026}fgh");
+    assert_eq!(ui::tail_fit("abcdefgh", 8), "abcdefgh");
+    assert_eq!(ui::tail_fit("abcdefgh", 0), "");
+}
+
+#[test]
+fn the_config_modal_is_centred_and_sized_to_its_page() {
+    let mut app = App::new("dev");
+    app.config_view = config_view(Some(&numbered(8)), ConfigFile::Config);
+    app.input_mode = InputMode::Config;
+    let buffer = screen(&app, 120, 60);
+    let frame = frame_of(&buffer);
+    let page = ui::config_page(ui::help_inner_width(120), 56, &app.config_view);
+    assert_eq!(frame.width, ui::help_modal_width(120));
+    assert_eq!(frame.height as usize, page.lines.len() + 2);
+    assert_eq!(frame.x, (120 - frame.width) / 2);
+    assert_eq!(frame.y, (60 - frame.height) / 2);
+}

@@ -1430,4 +1430,210 @@ zone = "europe-west1-b"
         assert!(r.message.starts_with("demo updated"), "{}", r.message);
         assert!(r.from_account);
     }
+
+    // The dialogs reach `gcloud` and the relay only after the core has checked
+    // what it can check on its own, so each refusal below comes before any call
+    #[test]
+    fn a_rename_of_a_tunnel_that_is_not_there_is_refused() {
+        let _dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let r = exec(Op::Rename(RenameTunnel {
+            account: "demo".into(),
+            name: "nope".into(),
+            new_name: "db2".into(),
+        }));
+        assert!(!r.ok, "{}", r.message);
+        assert!(r.message.contains("nope"), "{}", r.message);
+    }
+
+    #[test]
+    fn a_move_onto_the_same_account_is_refused_with_the_way_to_rename() {
+        let _dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let r = exec(Op::Move(MoveTunnel {
+            name: "db".into(),
+            from: "demo".into(),
+            to: "demo".into(),
+            rename_to: None,
+        }));
+        assert!(!r.ok, "{}", r.message);
+        assert!(r.message.contains("gtunnel rename"), "{}", r.message);
+    }
+
+    #[test]
+    fn an_account_added_without_a_configuration_is_refused() {
+        let _dir = scratch(SCRATCH_CONFIG, None);
+        let r = exec(Op::AccountAdd(NewAccount {
+            configuration: String::new(),
+            name: "prod".into(),
+        }));
+        assert!(!r.ok, "{}", r.message);
+        assert!(r.message.contains("cannot be empty"), "{}", r.message);
+        assert!(r.from_account);
+    }
+
+    #[test]
+    fn a_status_line_is_one_line_with_a_full_stop_between_facts() {
+        assert_eq!(status_line("moved db to prod"), "moved db to prod");
+        assert_eq!(
+            status_line("moved db to prod\nWarning: old job stays\nWarning: dns"),
+            "moved db to prod. Warning: old job stays. Warning: dns"
+        );
+        assert_eq!(status_line(""), "");
+    }
+
+    #[test]
+    fn a_running_tunnel_is_reported_with_its_name_and_url() {
+        let started = Started {
+            name: "db".into(),
+            url: "localhost:15432".into(),
+        };
+        assert_eq!(running_line(&started), "db running on localhost:15432");
+    }
+
+    fn entry(name: &str, port: u16, status: TunnelStatus) -> TunnelEntry {
+        TunnelEntry::new(access(name, port), status, TunnelKind::Managed)
+    }
+
+    #[test]
+    fn only_a_running_row_with_a_known_port_is_measured() {
+        let entries = [
+            entry("up", 15000, TunnelStatus::Running),
+            entry("down", 15001, TunnelStatus::Stopped),
+            entry("failed", 15002, TunnelStatus::Error),
+            entry("stdin", 0, TunnelStatus::Running),
+        ];
+        let targets = metric_targets(&entries, None, std::time::Instant::now());
+        let names: Vec<_> = targets.iter().map(|t| t.tunnel.name.as_str()).collect();
+        assert_eq!(names, ["up"]);
+        assert_eq!(targets[0].pid, None);
+    }
+
+    #[test]
+    fn only_the_selected_row_is_probed_before_its_check_is_stale() {
+        let now = std::time::Instant::now();
+        let mut entries = [
+            entry("a", 15000, TunnelStatus::Running),
+            entry("b", 15001, TunnelStatus::Running),
+        ];
+        for e in entries.iter_mut() {
+            e.health_at = Some(now);
+        }
+        let probes = |selected| {
+            metric_targets(&entries, selected, now)
+                .iter()
+                .map(|t| t.probe)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(probes(Some("a")), [true, false]);
+        assert_eq!(probes(Some("b")), [false, true]);
+        assert_eq!(probes(None), [false, false]);
+    }
+
+    #[test]
+    fn an_unmanaged_row_is_measured_through_the_pid_discovery_gave_it() {
+        let mut stranger = entry("redis", 15379, TunnelStatus::Running);
+        stranger.kind = TunnelKind::External;
+        stranger.external = Some(ExternalTunnel {
+            pid: 4242,
+            target: "cache-1".into(),
+            remote_port: 6379,
+            local_port: Some(15379),
+            zone: None,
+        });
+        let targets = metric_targets(&[stranger], None, std::time::Instant::now());
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].pid, Some(4242));
+    }
+
+    fn run_record(name: &str, account: &str, pid: u32) -> crate::ephemeral::EphemeralRecord {
+        crate::ephemeral::EphemeralRecord {
+            name: name.to_string(),
+            account_name: account.to_string(),
+            pid,
+            spec: access(name, 15900).spec,
+            started_at: 1_700_000_000,
+            ttl_secs: Some(600),
+            pid_start: None,
+            owner_pid: None,
+            owner_start: None,
+        }
+    }
+
+    fn load(account: &str) -> Vec<TunnelEntry> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(load_entries(account))
+            .expect("the list loads")
+            .0
+    }
+
+    #[test]
+    fn the_list_holds_the_runs_of_the_account_on_screen_and_no_others() {
+        let _dir = scratch(SCRATCH_CONFIG, None);
+        run_record("gt-mine", "demo", std::process::id())
+            .save()
+            .unwrap();
+        run_record("gt-dead", "demo", i32::MAX as u32)
+            .save()
+            .unwrap();
+        run_record("gt-theirs", "prod", std::process::id())
+            .save()
+            .unwrap();
+
+        let runs: Vec<_> = load("demo")
+            .into_iter()
+            .filter(|e| e.kind == TunnelKind::Ephemeral)
+            .map(|e| (e.name().to_string(), e.status, e.expires_at))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (
+                    "gt-dead".to_string(),
+                    TunnelStatus::Error,
+                    Some(1_700_000_600)
+                ),
+                (
+                    "gt-mine".to_string(),
+                    TunnelStatus::Running,
+                    Some(1_700_000_600)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_port_nothing_listens_on_reads_unhealthy_and_an_unknown_port_reads_unknown() {
+        let _dir = scratch(SCRATCH_CONFIG, None);
+        // A port that was bound a moment ago and is free now: the connect is refused
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let shut = rt.block_on(probe_health(&access("db", port)));
+        assert_eq!(shut, HealthStatus::Unhealthy);
+        let unknown = rt.block_on(probe_health(&access("db", 0)));
+        assert_eq!(unknown, HealthStatus::Unknown);
+    }
+
+    #[test]
+    fn no_metrics_come_back_when_gtunnel_is_not_initialised() {
+        let _dir = crate::config::testing::TempConfigDir::new();
+        let target = MetricTarget {
+            tunnel: access("db", 15000),
+            pid: None,
+            probe: false,
+        };
+        let got = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(collect(&target, false, None));
+        assert!(got.is_none());
+    }
 }

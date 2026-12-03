@@ -918,6 +918,23 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_and_an_added_tunnel_are_a_rename_only_on_the_same_account_and_spec() {
+        // Same spec, other account: two tunnels, not one renamed
+        let moved = summarise(
+            &state(vec![tunnel("db", "dev", 15432)]),
+            &state(vec![tunnel("postgres", "prod", 15432)]),
+        );
+        assert!(moved.renamed.is_empty(), "{moved:?}");
+        // Same account, other port: a different tunnel
+        let repointed = summarise(
+            &state(vec![tunnel("db", "dev", 15432)]),
+            &state(vec![tunnel("postgres", "dev", 15433)]),
+        );
+        assert!(repointed.renamed.is_empty(), "{repointed:?}");
+        assert_eq!((repointed.added, repointed.removed), (1, 1));
+    }
+
+    #[test]
     fn a_plain_removal_also_warns_and_an_untouched_list_does_not() {
         let old = state(vec![
             tunnel("db", "dev", 15432),
@@ -1136,6 +1153,39 @@ mod tests {
     }
 
     #[test]
+    fn a_plus_sign_is_not_a_process_id() {
+        assert_eq!(copy_pid("tunnels.edit-41.toml"), Some(41));
+        assert_eq!(copy_pid("config.edit-7.toml"), Some(7));
+        assert_eq!(copy_pid("tunnels.edit-+41.toml"), None);
+        assert_eq!(copy_pid("tunnels.edit-.toml"), None);
+    }
+
+    #[test]
+    fn a_missing_file_is_no_snapshot_and_a_failed_read_is_an_error() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let file = dir.path().join("tunnels.toml");
+        assert_eq!(read_if_present(&file).unwrap(), None);
+        std::fs::write(&file, "x\n").unwrap();
+        assert_eq!(read_if_present(&file).unwrap(), Some(b"x\n".to_vec()));
+        // A directory exists and cannot be read as a file: not "missing"
+        let err = read_if_present(dir.path()).unwrap_err();
+        assert!(err.to_string().starts_with("Failed to read"), "{err}");
+    }
+
+    #[test]
+    fn discarding_a_copy_that_is_gone_is_fine_and_a_real_failure_is_not() {
+        let dir = crate::config::testing::TempConfigDir::new();
+        let copy = dir.path().join("tunnels.edit-1.toml");
+        discard(&copy).expect("already gone");
+        std::fs::write(&copy, "x\n").unwrap();
+        discard(&copy).unwrap();
+        assert!(!copy.exists());
+        // `remove_file` on a directory fails with something other than NotFound
+        let err = discard(dir.path()).unwrap_err();
+        assert!(err.to_string().starts_with("Failed to remove"), "{err}");
+    }
+
+    #[test]
     fn files_that_only_look_like_copies_are_left_alone() {
         let dir = crate::config::testing::TempConfigDir::new();
         let names = [
@@ -1144,6 +1194,8 @@ mod tests {
             "tunnels.edit-41.toml.bak",
             "tunnels.41.new",
             "tunnels.edit-.toml",
+            // `u32::from_str` takes a leading plus, a copy name never has one
+            "tunnels.edit-+41.toml",
         ];
         for name in names {
             touch(dir.path(), name);
