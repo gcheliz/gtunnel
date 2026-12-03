@@ -2902,6 +2902,16 @@ mod tests {
     }
 
     #[test]
+    fn a_root_key_the_copy_skips_is_known_not_unknown() {
+        // `reservations` is not written back while it is empty, so the echoed
+        // copy lacks a key the file has and the structs do read. Only the root
+        // guard stands between that and a report of it as a stray key.
+        let found =
+            unknown_keys::<TunnelState>("tunnels = []\nreservations = []\n").expect("parses");
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
     fn a_table_left_out_on_purpose_is_not_reported_as_unknown() {
         // `[notifications]` at its defaults is not written back, so the copy
         // lacks it while the file has it
