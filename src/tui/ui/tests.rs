@@ -4664,6 +4664,41 @@ fn a_list_with_no_rows_to_show_does_not_scroll_past_the_selection() {
     assert_eq!(app.list_offset.get(), 0);
 }
 
+#[test]
+fn a_list_pane_with_a_header_row_and_no_entry_rows_keeps_its_offset() {
+    let mut app = App::new("dev");
+    app.entries = entries_named(5);
+    app.selected = 2;
+    // Four rows are the two borders, the pane heading and the column header
+    let area = ratatui::layout::Rect::new(0, 0, 60, 4);
+    painted(60, 4, |f| ui::render_tunnels(f, &app, area, None));
+    assert_eq!(app.list_offset.get(), 0);
+}
+
+// The rows of the list's right-hand scrollbar that hold the thumb. A 7-row pane
+// has three list rows, and the bar's track is those three cells.
+fn scrollbar_thumb_rows(entries: usize, selected: usize) -> Vec<u16> {
+    let mut app = App::new("dev");
+    app.entries = entries_named(entries);
+    app.selected = selected;
+    let area = ratatui::layout::Rect::new(0, 0, 60, 7);
+    let buffer = painted(60, 7, |f| ui::render_tunnels(f, &app, area, None));
+    (0..7)
+        .filter(|&y| buffer[(59, y)].symbol() == "\u{2588}")
+        .collect()
+}
+
+#[test]
+fn the_scrollbar_thumb_is_sized_by_the_offsets_the_window_can_take() {
+    // Four entries over three rows: two offsets, so the thumb takes two of the
+    // three track cells at the top, and the last one at the bottom
+    assert_eq!(scrollbar_thumb_rows(4, 0), vec![2, 3]);
+    assert_eq!(scrollbar_thumb_rows(4, 3), vec![3, 4]);
+    // Five entries: three offsets, so the thumb is one cell and walks the track
+    assert_eq!(scrollbar_thumb_rows(5, 0), vec![2]);
+    assert_eq!(scrollbar_thumb_rows(5, 4), vec![4]);
+}
+
 // The frame a dialog drew: its top-left corner and its size, read off the
 // plain `┌ ┐ └` corners (the panes behind it use the rounded ones)
 fn frame_of(buffer: &ratatui::buffer::Buffer) -> ratatui::layout::Rect {
