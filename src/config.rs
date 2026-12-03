@@ -2885,4 +2885,30 @@ mod tests {
         .expect("parses");
         assert_eq!(found, ["accounts[0].bogus"]);
     }
+
+    #[test]
+    fn the_switch_is_found_in_a_section_that_does_not_start_the_file() {
+        let text =
+            "a = 1\nb = 2\nc = 3\n[notifications]\nup = true\n[other]\nenabled = false\nd = 4\n";
+        let out = with_notifications_enabled(text, true, CONFIG_VERSION);
+        assert_eq!(
+            out,
+            "a = 1\nb = 2\nc = 3\n[notifications]\nenabled = true\nup = true\n[other]\nenabled = false\nd = 4\n"
+        );
+        let text =
+            "a = 1\nb = 2\nc = 3\n[notifications]\nup = true\nenabled = false\n[other]\nx = 1\n";
+        let out = with_notifications_enabled(text, true, CONFIG_VERSION);
+        assert!(out.contains("up = true\nenabled = true\n[other]"), "{out}");
+    }
+
+    #[test]
+    fn a_table_left_out_on_purpose_is_not_reported_as_unknown() {
+        // `[notifications]` at its defaults is not written back, so the copy
+        // lacks it while the file has it
+        let found = unknown_keys::<Config>(
+            "selected_account = \"dev\"\n\n[notifications]\nenabled = false\nup = false\n",
+        )
+        .expect("parses");
+        assert!(found.is_empty(), "{found:?}");
+    }
 }
