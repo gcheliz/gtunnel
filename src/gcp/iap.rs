@@ -105,4 +105,26 @@ mod tests {
             .expect("call");
         assert!(ok);
     }
+
+    // The same answer as an instance, from another permission: a caller who may
+    // tunnel to an instance holds nothing for a destination group
+    #[tokio::test]
+    async fn can_tunnel_dest_group_is_false_without_the_dest_group_permission() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"permissions": ["iap.tunnelInstances.accessViaIAP"]}),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .mount(&server)
+                .await;
+
+            let ok =
+                can_tunnel_dest_group(&GcpClient::for_mock(&server), "p", "europe-west1", "db")
+                    .await
+                    .expect("call");
+            assert!(!ok, "{body}");
+        }
+    }
 }

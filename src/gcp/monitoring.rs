@@ -202,4 +202,118 @@ mod tests {
         assert_eq!(stats.total, 0);
         assert!(stats.by_class.is_empty());
     }
+
+    fn at(secs: u64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    // Each row crosses a boundary the civil-from-days arithmetic can get
+    // wrong: the epoch, the last second of a day, a leap day and the day after,
+    // the century that is not a leap year and the one that is, month ends, and
+    // a year start. The expected strings are what `date -u -d @N` prints.
+    #[test]
+    fn rfc3339_prints_the_utc_date_and_time_of_a_moment() {
+        let rows: [(u64, &str); 14] = [
+            (0, "1970-01-01T00:00:00Z"),
+            (86_399, "1970-01-01T23:59:59Z"),
+            (86_400, "1970-01-02T00:00:00Z"),
+            (3_661, "1970-01-01T01:01:01Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (951_868_800, "2000-03-01T00:00:00Z"),
+            (1_078_099_199, "2004-02-29T23:59:59Z"),
+            (1_709_164_800, "2024-02-29T00:00:00Z"),
+            (1_735_689_599, "2024-12-31T23:59:59Z"),
+            (1_735_689_600, "2025-01-01T00:00:00Z"),
+            (1_740_787_199, "2025-02-28T23:59:59Z"),
+            (1_740_787_200, "2025-03-01T00:00:00Z"),
+            (4_102_444_800, "2100-01-01T00:00:00Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+        ];
+        for (secs, want) in rows {
+            assert_eq!(rfc3339(at(secs)), want, "{secs}");
+        }
+    }
+
+    #[test]
+    fn rfc3339_reads_a_moment_before_the_epoch_as_the_epoch() {
+        let before = std::time::UNIX_EPOCH - std::time::Duration::from_secs(5);
+        assert_eq!(rfc3339(before), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn urlencode_keeps_unreserved_characters_and_escapes_the_rest() {
+        assert_eq!(urlencode("Az09-_.~"), "Az09-_.~");
+        assert_eq!(urlencode("a b&c=\"d\""), "a%20b%26c%3D%22d%22");
+        assert_eq!(urlencode(""), "");
+        assert_eq!(urlencode("\u{e9}"), "%C3%A9");
+    }
+
+    // The query is what Monitoring is asked: the window ends now, starts
+    // `minutes` earlier, and is aligned over the whole window
+    #[tokio::test]
+    async fn lb_request_stats_asks_for_the_window_that_just_ended() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/projects/p/timeSeries"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let before = std::time::SystemTime::now();
+        lb_request_stats(&GcpClient::for_mock(&server), "p", "gt-dev-api", 15)
+            .await
+            .expect("stats");
+        let after = std::time::SystemTime::now();
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1);
+        let query: std::collections::HashMap<String, String> = requests[0]
+            .url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let start = query["interval.startTime"].clone();
+        let end = query["interval.endTime"].clone();
+        // One clock read makes both stamps, so the window is exactly 15
+        // minutes wide, and its end lies between the two reads here
+        let secs = |t: std::time::SystemTime| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .expect("after the epoch")
+                .as_secs()
+        };
+        let end_secs = (secs(before)..=secs(after))
+            .find(|s| rfc3339(at(*s)) == end)
+            .expect("the end is a moment between the two reads");
+        assert_eq!(start, rfc3339(at(end_secs - 15 * 60)));
+        assert_eq!(query["aggregation.alignmentPeriod"], "900s");
+        assert_eq!(query["aggregation.perSeriesAligner"], "ALIGN_SUM");
+        assert_eq!(query["aggregation.crossSeriesReducer"], "REDUCE_SUM");
+        assert_eq!(
+            query["aggregation.groupByFields"],
+            "metric.labels.response_code_class"
+        );
+        assert_eq!(
+            query["filter"],
+            format!(
+                "metric.type = \"{REQUEST_COUNT_METRIC}\" AND resource.labels.backend_target_name = \"gt-dev-api\""
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_series_without_a_class_label_is_counted_as_unknown() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "timeSeries": [{"points": [{"value": {"doubleValue": 2.6}}]}]
+            })))
+            .mount(&server)
+            .await;
+
+        let stats = lb_request_stats(&GcpClient::for_mock(&server), "p", "gt-dev-api", 5)
+            .await
+            .expect("stats");
+        assert_eq!(stats.by_class.get("unknown"), Some(&3));
+        assert_eq!(stats.total, 3);
+    }
 }
