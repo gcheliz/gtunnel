@@ -1142,10 +1142,8 @@ mod tests {
         }))
     }
 
-    // The mirror of a relay that already matches: a project with no relay, where
-    // every resource has to be created and each is created once
-    #[tokio::test]
-    async fn relay_up_creates_each_resource_that_is_missing() {
+    // A project with no relay: nothing a relay up converges exists yet
+    async fn empty_project() -> MockServer {
         let server = MockServer::start().await;
         for pattern in [
             r".*/urlMaps/.*",
@@ -1190,6 +1188,14 @@ mod tests {
             .mount(&server)
             .await;
         relay_mocks(&server).await;
+        server
+    }
+
+    // The mirror of a relay that already matches: a project with no relay, where
+    // every resource has to be created and each is created once
+    #[tokio::test]
+    async fn relay_up_creates_each_resource_that_is_missing() {
+        let server = empty_project().await;
 
         relay_up(&GcpClient::for_mock(&server), &account(), &options())
             .await
@@ -1360,6 +1366,114 @@ mod tests {
             }
         }
         assert_eq!(requests(&server, "POST", "/setMetadata").await, 0);
+        // A relay whose script is current has no script to wait on
+        assert_eq!(requests(&server, "GET", "/serialPort").await, 0);
+        assert_eq!(
+            requests(&server, "POST", "/setNamedPorts").await,
+            0,
+            "the group already has the default named port"
+        );
+    }
+
+    // The name alone is not the default port: a group that names it but points
+    // it at another port is rewritten
+    #[tokio::test]
+    async fn relay_up_rewrites_the_default_named_port_when_it_points_elsewhere() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/instanceGroups/.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "gt-dev-ig",
+                "selfLink": "https://example.test/ig",
+                "fingerprint": "fp-ig",
+                "namedPorts": [{"name": "gt-default", "port": 8080}]
+            })))
+            .mount(&server)
+            .await;
+        relay_mocks(&server).await;
+        relay_up(&GcpClient::for_mock(&server), &account(), &options())
+            .await
+            .expect("relay up");
+
+        assert_eq!(requests(&server, "POST", "/setNamedPorts").await, 1);
+    }
+
+    const PROGRESS_CHILD: &str = "GTUNNEL_TEST_RELAY_PROGRESS_CHILD";
+
+    // `step` prints with println!, which the test harness captures where no test
+    // can read it. The probe below runs in a child of this binary, uncaptured,
+    // and the parent reads its stdout.
+    fn relay_up_progress(scenario: &str) -> String {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "expose::relay::tests::probe_relay_up_progress",
+                "--nocapture",
+            ])
+            .env(PROGRESS_CHILD, scenario)
+            .output()
+            .expect("spawn the probe");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    }
+
+    #[test]
+    fn probe_relay_up_progress() {
+        let Ok(scenario) = std::env::var(PROGRESS_CHILD) else {
+            return;
+        };
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let server = if scenario == "missing" {
+                empty_project().await
+            } else {
+                relay_server().await
+            };
+            relay_up(&GcpClient::for_mock(&server), &account(), &options())
+                .await
+                .expect("relay up");
+        });
+    }
+
+    #[test]
+    fn relay_up_says_created_for_what_it_made_and_exists_for_what_it_found() {
+        let cname = "validation CNAME _acme-challenge.dev.example.com.";
+        let made = relay_up_progress("missing");
+        for line in [
+            "  ✓ dns authorization gt-dev-dev-example-com-auth".to_string(),
+            format!("  ✓ {cname}"),
+            "  ✓ named port gt-default".to_string(),
+            "  ✓ instance group gt-dev-ig".to_string(),
+            "  ✓ address gt-dev-ip (34.1.2.3)".to_string(),
+            "  ✓ https proxy gt-dev-https".to_string(),
+            "  ✓ forwarding rule gt-dev-fr".to_string(),
+        ] {
+            assert!(
+                made.lines().any(|l| l == line),
+                "no line {line:?} in:\n{made}"
+            );
+        }
+        assert!(!made.contains(&format!("· {cname}")), "{made}");
+
+        let found = relay_up_progress("present");
+        for line in [
+            format!("  · {cname} (exists)"),
+            "  · named port gt-default (exists)".to_string(),
+            "  · instance group gt-dev-ig (exists)".to_string(),
+            "  · address gt-dev-ip (34.1.2.3) (exists)".to_string(),
+            "  · https proxy gt-dev-https (exists)".to_string(),
+            "  · forwarding rule gt-dev-fr (exists)".to_string(),
+        ] {
+            assert!(
+                found.lines().any(|l| l == line),
+                "no line {line:?} in:\n{found}"
+            );
+        }
+        assert!(!found.contains(&format!("✓ {cname}")), "{found}");
     }
 
     // Before this, a fix to the health check reached only relays created after
