@@ -123,6 +123,16 @@ fn run_copy(h: &Harness, exe: &std::path::Path, args: &[&str]) -> Output {
     for (k, v) in h.env_pairs() {
         cmd.env(k, v);
     }
+    // A binary written a moment ago can still be open for writing in a child
+    // another test forked, and exec says "text file busy" until that child execs
+    for _ in 0..50 {
+        match cmd.output() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            other => return other.unwrap(),
+        }
+    }
     cmd.output().unwrap()
 }
 
