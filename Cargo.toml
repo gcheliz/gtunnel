@@ -48,7 +48,7 @@ zbus = { version = "6.2", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
 tempfile = "3"
-jsonschema = "0.63.1"
+jsonschema = "0.64.0"
 portable-pty = "0.9.0"
 vt100 = "0.18.1"
 # Property tests for the parsers only; no fork or timeout, so no rusty-fork in the tree.
