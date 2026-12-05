@@ -1240,6 +1240,8 @@ async fn stop_orphan(record: &EphemeralRecord) {
 /// its own children holding the port. While any of them lives the kernel will
 /// not hand the group id out as a pid, so a group with members and no process
 /// of that pid is still this run's; a pid that is taken may be a stranger's.
+/// A leader that has exited but is not reaped yet still holds its pid: it is
+/// this run's when its start matches the record.
 async fn stop_leaderless_group(record: &EphemeralRecord) {
     let Some(pid) = signalable(record.pid) else {
         return;
@@ -1251,7 +1253,8 @@ async fn stop_leaderless_group(record: &EphemeralRecord) {
     // values, so this asks about one process and never a group.
     let pid_free = unsafe { libc::kill(pid, 0) } != 0
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-    if !pid_free || !crate::proc::group_alive(pid) {
+    let our_zombie = || crate::proc::exited_start_token(record.pid) == record.pid_start;
+    if !(pid_free || our_zombie()) || !crate::proc::group_alive(pid) {
         return;
     }
     crate::proc::signal_group(pid, libc::SIGTERM);
@@ -2591,6 +2594,112 @@ mod tests {
             !crate::proc::group_alive(pid as i32),
             "the group is stopped"
         );
+    }
+
+    /// A group whose leader has exited and is not reaped yet: the state a
+    /// gcloud killed with its owner is in until init or a subreaper gets to it,
+    /// which on a loaded machine takes seconds. Returns the leader's pid and
+    /// start, its two children, and the leader for the caller to reap. A zombie
+    /// leader keeps `kill(-pgid, 0)` answering, so the children are what a test
+    /// looks at.
+    #[cfg(target_os = "linux")]
+    fn group_with_a_zombie_leader() -> (u32, Option<String>, Vec<u32>, std::process::Child) {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("children");
+        let child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!(
+                    "sleep 30 & echo $! >> {f}; sleep 30 & echo $! >> {f}; wait",
+                    f = file.display()
+                ),
+            ])
+            .process_group(0)
+            .spawn()
+            .expect("spawn");
+        let pid = child.id();
+        let token = loop {
+            if let Some(t) = crate::proc::start_token(pid) {
+                break Some(t);
+            }
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let children = loop {
+            let found: Vec<u32> = std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.trim().parse().ok())
+                .collect();
+            if found.len() == 2 {
+                break found;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the children never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // SAFETY: kill with a pid this test spawned and has not waited on
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        while crate::proc::presence(pid) != crate::proc::Presence::Gone {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the leader never exited"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (pid, token, children, child)
+    }
+
+    /// Whether every pid has exited, given `budget` to get there.
+    #[cfg(target_os = "linux")]
+    async fn all_gone(pids: &[u32], budget: Duration) -> bool {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            if pids
+                .iter()
+                .all(|p| crate::proc::presence(*p) == crate::proc::Presence::Gone)
+            {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_group_whose_leader_is_an_unreaped_zombie_is_stopped() {
+        let (pid, token, children, mut leader) = group_with_a_zombie_leader();
+        let run = EphemeralRecord {
+            pid,
+            pid_start: token,
+            ..record("gt-lead005")
+        };
+        stop_leaderless_group(&run).await;
+        let stopped = all_gone(&children, Duration::from_secs(5)).await;
+        crate::proc::signal_group(pid as i32, libc::SIGKILL);
+        leader.wait().expect("reap the leader");
+        assert!(stopped, "the leader's children outlived the reap");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_zombie_leader_with_another_start_is_left_alone() {
+        let (pid, _, children, mut leader) = group_with_a_zombie_leader();
+        let run = EphemeralRecord {
+            pid,
+            pid_start: Some("another-process/1".into()),
+            ..record("gt-lead006")
+        };
+        stop_leaderless_group(&run).await;
+        let untouched = !all_gone(&children, Duration::from_millis(300)).await;
+        crate::proc::signal_group(pid as i32, libc::SIGKILL);
+        leader.wait().expect("reap the leader");
+        assert!(untouched, "a group not proven ours was signalled");
     }
 
     #[tokio::test]

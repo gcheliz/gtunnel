@@ -340,13 +340,42 @@ fn presence_of(pid: i32) -> Presence {
     if linux_has_exited(&stat) {
         return Presence::Gone;
     }
-    let Some(ticks) = linux_start_ticks(&stat) else {
-        return Presence::Unknown;
-    };
-    match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
-        Ok(boot) => Presence::Alive(format!("{}/{ticks}", boot.trim())),
-        Err(_) => Presence::Alive(ticks.to_string()),
+    linux_token(&stat).map_or(Presence::Unknown, Presence::Alive)
+}
+
+/// The start token of a stat line, in the shape `start_token` hands out.
+#[cfg(target_os = "linux")]
+fn linux_token(stat: &str) -> Option<String> {
+    let ticks = linux_start_ticks(stat)?;
+    Some(
+        match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+            Ok(boot) => format!("{}/{ticks}", boot.trim()),
+            Err(_) => ticks.to_string(),
+        },
+    )
+}
+
+/// The start token of a process that has exited and waits to be reaped, which
+/// `start_token` reads as gone. Its pid cannot go to anyone else until then, so
+/// a match with a recorded token proves the zombie is the recorded process.
+/// `None` for a live or absent pid, and on macOS, which reports a zombie as
+/// absent.
+pub fn exited_start_token(pid: u32) -> Option<String> {
+    exited_start_token_of(i32::try_from(pid).ok().filter(|p| *p > 0)?)
+}
+
+#[cfg(target_os = "linux")]
+fn exited_start_token_of(pid: i32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    if !linux_has_exited(&stat) {
+        return None;
     }
+    linux_token(&stat)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn exited_start_token_of(_pid: i32) -> Option<String> {
+    None
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
