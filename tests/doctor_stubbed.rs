@@ -40,12 +40,42 @@ fn blank_forwarded(h: Harness) -> Harness {
     FORWARDED.iter().fold(h, |h, name| h.with_env(name, ""))
 }
 
+/// A port nothing listens on now, picked at random below the ephemeral ranges
+/// (Linux from 32768, macOS from 49152). A port from `bind(":0")` would be
+/// free only until the next server or outgoing connection is handed it.
+fn free_port() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    loop {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        // RandomState is seeded per process; the pid and the clock vary it further
+        h.write_u32(std::process::id());
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        let port = 20_000 + (h.finish() % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// `doctor` checks a tunnel's local port by binding it for a moment, so every
+/// test sharing the fixture's 15432 would see the others' checks as a conflict.
+/// Each test gets a port of its own instead.
 fn harness(tunnels: Option<&str>) -> Harness {
+    let tunnels = tunnels.map(|t| {
+        t.replace(
+            "local_port = 15432",
+            &format!("local_port = {}", free_port()),
+        )
+    });
     blank_forwarded(
         Harness::build(
             &[("gcloud", LOGGED_IN_STUB), ("systemctl", SYSTEMCTL_STUB)],
             CONFIG,
-            tunnels,
+            tunnels.as_deref(),
         )
         // A watchdog that is installed, so only what a test lays out is reported
         .with_env("SYSTEMCTL_ACTIVE", "1"),
