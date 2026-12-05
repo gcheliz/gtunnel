@@ -3,6 +3,20 @@
 Notable changes per release. Dates are the release date; an unreleased section is
 what is on `main` and not yet tagged.
 
+## [0.3.55](https://github.com/gcheliz/gtunnel/compare/v0.3.54...v0.3.55) - 2026-12-05
+
+### Documentation
+
+- record a measured performance baseline ([#539](https://github.com/gcheliz/gtunnel/pull/539))
+
+### Fixed
+
+- *(run)* stop a dead owner's run whose gcloud is not reaped yet ([#601](https://github.com/gcheliz/gtunnel/pull/601))
+- *(proc)* never turn a group signal to pgid 1 into kill(-1) ([#585](https://github.com/gcheliz/gtunnel/pull/585))
+- *(doctor)* report a watchdog installed from another config directory ([#576](https://github.com/gcheliz/gtunnel/pull/576))
+- *(daemon)* write GTUNNEL_CONFIG_DIR into the watchdog when it is set ([#574](https://github.com/gcheliz/gtunnel/pull/574))
+- *(daemon)* resolve a relative GTUNNEL_CONFIG_DIR before writing the service ([#573](https://github.com/gcheliz/gtunnel/pull/573))
+
 ## [0.3.54](https://github.com/gcheliz/gtunnel/compare/v0.3.53...v0.3.54) - 2026-12-02
 
 ### Added
