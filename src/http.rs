@@ -11,7 +11,10 @@ use std::sync::Once;
 pub fn client_builder() -> reqwest::ClientBuilder {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        // Err means another provider is already installed, which serves too
+        // Err means another provider is already installed, which serves too.
+        // rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum
+        // key exchange; ADR 17 keeps ring for the 1.4 MB smaller release binary.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
     #[allow(clippy::disallowed_methods)]
