@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "gtunnel": {
+      "command": "gtunnel",
+      "args": ["mcp"],
+      "timeoutSeconds": 600
+    },
+    "gke": {
+      "serverUrl": "https://container.googleapis.com/mcp",
+      "authProviderType": "google_credentials"
+    },
+    "cloud-logging": {
+      "serverUrl": "https://logging.googleapis.com/mcp",
+      "authProviderType": "google_credentials"
+    }
+  }
+}
