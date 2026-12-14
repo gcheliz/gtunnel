@@ -58,7 +58,7 @@ notice it. See the table in CONTRIBUTING.md.
 - Titles and commit subjects are conventional commits in the imperative:
   `feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `build:`, `test:`, `chore:`, `ci:`.
 - The PR title becomes the squash commit on `main` and drives the release, so title the PR
-  after its most significant change.
+  after its most significant change. Only `feat`, `fix`, `perf` and `refactor` cut a release.
 - The description says what changed, why, and the impact. No commit list.
 
 ## Commands that need explicit permission
@@ -67,9 +67,10 @@ Never run these without asking the user first and getting a yes for that specifi
 
 | Command | Why |
 |---|---|
-| `gtunnel relay down` | tears down the shared relay and its load balancer |
-| `gtunnel reset` | deletes local gtunnel configuration and services |
-| `gtunnel doctor --fix` | changes the machine and cloud setup without a prompt |
+| `gtunnel relay down` | deletes the relay and everything that belongs to it |
+| `gtunnel reset` | removes all local gtunnel configuration |
+| `gtunnel doctor --fix` | removes the leftovers `doctor` finds instead of only reporting them |
 
 Read-only commands (`gtunnel doctor`, `gtunnel list`, `--json` output) are fine. Never start
-a real tunnel (`-s`, `start`) from a test; use a throwaway `GTUNNEL_CONFIG_DIR`.
+a real tunnel (`-s`, `start`) from a test; use the `Harness` in `tests/common` with an account
+name no other test uses.

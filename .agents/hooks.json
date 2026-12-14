@@ -1,12 +1,13 @@
 {
-  "hooks": {
+  "gtunnel-fmt": {
     "PostToolUse": [
       {
         "matcher": "edit_file|write_file",
         "hooks": [
           {
             "type": "command",
-            "command": "cargo fmt --quiet >/dev/null 2>&1; printf '{}'"
+            "command": "cargo fmt --quiet >/dev/null 2>&1; printf '{}'",
+            "timeout": 30
           }
         ]
       }
