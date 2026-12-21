@@ -406,6 +406,78 @@ fn expired_credentials_are_announced_on_the_first_round() {
     assert_eq!(observe_with(dir.path(), false, &app).len(), 1);
 }
 
+// Three running access tunnels, probed with these verdicts
+fn probed(verdicts: [HealthStatus; 3]) -> Vec<(String, PersistentTunnel, HealthStatus)> {
+    ["db", "cache", "queue"]
+        .into_iter()
+        .zip(verdicts)
+        .enumerate()
+        .map(|(i, (name, h))| (name.to_string(), access(name, 15432 + i as u16), h))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_healthy_round_never_asks_the_network() {
+    use HealthStatus::Healthy;
+    let asked = std::cell::Cell::new(false);
+    let round = gate_round_with(
+        probed([Healthy, Healthy, Healthy]),
+        false,
+        false,
+        || {
+            asked.set(true);
+            async { false }
+        },
+        |_| false,
+    )
+    .await;
+    assert!(!asked.get());
+    assert!(round.judged);
+}
+
+#[tokio::test]
+async fn a_failure_with_the_network_down_is_not_judged() {
+    use HealthStatus::{Healthy, Unhealthy};
+    let round = gate_round_with(
+        probed([Unhealthy, Healthy, Healthy]),
+        false,
+        false,
+        || async { false },
+        |_| false,
+    )
+    .await;
+    assert!(!round.judged);
+}
+
+#[tokio::test]
+async fn only_a_failed_tunnel_with_the_grace_on_is_excused_for_reconnecting() {
+    use HealthStatus::{Healthy, Unhealthy};
+    let gcloud_reconnecting = |_: &PersistentTunnel| true;
+    let grace_off = gate_round_with(
+        probed([Unhealthy, Healthy, Healthy]),
+        false,
+        false,
+        || async { true },
+        gcloud_reconnecting,
+    )
+    .await;
+    assert!(grace_off.uncounted.is_empty(), "the grace is a setting");
+
+    let grace_on = gate_round_with(
+        probed([Unhealthy, Healthy, Healthy]),
+        false,
+        true,
+        || async { true },
+        gcloud_reconnecting,
+    )
+    .await;
+    assert_eq!(
+        grace_on.uncounted,
+        ["db"],
+        "a passing probe needs no excuse"
+    );
+}
+
 #[test]
 fn a_round_is_not_judged_offline_or_in_a_partial_outage() {
     // Nothing failed: there is nothing to excuse
