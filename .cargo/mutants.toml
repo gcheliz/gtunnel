@@ -7,3 +7,8 @@
 # for the next one. It runs the default profile, which stops at the first
 # failure: that is all a mutant needs to be caught.
 test_tool = "nextest"
+
+# The TUI's notification wiring: it reads the real config directory and posts
+# to the real desktop, so under test it is a stub by design and no test can
+# reach it. What it calls, `observe_lifecycle`, is tested with both supplied.
+exclude_re = ["replace announce_round with \\(\\)"]

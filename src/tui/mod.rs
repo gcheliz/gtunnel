@@ -56,6 +56,33 @@ async fn gate_round(
     probed: Vec<(String, crate::state::PersistentTunnel, HealthStatus)>,
 ) -> HealthRound {
     let settings = crate::settings::current();
+    let now = std::time::SystemTime::now();
+    gate_round_with(
+        probed,
+        settings.watch_partial_outage,
+        settings.watch_reconnect_grace,
+        || crate::probe::network_reachable(crate::probe::GATE_TIMEOUT),
+        |tunnel| {
+            tunnel
+                .log_path()
+                .is_ok_and(|log| crate::outage::reconnecting_since(&log, now).is_some())
+        },
+    )
+    .await
+}
+
+/// `gate_round` with the network and gcloud's log as parameters, so a test
+/// can answer both.
+async fn gate_round_with<N>(
+    probed: Vec<(String, crate::state::PersistentTunnel, HealthStatus)>,
+    partial_outage: bool,
+    reconnect_grace: bool,
+    network: impl FnOnce() -> N,
+    reconnecting: impl Fn(&crate::state::PersistentTunnel) -> bool,
+) -> HealthRound
+where
+    N: std::future::Future<Output = bool>,
+{
     let total = probed
         .iter()
         .filter(|(_, _, h)| matches!(h, HealthStatus::Healthy | HealthStatus::Unhealthy))
@@ -64,22 +91,16 @@ async fn gate_round(
         .iter()
         .filter(|(_, _, h)| matches!(h, HealthStatus::Unhealthy))
         .count();
-    let network_up =
-        failed == 0 || crate::probe::network_reachable(crate::probe::GATE_TIMEOUT).await;
-    let now = std::time::SystemTime::now();
+    let network_up = failed == 0 || network().await;
     let uncounted = probed
         .iter()
-        .filter(|(_, _, h)| settings.watch_reconnect_grace && matches!(h, HealthStatus::Unhealthy))
-        .filter(|(_, tunnel, _)| {
-            tunnel
-                .log_path()
-                .is_ok_and(|log| crate::outage::reconnecting_since(&log, now).is_some())
-        })
+        .filter(|(_, _, h)| reconnect_grace && matches!(h, HealthStatus::Unhealthy))
+        .filter(|(_, tunnel, _)| reconnecting(tunnel))
         .map(|(name, _, _)| name.clone())
         .collect();
     HealthRound {
         results: probed.into_iter().map(|(name, _, h)| (name, h)).collect(),
-        judged: round_judged(failed, total, network_up, settings.watch_partial_outage),
+        judged: round_judged(failed, total, network_up, partial_outage),
         uncounted,
     }
 }
@@ -899,10 +920,12 @@ fn observe_lifecycle(obs: &Observer, account: &str, entries: &[TunnelEntry]) {
             | HealthStatus::CrashLooping => Some(false),
             HealthStatus::Unknown | HealthStatus::Checking => None,
         };
-        let failures = match entry.health {
-            HealthStatus::Unhealthy => entry.health_failures,
-            other if other.is_failing() => obs.threshold,
-            _ => 0,
+        // Only read when the row is failing: a failed probe has its run, and
+        // a verdict read from the log is already past the threshold
+        let failures = if matches!(entry.health, HealthStatus::Unhealthy) {
+            entry.health_failures
+        } else {
+            obs.threshold
         };
         let Some(to) = lifecycle::observe(entry.status, healthy, failures, obs.threshold) else {
             continue;

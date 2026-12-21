@@ -148,6 +148,23 @@ mod tests {
     }
 
     #[test]
+    fn attempts_exactly_the_grace_apart_are_one_streak() {
+        assert_eq!(streak_in(&[100, 160], 165), Some(100));
+    }
+
+    #[test]
+    fn an_attempt_a_few_kilobytes_from_the_end_is_read() {
+        // A tail of 64 KiB, not a few hundred bytes: a quiet stretch of other
+        // lines after the last attempt must not hide it
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("db.log");
+        let now = SystemTime::UNIX_EPOCH + secs(1_800_000_000);
+        let after = "y".repeat(4 * 1024);
+        std::fs::write(&log, format!("{}\n{after}\n", attempt(now - secs(5)))).unwrap();
+        assert_eq!(reconnecting_since(&log, now), Some(now - secs(5)));
+    }
+
+    #[test]
     fn a_log_whose_tail_holds_a_fresh_attempt_is_reconnecting() {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("db.log");
