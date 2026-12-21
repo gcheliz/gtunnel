@@ -877,6 +877,18 @@ a row, the breaker's count) and failed.
 A pass's changes become one notification, so a laptop waking is one alert
 (`3 tunnels: 2 unhealthy, 1 recovered`).
 
+While no watchdog is running, the open TUI notifies instead, and judges the way the watchdog does:
+
+| Rule | Setting |
+|---|---|
+| A tunnel is unhealthy after this many failed probes in a row | `watch.degraded_after` |
+| A round in which this machine cannot reach IAP counts nothing | always |
+| A round in which most tunnels fail together counts nothing | `watch.partial_outage` |
+| A probe that fails while gcloud reconnects is not counted | `watch.reconnect_grace` |
+
+The health column still shows every failed probe; only the notification waits. Expired
+credentials and a crash loop are read from the log and are notified at once.
+
 ```toml
 [notifications]
 enabled = false

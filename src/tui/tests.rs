@@ -227,6 +227,7 @@ fn observe_with(dir: &std::path::Path, fresh: bool, app: &App) -> Vec<String> {
             notifier: &said,
             cfg: crate::config::NotifyConfig::default(),
             watchdog_fresh: fresh,
+            threshold: THRESHOLD,
         },
         &app.account,
         &app.entries,
@@ -270,6 +271,7 @@ fn a_tunnel_that_goes_unhealthy_while_running_is_announced_by_the_tui() {
     seeded(dir.path());
     let mut app = app_with_two();
     app.entries[1].health = HealthStatus::Unhealthy;
+    app.entries[1].health_failures = THRESHOLD;
 
     assert_eq!(
         observe_with(dir.path(), false, &app),
@@ -282,13 +284,142 @@ fn two_changes_in_one_health_round_are_one_notification() {
     let dir = tempfile::tempdir().expect("tempdir");
     seeded(dir.path());
     let mut app = app_with_two();
-    app.entries[0].health = HealthStatus::Unhealthy;
-    app.entries[1].health = HealthStatus::Unhealthy;
+    for entry in &mut app.entries {
+        entry.health = HealthStatus::Unhealthy;
+        entry.health_failures = THRESHOLD;
+    }
 
     assert_eq!(
         observe_with(dir.path(), false, &app),
         ["2 tunnels: 2 unhealthy"]
     );
+}
+
+// The watchdog's default: a probe has to fail this many rounds in a row
+const THRESHOLD: u32 = 2;
+
+fn round(app: &mut App, timers: &mut Timers, round: HealthRound) {
+    let generation = timers.health.begin();
+    apply_polled(
+        app,
+        timers,
+        Msg::Health("dev".to_string(), generation, round),
+    );
+}
+
+fn api_is(health: HealthStatus) -> HealthRound {
+    vec![("api".to_string(), health)].into()
+}
+
+#[test]
+fn one_failed_probe_followed_by_a_healthy_one_is_never_announced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    seeded(dir.path());
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+
+    round(&mut app, &mut timers, api_is(HealthStatus::Unhealthy));
+    assert!(observe_with(dir.path(), false, &app).is_empty());
+    round(&mut app, &mut timers, api_is(HealthStatus::Healthy));
+    assert!(observe_with(dir.path(), false, &app).is_empty());
+    assert_eq!(app.entries[1].health_failures, 0, "a pass clears the run");
+}
+
+#[test]
+fn failed_probes_in_a_row_are_announced_once_at_the_threshold() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    seeded(dir.path());
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+
+    round(&mut app, &mut timers, api_is(HealthStatus::Unhealthy));
+    assert!(observe_with(dir.path(), false, &app).is_empty());
+    round(&mut app, &mut timers, api_is(HealthStatus::Unhealthy));
+    assert_eq!(
+        observe_with(dir.path(), false, &app),
+        ["api (dev) is unhealthy"]
+    );
+    round(&mut app, &mut timers, api_is(HealthStatus::Unhealthy));
+    assert!(observe_with(dir.path(), false, &app).is_empty());
+}
+
+#[test]
+fn a_round_that_could_not_judge_shows_the_failure_but_does_not_count_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    seeded(dir.path());
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+
+    for _ in 0..3 {
+        let mut offline = api_is(HealthStatus::Unhealthy);
+        offline.judged = false;
+        round(&mut app, &mut timers, offline);
+        assert!(observe_with(dir.path(), false, &app).is_empty());
+    }
+    assert_eq!(app.entries[1].health, HealthStatus::Unhealthy);
+    assert_eq!(app.entries[1].health_failures, 0);
+}
+
+#[test]
+fn a_probe_that_failed_while_gcloud_reconnects_is_not_counted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    seeded(dir.path());
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+
+    for _ in 0..3 {
+        let mut reconnecting = api_is(HealthStatus::Unhealthy);
+        reconnecting.uncounted = vec!["api".to_string()];
+        round(&mut app, &mut timers, reconnecting);
+        assert!(observe_with(dir.path(), false, &app).is_empty());
+    }
+    assert_eq!(app.entries[1].health_failures, 0);
+}
+
+#[test]
+fn a_reload_between_rounds_keeps_the_run_of_failures() {
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+
+    round(&mut app, &mut timers, api_is(HealthStatus::Unhealthy));
+    let fresh = app_with_two().entries;
+    app.replace_entries(fresh, HashSet::new());
+    assert_eq!(app.entries[1].health_failures, 1);
+
+    let mut stopped = app_with_two().entries;
+    stopped[1].status = TunnelStatus::Stopped;
+    app.replace_entries(stopped, HashSet::new());
+    assert_eq!(
+        app.entries[1].health_failures, 0,
+        "a stop ends the run, as it ends the verdict"
+    );
+}
+
+#[test]
+fn expired_credentials_are_announced_on_the_first_round() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    seeded(dir.path());
+    let mut app = app_with_two();
+    let mut timers = Timers::due();
+
+    round(&mut app, &mut timers, api_is(HealthStatus::AuthExpired));
+    assert_eq!(observe_with(dir.path(), false, &app).len(), 1);
+}
+
+#[test]
+fn a_round_is_not_judged_offline_or_in_a_partial_outage() {
+    // Nothing failed: there is nothing to excuse
+    assert!(round_judged(0, 3, false, true));
+    // The network is down and something failed
+    assert!(!round_judged(1, 3, false, false));
+    // Reachable, but most tunnels failed together
+    assert!(!round_judged(2, 3, true, true));
+    assert!(
+        round_judged(2, 3, true, false),
+        "only when the setting is on"
+    );
+    // Reachable and only one tunnel failed
+    assert!(round_judged(1, 3, true, true));
 }
 
 #[test]
@@ -1617,7 +1748,7 @@ fn a_crash_loop_is_named_even_when_the_probe_just_passed() {
     apply_polled(
         &mut app,
         &mut timers,
-        Msg::Health("dev".to_string(), generation, results),
+        Msg::Health("dev".to_string(), generation, results.into()),
     );
     assert_eq!(app.entries[0].health, HealthStatus::CrashLooping);
     assert_eq!(app.entries[1].health, HealthStatus::Unknown);
@@ -1646,7 +1777,7 @@ fn expired_credentials_outrank_a_crash_loop_and_both_count_as_failing() {
     apply_polled(
         &mut app,
         &mut timers,
-        Msg::Health("dev".to_string(), generation, results),
+        Msg::Health("dev".to_string(), generation, results.into()),
     );
     assert_eq!(app.entries[0].health, HealthStatus::AuthExpired);
     assert!(HealthStatus::AuthExpired.is_failing());
@@ -2342,7 +2473,7 @@ fn an_older_metrics_verdict_does_not_overwrite_a_newer_health_one() {
         Msg::Health(
             "dev".to_string(),
             health_generation,
-            vec![("db".to_string(), HealthStatus::Unhealthy)],
+            vec![("db".to_string(), HealthStatus::Unhealthy)].into(),
         ),
     );
     apply_polled(
@@ -2456,7 +2587,11 @@ async fn a_health_round_that_panics_still_reports_and_the_next_tick_starts_anoth
                 return None;
             }
             let generation = timers.health.begin();
-            Some(Msg::Health("dev".to_string(), generation, Vec::new()))
+            Some(Msg::Health(
+                "dev".to_string(),
+                generation,
+                Vec::new().into(),
+            ))
         },
         |app, timers| !health_round(app, timers).is_empty(),
     )
@@ -2492,7 +2627,7 @@ fn an_empty_round_result_keeps_the_rows_last_values() {
     apply_polled(
         &mut app,
         &mut timers,
-        Msg::Health("dev".to_string(), generation, Vec::new()),
+        Msg::Health("dev".to_string(), generation, Vec::new().into()),
     );
     assert_eq!(app.entries.len(), 2);
     assert_eq!(app.entries[0].health, HealthStatus::Healthy);
@@ -2773,7 +2908,7 @@ fn after_a_switch_a_health_round_for_the_previous_account_changes_no_row() {
     apply_polled(
         &mut app,
         &mut timers,
-        Msg::Health("dev".to_string(), generation, results),
+        Msg::Health("dev".to_string(), generation, results.into()),
     );
     assert_eq!(app.entries[0].health, HealthStatus::Healthy);
 }
@@ -2799,7 +2934,7 @@ fn a_round_tagged_with_another_account_is_dropped_whatever_its_generation() {
     apply_polled(
         &mut app,
         &mut timers,
-        Msg::Health("dev".to_string(), generation, results),
+        Msg::Health("dev".to_string(), generation, results.into()),
     );
     assert_eq!(app.entries[0].health, HealthStatus::Healthy);
     assert!(!timers.health.in_flight, "the slot stays held");
@@ -3753,7 +3888,7 @@ fn a_health_round_keeps_a_verdict_newer_than_itself_and_replaces_an_older_one() 
             Msg::Health(
                 "dev".to_string(),
                 generation,
-                vec![("db".to_string(), HealthStatus::Unhealthy)],
+                vec![("db".to_string(), HealthStatus::Unhealthy)].into(),
             ),
         );
         app.entries[0].health

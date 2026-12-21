@@ -490,6 +490,7 @@ probe. It is off by default, so nothing changes until you turn it on. With it on
 
 The times come from the log's own timestamps, so a log read late does not make an old attempt look
 recent. Only a tunnel whose service is running is excused; a stopped one is judged as before.
+The TUI applies the same grace to the notifications it sends while no watchdog is running.
 
 ## A partial outage
 
@@ -512,6 +513,9 @@ The first notification is written down in `run/watch.partial-outage`, so a long 
 alert and not one per pass. A refusal counts as a failure here: the check cannot tell a tunnel IAP
 refused from one that went quiet, which is why a tunnel the supervisor parked for credentials is
 left out. The cost is one more probe per running tunnel per pass, each an IAP connection.
+
+The TUI, notifying while no watchdog is running, reads its own health round the same way: nothing
+is counted that round, and it sends no outage notification of its own.
 
 ## What a network outage does
 

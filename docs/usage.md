@@ -491,6 +491,10 @@ A key's answer appears in the title of the Logs pane. A confirmation or a refusa
 until the next result replaces it, and the notifications offer (`gtunnel watch install`) until
 something else claims the title.
 
+With notifications on and no watchdog running, the TUI notifies itself, with the watchdog's rules:
+a tunnel is unhealthy after `watch.degraded_after` failed probes in a row, and a network drop
+counts nothing. See [Notifications](commands.md#notifications).
+
 ### Small terminals and the mouse
 
 From 121 columns the list sits left of Details, Logs and Metrics. Narrower, the panes stack: the
