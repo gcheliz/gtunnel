@@ -321,7 +321,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build ${{ matrix.slug }}
+    name: Build ${{ matrix.name }}
     needs: verify
     strategy:
       fail-fast: false
@@ -330,20 +330,27 @@ jobs:
         # `unknown` in the vendor slot and `x86_64` for amd64 are exact but tell
         # a visitor nothing. `platform_slug()` in src/update.rs returns these
         # same four strings, and the updater fetches by them, so the two lists
-        # must change together
+        # must change together.
+        #
+        # Both macOS targets build in one job: `macos-latest` is arm64, so the
+        # Intel binary is a cross build either way, and one job waits for one
+        # macOS runner instead of two. `target2`/`slug2` is that second build;
+        # it is packaged, attested and uploaded exactly like the first
         include:
-          - target: aarch64-apple-darwin
+          - name: macos
+            os: macos-latest
+            target: aarch64-apple-darwin
             slug: macos-arm64
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            slug: macos-intel
-            os: macos-latest
-          - target: x86_64-unknown-linux-musl
+            target2: x86_64-apple-darwin
+            slug2: macos-intel
+          - name: linux-amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
             slug: linux-amd64
+          - name: linux-arm64
             os: ubuntu-24.04
-          - target: aarch64-unknown-linux-musl
+            target: aarch64-unknown-linux-musl
             slug: linux-arm64
-            os: ubuntu-24.04
     runs-on: ${{ matrix.os }}
     # id-token mints the short-lived signing certificate from this job's OIDC
     # identity; attestations writes the signed bundle to the repository's
@@ -358,7 +365,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target2 && format('{0},{1}', matrix.target, matrix.target2) || matrix.target }}
       # No build cache here on purpose: these binaries are what `gtunnel update`
       # installs, and a cache written by a pull request run could otherwise
       # decide what a release is built from. The cost is a cold build per tag
@@ -368,22 +375,27 @@ jobs:
         run: |
           cargo install cross --locked --version 0.2.5
           echo "CARGO=cross" >> "$GITHUB_ENV"
-      - name: Build
-        run: ${CARGO:-cargo} build --release --locked --target ${{ matrix.target }}
       # The self-updater downloads gtunnel-<slug>-<tag>.tar.gz and verifies it
       # against gtunnel-<slug>-<tag>.tar.gz.sha256
-      - name: Package
+      - name: Build and package
         env:
           TAG: ${{ needs.verify.outputs.tag }}
+          BUILDS: ${{ matrix.target }}:${{ matrix.slug }} ${{ matrix.target2 && format('{0}:{1}', matrix.target2, matrix.slug2) || '' }}
         run: |
           set -euo pipefail
-          asset="gtunnel-${{ matrix.slug }}-${TAG}.tar.gz"
-          tar -czf "$asset" -C "target/${{ matrix.target }}/release" gtunnel
-          if command -v sha256sum >/dev/null; then
-            sha256sum "$asset" > "$asset.sha256"
-          else
-            shasum -a 256 "$asset" > "$asset.sha256"
-          fi
+          for build in ${BUILDS}; do
+            target="${build%%:*}"
+            slug="${build#*:}"
+            ${CARGO:-cargo} build --release --locked --target "${target}"
+            asset="gtunnel-${slug}-${TAG}.tar.gz"
+            tar -czf "$asset" -C "target/${target}/release" gtunnel
+            if command -v sha256sum >/dev/null; then
+              sha256sum "$asset" > "$asset.sha256"
+            else
+              shasum -a 256 "$asset" > "$asset.sha256"
+            fi
+            echo "Packaged ${asset} from ${target}"
+          done
       # A .sha256 published beside its tarball proves the file was not corrupted in
       # transit, not that we built it: whoever could replace the asset could replace
       # the checksum. The attestation is signed with a short-lived certificate tied to
@@ -402,6 +414,18 @@ jobs:
           path: |
             gtunnel-${{ matrix.slug }}-${{ needs.verify.outputs.tag }}.tar.gz
             gtunnel-${{ matrix.slug }}-${{ needs.verify.outputs.tag }}.tar.gz.sha256
+          if-no-files-found: error
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: matrix.slug2 && needs.verify.outputs.publish == 'true'
+        with:
+          subject-path: gtunnel-${{ matrix.slug2 }}-${{ needs.verify.outputs.tag }}.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.slug2
+        with:
+          name: gtunnel-${{ matrix.slug2 }}
+          path: |
+            gtunnel-${{ matrix.slug2 }}-${{ needs.verify.outputs.tag }}.tar.gz
+            gtunnel-${{ matrix.slug2 }}-${{ needs.verify.outputs.tag }}.tar.gz.sha256
           if-no-files-found: error
 
   # Uploads to the draft the train opened, then publishes it. Draft first, every
