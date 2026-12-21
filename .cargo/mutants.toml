@@ -36,4 +36,27 @@ exclude_re = [
     # only at the exact instant of the deadline, and the loop re-checks the
     # group after it either way
     'src/proc\.rs:\d+:\d+: replace < with <= in stop_group$',
+    # src/commands/supervise.rs, the same deadline loop as `stop_group`
+    'src/commands/supervise\.rs:\d+:\d+: replace < with <= in sweep_stale_group$',
+
+    # src/ephemeral.rs, `stop_orphan` killing at once when the leader exited on
+    # TERM: with a start token both branches SIGKILL the group, now or 500 ms
+    # later; without one (0.1.42 and older) gcloud led no group, so neither
+    # branch's group kill reaches anything. The other `!` there is caught
+    'src/ephemeral\.rs:1251:8: delete ! in stop_orphan$',
+
+    # src/fsutil.rs, durability only: the fsync of the directory matters after
+    # a power cut, which no test can stage
+    'src/fsutil\.rs:\d+:\d+: replace sync_parent with \(\)$',
+    # src/fsutil.rs, equivalent: closing the descriptor releases the lock, as
+    # the comment in `Drop for Lock` says
+    'src/fsutil\.rs:\d+:\d+: replace <impl Drop for Lock>::drop with \(\)$',
+
+    # src/lifecycle.rs, equivalent: the (Starting, Stopped) arm names a case
+    # the final `_ => None` answers the same way. It stays to say why
+    'src/lifecycle\.rs:\d+:\d+: delete match arm \(Starting, Stopped\) in classify$',
+
+    # src/state.rs, equivalent: at `index == len` the loop's `array.get(index)`
+    # is None and breaks
+    'src/state\.rs:\d+:\d+: replace < with <= in split_unsupported$',
 ]

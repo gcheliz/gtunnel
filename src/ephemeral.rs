@@ -676,32 +676,51 @@ where
 /// closes the pipe, a closed terminal answers EIO) must cost the run its
 /// output and nothing else: `println!` panics on a failed write, and the panic
 /// hook turns that into a silent exit that leaves gcloud forwarding with no one
-/// to enforce the TTL. A failed write clears the flag and the run carries on
+/// to enforce the TTL. A failed write drops that stream and the run carries on
 /// quietly until a signal or the TTL ends it.
 struct Console {
-    out: std::cell::Cell<bool>,
-    err: std::cell::Cell<bool>,
+    out: Stream,
+    err: Stream,
 }
 
 impl Console {
     fn new() -> Self {
+        Self::to(std::io::stdout(), std::io::stderr())
+    }
+
+    fn to(out: impl std::io::Write + 'static, err: impl std::io::Write + 'static) -> Self {
         Self {
-            out: std::cell::Cell::new(true),
-            err: std::cell::Cell::new(true),
+            out: Stream::new(out),
+            err: Stream::new(err),
         }
     }
 
     fn say(&self, line: std::fmt::Arguments) {
-        use std::io::Write;
-        if self.out.get() && writeln!(std::io::stdout().lock(), "{line}").is_err() {
-            self.out.set(false);
-        }
+        self.out.line(line);
     }
 
     fn warn(&self, line: std::fmt::Arguments) {
+        self.err.line(line);
+    }
+}
+
+/// One of the console's streams, dropped at the first failed write.
+struct Stream(std::cell::RefCell<Option<Box<dyn std::io::Write>>>);
+
+impl Stream {
+    fn new(writer: impl std::io::Write + 'static) -> Self {
+        Self(std::cell::RefCell::new(Some(Box::new(writer))))
+    }
+
+    fn line(&self, line: std::fmt::Arguments) {
         use std::io::Write;
-        if self.err.get() && writeln!(std::io::stderr().lock(), "{line}").is_err() {
-            self.err.set(false);
+        let mut slot = self.0.borrow_mut();
+        // `write_fmt` on stdout and stderr holds their lock for the whole
+        // line, so a line is never interleaved with another thread's
+        if let Some(writer) = slot.as_mut()
+            && writeln!(writer, "{line}").is_err()
+        {
+            *slot = None;
         }
     }
 }
@@ -1163,18 +1182,27 @@ pub async fn reap_orphans(accounts: &[crate::config::Account]) -> Vec<String> {
         .filter(|r| accounts.iter().any(|a| a.name == r.account_name))
         .collect();
     reap_with(records, now_secs(), async |record| {
-        let Some(acct) = accounts.iter().find(|a| a.name == record.account_name) else {
-            bail!("account '{}' is gone", record.account_name);
-        };
-        let Some(expose) = &acct.expose else {
-            bail!("account '{}' has no relay configured", acct.name);
-        };
+        let (acct, expose) = relay_of(accounts, record)?;
         let client = GcpClient::for_account(acct);
         routes::remove_route(&client, acct, expose, &record.as_tunnel())
             .await
             .map(|_| ())
     })
     .await
+}
+
+/// The account a run belongs to and the relay its route lives on.
+fn relay_of<'a>(
+    accounts: &'a [crate::config::Account],
+    record: &EphemeralRecord,
+) -> Result<(&'a crate::config::Account, &'a crate::config::ExposeConfig)> {
+    let Some(acct) = accounts.iter().find(|a| a.name == record.account_name) else {
+        bail!("account '{}' is gone", record.account_name);
+    };
+    let Some(expose) = &acct.expose else {
+        bail!("account '{}' has no relay configured", acct.name);
+    };
+    Ok((acct, expose))
 }
 
 /// The reaper without GCP: `remove_route` is called for a public run and its
@@ -1635,6 +1663,104 @@ mod tests {
             name: "prod".to_string(),
             ..dev_account()
         }
+    }
+
+    fn with_relay(acct: crate::config::Account, instance: &str) -> crate::config::Account {
+        crate::config::Account {
+            expose: Some(crate::config::ExposeConfig {
+                relay_instance: instance.to_string(),
+                relay_zone: "europe-west1-b".to_string(),
+                network: "default".to_string(),
+                default_domain: "dev.example.com".to_string(),
+                domains: Vec::new(),
+            }),
+            ..acct
+        }
+    }
+
+    // The route of a reaped public run is removed through its own account's
+    // relay, never through the first account that happens to have one
+    #[test]
+    fn a_reaped_run_finds_the_relay_of_its_own_account() {
+        let accounts = [
+            with_relay(dev_account(), "relay-dev"),
+            with_relay(prod_account(), "relay-prod"),
+        ];
+        let run = EphemeralRecord {
+            account_name: "prod".to_string(),
+            ..public_run("gt-rel001")
+        };
+        let (acct, expose) = relay_of(&accounts, &run).expect("found");
+        assert_eq!(acct.name, "prod");
+        assert_eq!(expose.relay_instance, "relay-prod");
+
+        let gone = EphemeralRecord {
+            account_name: "staging".to_string(),
+            ..run.clone()
+        };
+        let err = relay_of(&accounts, &gone).expect_err("no such account");
+        assert_eq!(err.to_string(), "account 'staging' is gone");
+
+        let bare = [dev_account(), prod_account()];
+        let err = relay_of(&bare, &run).expect_err("no relay");
+        assert_eq!(err.to_string(), "account 'prod' has no relay configured");
+    }
+
+    /// A stream that keeps what is written to it.
+    #[derive(Clone, Default)]
+    struct Captured(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.borrow().clone()).unwrap()
+        }
+    }
+
+    /// A stream whose reader has gone, counting the writes tried on it.
+    #[derive(Clone, Default)]
+    struct Closed(std::rc::Rc<std::cell::Cell<u32>>);
+
+    impl std::io::Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            self.0.set(self.0.get() + 1);
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_console_says_on_stdout_and_warns_on_stderr() {
+        let (out, err) = (Captured::default(), Captured::default());
+        let console = Console::to(out.clone(), err.clone());
+        console.say(format_args!("listening on {}", 15432));
+        console.warn(format_args!("slow to start"));
+        assert_eq!(out.text(), "listening on 15432\n");
+        assert_eq!(err.text(), "slow to start\n");
+    }
+
+    // A run outlives the terminal that started it; once a stream's reader is
+    // gone, it is not written to again
+    #[test]
+    fn a_stream_whose_reader_is_gone_is_tried_once() {
+        let (out, err) = (Closed::default(), Closed::default());
+        let console = Console::to(out.clone(), err.clone());
+        for _ in 0..3 {
+            console.say(format_args!("still here"));
+            console.warn(format_args!("still here"));
+        }
+        assert_eq!((out.0.get(), err.0.get()), (1, 1));
     }
 
     fn access(local_port: Option<u16>) -> RunShape {
@@ -2353,12 +2479,11 @@ mod tests {
 
     #[test]
     fn a_closed_stdout_stops_the_printing_and_never_panics() {
-        let console = Console::new();
-        console.out.set(false);
+        let (out, err) = (Closed::default(), Captured::default());
+        let console = Console::to(out, err.clone());
         console.say(format_args!("dropped"));
-        assert!(!console.out.get());
         console.warn(format_args!("still open"));
-        assert!(console.err.get());
+        assert_eq!(err.text(), "still open\n");
     }
 
     #[tokio::test]
@@ -2725,6 +2850,17 @@ mod tests {
             pid_start: token,
             ..record("gt-lead003")
         };
+        // errno is only read after kill(pid, 0) fails, and a kill that succeeds
+        // leaves it as it was. Leave ESRCH there, as an earlier lookup of a
+        // gone pid would, so a check that reads errno alone calls the pid free.
+        // The test runtime is single-threaded, so nothing runs between this
+        // and the check.
+        // SAFETY: signal 0 sends nothing; the pid is above any pid_max
+        assert_eq!(unsafe { libc::kill(0x3fff_ffff, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
         stop_leaderless_group(&run).await;
         assert!(crate::proc::group_alive(pid as i32), "still running");
         crate::proc::signal_group(pid as i32, libc::SIGKILL);

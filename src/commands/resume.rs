@@ -585,4 +585,25 @@ mod tests {
         announce_login_expired(&quiet, &counts, &off);
         assert!(quiet.0.borrow().is_empty());
     }
+
+    // The watchdog resumes every tunnel of a pass at once; pacing spreads the
+    // gcloud starts so they do not all hit IAP in the same instant. A person
+    // waiting on a command is not paced
+    #[tokio::test(start_paused = true)]
+    async fn only_a_paced_resume_waits_before_a_start() {
+        for (paced, waits) in [(true, true), (false, false)] {
+            let live = Live {
+                config: crate::config::Config::default(),
+                paced,
+            };
+            let start = tokio::time::Instant::now();
+            live.settle().await;
+            assert_eq!(
+                start.elapsed() > std::time::Duration::ZERO,
+                waits,
+                "paced {paced}"
+            );
+            assert!(start.elapsed() < crate::daemon::backoff::RESTART_SPREAD);
+        }
+    }
 }
