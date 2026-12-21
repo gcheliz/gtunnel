@@ -8,7 +8,32 @@
 # failure: that is all a mutant needs to be caught.
 test_tool = "nextest"
 
-# The TUI's notification wiring: it reads the real config directory and posts
-# to the real desktop, so under test it is a stub by design and no test can
-# reach it. What it calls, `observe_lifecycle`, is tested with both supplied.
-exclude_re = ["replace announce_round with \\(\\)"]
+# Mutants no test can catch on Linux, where the mutation run happens.
+# A pattern names its file and function, and a line only where two cfg
+# variants share a name: if the line moves, the mutant comes back as missed
+# rather than hiding another one.
+exclude_re = [
+    # The TUI's notification wiring: it reads the real config directory and
+    # posts to the real desktop, so under test it is a stub by design. What it
+    # calls, `observe_lifecycle`, is tested with both supplied
+    "replace announce_round with \\(\\)",
+
+    # src/proc.rs, macOS only: `presence_of` through proc_pidinfo. The macOS
+    # test job runs these paths but does not run cargo-mutants
+    'src/proc\.rs:299:5: replace presence_of -> Presence with Default::default\(\)$',
+    'src/proc\.rs:\d+:\d+: replace != with == in presence_of$',
+    'src/proc\.rs:\d+:\d+: delete match arm Some\(libc::ESRCH\) in presence_of$',
+    # src/proc.rs, the fallbacks for a platform that is neither macOS nor Linux
+    # (and `exited_start_token_of` on macOS): never compiled on Linux
+    'src/proc\.rs:393:5: replace presence_of -> Presence with Default::default\(\)$',
+    'src/proc\.rs:388:5: replace exited_start_token_of -> Option<String> with Some\(',
+    # src/proc.rs, equivalent on Linux: pid 0 has no /proc entry, so letting it
+    # through to the lookup still answers gone and None. On macOS pid 0 is the
+    # kernel, and `presence(0) == Gone` in the tests catches it there
+    'src/proc\.rs:\d+:\d+: replace > with >= in presence$',
+    'src/proc\.rs:\d+:\d+: replace > with >= in exited_start_token$',
+    # src/proc.rs, equivalent: `now < deadline` and `now <= deadline` differ
+    # only at the exact instant of the deadline, and the loop re-checks the
+    # group after it either way
+    'src/proc\.rs:\d+:\d+: replace < with <= in stop_group$',
+]
