@@ -94,3 +94,9 @@ panic = "abort"
 inherits = "release"
 lto = "thin"
 codegen-units = 16
+
+# What cargo-mutants builds each mutant with (.cargo/mutants.toml): debug info is
+# never read there, and dropping it makes every rebuild about a fifth faster.
+[profile.mutants]
+inherits = "test"
+debug = "none"

@@ -10,16 +10,18 @@ name: Mutants
 #   variant would run the fork's code with the base repository's token.
 on:
   pull_request:
-  # The whole crate, weekly: Monday 04:00 UTC, clear of the 08:00 release train
+  # The whole crate, monthly: the 1st at 04:00 UTC, clear of the 08:00 release
+  # train. Each run takes about 30 runner-hours, and the diff job already covers
+  # what each pull request changes
   schedule:
-    - cron: '0 4 * * 1'
+    - cron: '0 4 1 * *'
   workflow_dispatch:
 
 # Nothing here publishes or comments
 permissions:
   contents: read
 
-# A newer push supersedes a pull request's run. The weekly run is never
+# A newer push supersedes a pull request's run. The monthly run is never
 # cancelled: a dispatch on main queues behind it instead of throwing away hours.
 concurrency:
   group: mutants-${{ github.ref }}

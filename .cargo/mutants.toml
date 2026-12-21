@@ -8,6 +8,17 @@
 # failure: that is all a mutant needs to be caught.
 test_tool = "nextest"
 
+# `[profile.mutants]` in Cargo.toml: the test profile without debug info. Every
+# mutant rebuilds the crate, and skipping debug info cuts that rebuild from
+# 11.8 s to 9.6 s on a 6-core Linux machine.
+profile = "mutants"
+
+# The TUI's drawing code: layout arithmetic and styling, a sixth of all mutants
+# and of the run's time for a fifth of its survivors. A wrong pixel there is
+# seen at once on screen; the TUI's state and actions in app.rs, mod.rs and
+# ops.rs are still mutated.
+exclude_globs = ["src/tui/ui.rs"]
+
 # Mutants no test can catch on Linux, where the mutation run happens.
 # A pattern names its file and function, and a line only where two cfg
 # variants share a name: if the line moves, the mutant comes back as missed
