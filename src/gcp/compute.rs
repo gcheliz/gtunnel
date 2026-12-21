@@ -516,9 +516,6 @@ fn allows_tcp(a: &FirewallAllow) -> bool {
 
 // Whether a source range contains the IAP forwarding range
 fn range_covers_iap(range: &str) -> bool {
-    if range == IAP_RANGE || range == "0.0.0.0/0" {
-        return true;
-    }
     let Some((addr, bits)) = range.split_once('/') else {
         return false;
     };
@@ -1846,6 +1843,22 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&posts[0].body).expect("json");
         assert_eq!(body["checkIntervalSec"], 5);
         assert_eq!(body["healthyThreshold"], 1);
+    }
+
+    // Only a 404 means the check is missing. A read that is refused must not
+    // turn into a create that fails on a name that already exists, or worse
+    #[tokio::test]
+    async fn a_health_check_that_cannot_be_read_is_an_error_not_a_create() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+
+        let got = reconcile_health_check(&GcpClient::for_mock(&server), "p", "gt-dev-hc").await;
+
+        assert!(got.is_err(), "{got:?}");
+        assert!(sent(&server, "POST").await.is_empty());
     }
 
     fn backend(timeout: Option<u32>, draining: Option<u32>, iap: bool) -> BackendService {

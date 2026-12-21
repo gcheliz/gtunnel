@@ -210,7 +210,10 @@ const EXPIRY_MARGIN: Duration = Duration::from_secs(5 * 60);
 
 impl HeldToken {
     fn usable(&self, ttl: Duration) -> bool {
-        let age = self.fetched.elapsed();
+        self.usable_at(self.fetched.elapsed(), ttl)
+    }
+
+    fn usable_at(&self, age: Duration, ttl: Duration) -> bool {
         if age >= ttl {
             return false;
         }
@@ -710,6 +713,25 @@ mod tests {
     use serde::Deserialize;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // A token is handed out only while it outlives the margin: at exactly the
+    // margin left, a long call could still be refused halfway through
+    #[test]
+    fn a_token_is_handed_out_only_while_more_than_the_margin_is_left() {
+        let ttl = Duration::from_secs(3600);
+        let held = |valid_for| HeldToken {
+            token: "t".to_string(),
+            fetched: Instant::now(),
+            valid_for,
+        };
+        let age = Duration::from_secs(60);
+        let left = age + EXPIRY_MARGIN;
+        assert!(held(Some(left + Duration::from_secs(1))).usable_at(age, ttl));
+        assert!(!held(Some(left)).usable_at(age, ttl));
+        assert!(held(None).usable_at(age, ttl));
+        assert!(!held(None).usable_at(ttl, ttl));
+        assert!(held(None).usable_at(ttl - Duration::from_secs(1), ttl));
+    }
 
     #[test]
     fn the_most_specific_reason_in_an_error_body_is_kept() {

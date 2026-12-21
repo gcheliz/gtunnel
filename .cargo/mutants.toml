@@ -59,4 +59,8 @@ exclude_re = [
     # src/state.rs, equivalent: at `index == len` the loop's `array.get(index)`
     # is None and breaks
     'src/state\.rs:\d+:\d+: replace < with <= in split_unsupported$',
+
+    # src/gcp/client.rs, equivalent: `elapsed > timeout` and `>=` differ only
+    # at the exact instant, measured against the wall of a real poll loop
+    'src/gcp/client\.rs:\d+:\d+: replace > with >= in GcpClient::poll_operation$',
 ]
