@@ -330,10 +330,7 @@ fn presence_of(pid: i32) -> Presence {
 fn presence_of(pid: i32) -> Presence {
     let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Presence::Gone,
-        // ESRCH is what a process that exits during the read reports
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Presence::Gone,
-        Err(_) => return Presence::Unknown,
+        Err(e) => return stat_error_presence(&e),
     };
     // A zombie keeps its stat until its parent reaps it, but it has done all it
     // will do; macOS answers ESRCH for one, so Linux says gone as well
@@ -341,6 +338,19 @@ fn presence_of(pid: i32) -> Presence {
         return Presence::Gone;
     }
     linux_token(&stat).map_or(Presence::Unknown, Presence::Alive)
+}
+
+/// What a failed read of `/proc/<pid>/stat` says about the process. Only
+/// absence is gone; anything else is a lookup that failed. Compiled everywhere
+/// so the rule is tested on the machine the author has.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stat_error_presence(e: &std::io::Error) -> Presence {
+    match e.raw_os_error() {
+        _ if e.kind() == std::io::ErrorKind::NotFound => Presence::Gone,
+        // ESRCH is what a process that exits during the read reports
+        Some(libc::ESRCH) => Presence::Gone,
+        _ => Presence::Unknown,
+    }
 }
 
 /// The start token of a stat line, in the shape `start_token` hands out.
@@ -565,6 +575,40 @@ mod tests {
         let token = start_token(pid);
         child.wait().unwrap();
         assert_eq!(token, None, "a zombie read as alive");
+    }
+
+    // "Could not read it" and "it is not there" lead to opposite actions, so
+    // only the two errors that mean absence may read as gone
+    #[test]
+    fn only_an_absent_or_exiting_process_reads_as_gone_when_its_stat_cannot_be_read() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            stat_error_presence(&Error::from(ErrorKind::NotFound)),
+            Presence::Gone
+        );
+        assert_eq!(
+            stat_error_presence(&Error::from_raw_os_error(libc::ESRCH)),
+            Presence::Gone
+        );
+        assert_eq!(
+            stat_error_presence(&Error::from(ErrorKind::PermissionDenied)),
+            Presence::Unknown
+        );
+        assert_eq!(
+            stat_error_presence(&Error::from_raw_os_error(libc::EIO)),
+            Presence::Unknown
+        );
+    }
+
+    // The token is what a recorded run is matched against, so its shape is
+    // the contract: the boot id, then the start ticks of /proc/<pid>/stat
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_start_token_is_the_boot_id_and_the_start_ticks() {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let ticks = linux_start_ticks(&stat).unwrap();
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        assert_eq!(linux_token(&stat), Some(format!("{}/{ticks}", boot.trim())));
     }
 
     #[test]
