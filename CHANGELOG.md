@@ -3,6 +3,12 @@
 Notable changes per release. Dates are the release date; an unreleased section is
 what is on `main` and not yet tagged.
 
+## [0.3.56](https://github.com/gcheliz/gtunnel/compare/v0.3.55...v0.3.56) - 2026-12-21
+
+### Fixed
+
+- *(tui)* judge notifications with the watchdog's guards ([#610](https://github.com/gcheliz/gtunnel/pull/610))
+
 ## [0.3.55](https://github.com/gcheliz/gtunnel/compare/v0.3.54...v0.3.55) - 2026-12-05
 
 ### Documentation
