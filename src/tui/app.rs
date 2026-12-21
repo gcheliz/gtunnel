@@ -133,6 +133,9 @@ pub struct TunnelEntry {
     // carry a verdict and the slower one lands last, so a verdict from a round
     // that began earlier than the standing one is stale and is dropped
     pub health_at: Option<std::time::Instant>,
+    // Failed probes in a row that a round could judge: what the TUI's own
+    // notifications count against the watchdog's threshold
+    pub health_failures: u32,
     pub external: Option<ExternalTunnel>,
     pub pending: Option<PendingOp>,
     // Set when the op has returned: the first entries round begun after that
@@ -165,6 +168,7 @@ impl TunnelEntry {
             crash_looping: false,
             needs_health_probe: false,
             health_at: None,
+            health_failures: 0,
             external: None,
             pending: None,
             pending_settle: false,
@@ -3336,6 +3340,7 @@ impl App {
                         // reload itself read from the marker
                         if entry.status == TunnelStatus::Running {
                             entry.health = old.health;
+                            entry.health_failures = old.health_failures;
                         } else if !matches!(
                             entry.health,
                             HealthStatus::AuthExpired | HealthStatus::CredentialsRefused

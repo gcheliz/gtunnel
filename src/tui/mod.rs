@@ -27,6 +27,84 @@ fn watchdog_offer_due(installed: bool, status_is_free: bool, notifications_on: b
 
 const TICK: Duration = Duration::from_millis(120);
 
+// One health round's verdicts, and what the TUI's notifications may count of
+// them. The verdicts are always shown; only the count is gated, by the same
+// rules the watchdog judges with.
+pub(super) struct HealthRound {
+    results: Vec<(String, HealthStatus)>,
+    // False when the round said more about this machine's network than about
+    // any tunnel: unreachable, or most tunnels failing together
+    judged: bool,
+    // Tunnels whose failed probe fell inside gcloud's own reconnect streak
+    uncounted: Vec<String>,
+}
+
+impl From<Vec<(String, HealthStatus)>> for HealthRound {
+    fn from(results: Vec<(String, HealthStatus)>) -> Self {
+        HealthRound {
+            results,
+            judged: true,
+            uncounted: Vec::new(),
+        }
+    }
+}
+
+/// A round's verdicts with the watchdog's guards applied. The network is only
+/// asked when something failed, and a log only read for a tunnel that failed,
+/// so a healthy round costs what it did before.
+async fn gate_round(
+    probed: Vec<(String, crate::state::PersistentTunnel, HealthStatus)>,
+) -> HealthRound {
+    let settings = crate::settings::current();
+    let total = probed
+        .iter()
+        .filter(|(_, _, h)| matches!(h, HealthStatus::Healthy | HealthStatus::Unhealthy))
+        .count();
+    let failed = probed
+        .iter()
+        .filter(|(_, _, h)| matches!(h, HealthStatus::Unhealthy))
+        .count();
+    let network_up =
+        failed == 0 || crate::probe::network_reachable(crate::probe::GATE_TIMEOUT).await;
+    let now = std::time::SystemTime::now();
+    let uncounted = probed
+        .iter()
+        .filter(|(_, _, h)| settings.watch_reconnect_grace && matches!(h, HealthStatus::Unhealthy))
+        .filter(|(_, tunnel, _)| {
+            tunnel
+                .log_path()
+                .is_ok_and(|log| crate::outage::reconnecting_since(&log, now).is_some())
+        })
+        .map(|(name, _, _)| name.clone())
+        .collect();
+    HealthRound {
+        results: probed.into_iter().map(|(name, _, h)| (name, h)).collect(),
+        judged: round_judged(failed, total, network_up, settings.watch_partial_outage),
+        uncounted,
+    }
+}
+
+/// Whether a round's failures say anything about the tunnels. The order is
+/// the watchdog's: nothing failed needs no excuse, an unreachable network
+/// excuses every failure, and so does a partial outage when it is turned on.
+fn round_judged(failed: usize, total: usize, network_up: bool, partial_outage: bool) -> bool {
+    if failed == 0 {
+        return true;
+    }
+    network_up && !(partial_outage && crate::outage::mostly_failed(failed, total))
+}
+
+/// The run of failed probes after one more verdict. Only a failed probe
+/// moves it: credentials and crash loops are read from the log, not guessed
+/// from one connection, and are announced without waiting.
+fn next_failures(run: u32, health: HealthStatus, judged: bool, counted: bool) -> u32 {
+    match health {
+        HealthStatus::Healthy => 0,
+        HealthStatus::Unhealthy if judged && counted => run.saturating_add(1),
+        _ => run,
+    }
+}
+
 // What the event loop reacts to; everything slow arrives as a message
 enum Msg {
     Key(crossterm::event::KeyEvent),
@@ -55,7 +133,7 @@ enum Msg {
     // One reading of every local port's established connections, far more
     // often than a metrics round, so a request shorter than a round is seen
     Samples(std::collections::HashMap<u16, u64>),
-    Health(String, u64, Vec<(String, HealthStatus)>),
+    Health(String, u64, HealthRound),
     // Whether the watchdog is installed, asked once per session
     Watchdog(bool),
     Logs(String, Vec<String>),
@@ -736,12 +814,12 @@ fn apply_polled(app: &mut App, timers: &mut Timers, msg: Msg) {
             }
             announce_round(app);
         }
-        Msg::Health(account, generation, results) => {
+        Msg::Health(account, generation, round) => {
             if !timers.health.finish(generation) || account != app.account {
                 return;
             }
             let began = timers.health.last;
-            for (name, health) in results {
+            for (name, health) in round.results {
                 let Some(entry) = app.entries.iter_mut().find(|e| e.name() == name) else {
                     continue;
                 };
@@ -749,6 +827,9 @@ fn apply_polled(app: &mut App, timers: &mut Timers, msg: Msg) {
                     continue;
                 }
                 entry.health_at = Some(began);
+                let counted = !round.uncounted.contains(&name);
+                entry.health_failures =
+                    next_failures(entry.health_failures, health, round.judged, counted);
                 entry.health = settled_health(entry.crash_looping, health);
             }
             announce_round(app);
@@ -789,13 +870,16 @@ struct Observer<'a> {
     // alive the TUI saying the same thing would be the double alert the ledger
     // exists to prevent
     watchdog_fresh: bool,
+    // Failed probes in a row before a running tunnel is announced unhealthy:
+    // the watchdog's `watch_degraded_after`, so both judge alike
+    threshold: u32,
 }
 
 // A health round and a status change are the same question asked of one row:
 // what state is it in now? The answer goes through the shared ledger, so what
 // comes out is only what nobody has announced yet, for the account on screen,
-// as one notification. The threshold is one: this is the TUI's own poll, which
-// announced the first unhealthy reading before too.
+// as one notification. A failed probe counts against the watchdog's threshold;
+// a verdict read from the log (expired credentials, a crash loop) is final.
 fn observe_lifecycle(obs: &Observer, account: &str, entries: &[TunnelEntry]) {
     if obs.watchdog_fresh {
         return;
@@ -815,8 +899,12 @@ fn observe_lifecycle(obs: &Observer, account: &str, entries: &[TunnelEntry]) {
             | HealthStatus::CrashLooping => Some(false),
             HealthStatus::Unknown | HealthStatus::Checking => None,
         };
-        let failures = u32::from(entry.health.is_failing());
-        let Some(to) = lifecycle::observe(entry.status, healthy, failures, 1) else {
+        let failures = match entry.health {
+            HealthStatus::Unhealthy => entry.health_failures,
+            other if other.is_failing() => obs.threshold,
+            _ => 0,
+        };
+        let Some(to) = lifecycle::observe(entry.status, healthy, failures, obs.threshold) else {
             continue;
         };
         edges.extend(
@@ -846,6 +934,7 @@ fn announce_round(app: &App) {
             notifier: &crate::notify::Desktop,
             cfg,
             watchdog_fresh: crate::lifecycle::watchdog_is_fresh(),
+            threshold: crate::settings::current().watch_degraded_after,
         },
         &app.account,
         &app.entries,
@@ -922,12 +1011,14 @@ fn schedule(app: &mut App, timers: &mut Timers, tx: &mpsc::UnboundedSender<Msg>)
         let tx = tx.clone();
         spawn_round(
             tx,
-            Msg::Health(account.clone(), generation, Vec::new()),
+            Msg::Health(account.clone(), generation, Vec::new().into()),
             async move {
-                let probes = targets
-                    .into_iter()
-                    .map(|(name, tunnel)| async move { (name, ops::probe_health(&tunnel).await) });
-                Msg::Health(account, generation, futures_join(probes).await)
+                let probes = targets.into_iter().map(|(name, tunnel)| async move {
+                    let health = ops::probe_health(&tunnel).await;
+                    (name, tunnel, health)
+                });
+                let probed = futures_join(probes).await;
+                Msg::Health(account, generation, gate_round(probed).await)
             },
         );
     }

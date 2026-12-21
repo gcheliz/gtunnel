@@ -23,6 +23,7 @@ mod loglevel;
 pub mod mcp;
 mod netwatch;
 mod notify;
+mod outage;
 mod probe;
 mod proc;
 mod restart_budget;
