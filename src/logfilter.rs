@@ -781,11 +781,8 @@ impl Filter {
                 || trimmed.starts_with("Traceback ")
                 || trimmed.starts_with("During handling of ")
                 || trimmed.is_empty()
-                || trimmed.starts_with("OSError:")
-                || trimmed.starts_with("AttributeError:")
-                || trimmed.starts_with("ConnectionResetError:")
-                || trimmed.starts_with("TypeError:")
-                || trimmed.starts_with("ValueError:")
+                // `OSError: ...`, `ConnectionResetError: ...` and any other
+                // exception line, dotted names included
                 || is_exception_line(trimmed)
             {
                 self.traceback_buf.push(trimmed.to_string());
@@ -1372,6 +1369,12 @@ mod tests {
             "During handling of the above exception, another exception occurred:",
             "",
             "SomeCustomError: boom",
+            "OSError: [Errno 9] Bad file descriptor",
+            "AttributeError: 'NoneType' object has no attribute 'close'",
+            "ConnectionResetError: [Errno 104] Connection reset by peer",
+            "TypeError: an integer is required",
+            "ValueError: I/O operation on closed file",
+            "websocket._exceptions.WebSocketConnectionClosedException: gone",
         ] {
             let mut f = Filter::new();
             let mut c = Correlator::new(LogLevel::Info);

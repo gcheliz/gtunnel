@@ -277,18 +277,29 @@ async fn read_changes(fd: AsyncFd<OwnedFd>, tx: Sender<()>) {
         };
         let Ok(mut guard) = ready else { return };
         let changed = match guard.try_io(|inner| recv(inner.get_ref().as_raw_fd(), &mut buf)) {
-            Ok(Ok(n)) => relevant(&buf[..n]),
-            Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => false,
-            // The kernel dropped messages because the socket's buffer was
-            // full: so many changes that some were lost is a change
-            Ok(Err(e)) if e.raw_os_error() == Some(libc::ENOBUFS) => true,
-            Ok(Err(_)) => return,
+            Ok(read) => match read_outcome(read, &buf) {
+                Some(changed) => changed,
+                None => return,
+            },
             // Readiness was stale; `try_io` cleared it
             Err(_would_block) => false,
         };
         if changed && let Err(TrySendError::Closed(())) = tx.try_send(()) {
             return;
         }
+    }
+}
+
+/// What one `recv` into `buf` means: whether it holds a change, or None when
+/// the socket has failed and the reader should end.
+fn read_outcome(read: io::Result<usize>, buf: &[u8]) -> Option<bool> {
+    match read {
+        Ok(n) => Some(relevant(&buf[..n])),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Some(false),
+        // The kernel dropped messages because the socket's buffer was full:
+        // so many changes that some were lost is a change
+        Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => Some(true),
+        Err(_) => None,
     }
 }
 
@@ -397,6 +408,20 @@ mod tests {
 
     /// `sizeof(struct rt_msghdr)` on macOS, so a fixture has the real length
     const RT_MSGHDR: usize = 92;
+
+    #[test]
+    fn an_interrupted_read_is_retried_and_a_dropped_batch_is_a_change() {
+        let err = io::Error::from_raw_os_error;
+        assert_eq!(
+            read_outcome(Err(io::Error::from(io::ErrorKind::Interrupted)), &[]),
+            Some(false)
+        );
+        // The kernel dropped messages: so many changes that some were lost
+        assert_eq!(read_outcome(Err(err(libc::ENOBUFS)), &[]), Some(true));
+        // Any other failure ends the reader
+        assert_eq!(read_outcome(Err(err(libc::EBADF)), &[]), None);
+        assert_eq!(read_outcome(Ok(0), &[]), Some(false));
+    }
 
     fn darwin_msg(kind: u8, flags: i32) -> Vec<u8> {
         let mut m = vec![0u8; RT_MSGHDR];
