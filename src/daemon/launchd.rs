@@ -588,3 +588,15 @@ pub async fn runtime_info(label: &str) -> RuntimeInfo {
         None => RuntimeInfo::default(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_job_is_addressed_in_the_gui_domain_of_the_user_running_gtunnel() {
+        // SAFETY: getuid(2) takes no arguments and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        assert_eq!(domain_target(), format!("gui/{uid}"));
+    }
+}

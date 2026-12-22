@@ -96,4 +96,22 @@ exclude_re = [
     # src/probe.rs, equivalent: at one sample `get(1)` is None, so `len() >= 1`
     # leaves the loop where `len() > 1` does
     'src/probe\.rs:197:34: replace > with >= in RestartWatch::observe$',
+
+    # src/daemon/launchd.rs, macOS only: the wrappers that run launchctl. The
+    # plist they write and the output they parse are tested on Linux; these
+    # need a real launchd
+    'src/daemon/launchd\.rs:\d+:\d+: (replace (uninstall_orphan|watchdog_log|install_watchdog|uninstall_watchdog|watchdog_installed|install|write_definition|restart|uninstall|start|stop|set_auto_start|print_service|status_checked|runtime_info) -> .*|.* in (install_watchdog|install|start|stop))$',
+    # src/daemon/mod.rs, macOS only: the launchd `platform_label`
+    'src/daemon/mod\.rs:493:5: replace platform_label -> String with ',
+    # src/daemon/mod.rs: on Linux the watchdog's units are read from the real
+    # home's systemd directory, which no test may touch. The macOS test reads
+    # the plist back from the config directory
+    'replace installed_watchdog_text -> Option<String> with None$',
+    # src/daemon/mod.rs, equivalent: seeking to offset 0 is where a file opens
+    '> with >= in (read_from|read_follow)$',
+    # src/daemon/refresh.rs: `Live`, the real host, hands each of these to one
+    # function that reaches the real system: the installed watchdog, its
+    # install, the kernel's socket table. The refresh logic is tested through
+    # a fake host
+    'replace <impl ServiceHost for Live>::(watchdog_installed_text -> Option<String> with None|watchdog_install -> Result<\(\)> with Ok\(\(\)\)|connections -> u64 with 0)$',
 ]
