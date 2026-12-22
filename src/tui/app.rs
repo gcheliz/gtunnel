@@ -4142,4 +4142,13 @@ mod mutant_tests {
             Some("finishing four; q again to quit now")
         );
     }
+
+    // A clipboard tool counts as having copied only when it exits zero, so
+    // `copy_to_clipboard` moves on to the next candidate otherwise
+    #[cfg(unix)]
+    #[test]
+    fn a_piped_tool_succeeds_only_when_it_exits_zero() {
+        assert!(run_piped("true", &[], "text").unwrap());
+        assert!(!run_piped("false", &[], "text").unwrap());
+    }
 }

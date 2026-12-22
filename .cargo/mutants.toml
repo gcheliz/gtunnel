@@ -213,4 +213,42 @@ exclude_re = [
     # src/config.rs, equivalent: starting one line early only adds the
     # `[notifications]` header, which never reads as `enabled =`
     'src/config\.rs:944:33: replace \+ with \* in with_notifications_enabled$',
+    # src/tui/app.rs, equivalent: an elapsed time or a deadline that equals
+    # its bound to the nanosecond is never observed
+    'src/tui/app\.rs:(822:84|1394:23|2222:31): replace < with <= in ',
+    # src/tui/app.rs, equivalent: the selection only ever moves by one, never
+    # by zero
+    'src/tui/app\.rs:1481:20: replace < with <= in App::move_selection$',
+    # src/tui/app.rs, equivalent: every mode that is not text has its own arm
+    # above the guard, so `_` is never reached
+    'src/tui/app\.rs:1733:21: replace match guard mode\.is_text\(\) with true in App::handle_key$',
+    # src/tui/app.rs, equivalent: a log that does not exist fails the read,
+    # which falls back to the same lines the guard does
+    'src/tui/app\.rs:2250:25: replace match guard path\.exists\(\) with true in App::copy_logs$',
+    # src/tui/app.rs: the difference is the real clipboard, browser, editor or
+    # terminal, which a test build replaces with refusals
+    'replace (copy_to_clipboard|open_url|edit_in_terminal) -> anyhow::Result<\(\)> with Ok\(\(\)\)$',
+    'replace edit_in_terminal::<impl Drop for Handoff>::drop with \(\)$',
+    'src/tui/app\.rs:3517:8: delete ! in edit_in_terminal$',
+    # src/tui/mod.rs: the event loops, the input thread and Ctrl+Z read and
+    # draw the real terminal; the notifications go to its stdout
+    'replace show_terminal_notifications with \(\)$',
+    'replace suspend -> Result<\(\)> with Ok\(\(\)\)$',
+    'src/tui/mod\.rs:(369:13|372:45): .* in demo_loop$',
+    'src/tui/mod\.rs:(400|407):24: replace match guard .* with true in spawn_input$',
+    'src/tui/mod\.rs:(602:37|606:45|726:20): .* in event_loop$',
+    # src/tui/mod.rs, equivalent: as for the timers in app.rs
+    'src/tui/mod\.rs:766:35: replace < with <= in timers_logs_due$',
+    # src/tui/ops.rs: the pickers' lists come from real gcloud and GCP
+    'replace (load_projects|load_zones|load_configurations) -> Result<',
+    # src/tui/ops.rs: past these lines each op installs, starts or enables a
+    # real service in the home directory, and create also reaches GCP, so a
+    # test cannot follow a mutant there
+    'src/tui/ops\.rs:(575:28|586:16): delete ! in create$',
+    'src/tui/ops\.rs:580:37: replace == with != in create$',
+    'src/tui/ops\.rs:612:42: replace != with == in create$',
+    'src/tui/ops\.rs:710:57: replace == with != in edit_tunnel$',
+    'src/tui/ops\.rs:730:29: delete ! in toggle_auto_start$',
+    'src/tui/ops\.rs:747:(31|39|57): .* in import$',
+    'src/tui/ops\.rs:776:12: delete ! in import$',
 ]
