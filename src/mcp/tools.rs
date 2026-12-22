@@ -1329,6 +1329,15 @@ async fn resume_auth_expired(account: Option<&str>) -> anyhow::Result<String> {
     )
     .await;
     let text = resume::report(&outcome, &found.left_alone).join("\n");
+    resume_answer(&outcome, text)
+}
+
+/// The report is the answer either way; it is an error when any tunnel did not
+/// come back, whether its start failed or its login is still expired.
+fn resume_answer(
+    outcome: &crate::commands::resume::Outcome,
+    text: String,
+) -> anyhow::Result<String> {
     if outcome.failed.is_empty() && outcome.still_expired.is_empty() {
         Ok(text)
     } else {
@@ -1356,6 +1365,18 @@ mod health_uri_tests {
         ] {
             assert_eq!(parse_health_uri(bad), None, "{bad}");
         }
+    }
+
+    // An advertised tool that falls through to "Unknown tool" is one the model
+    // is told about and can never call
+    #[tokio::test]
+    async fn the_restart_tool_is_answered_and_asks_for_its_name() {
+        let session = Session::new(tokio::sync::mpsc::unbounded_channel().0);
+        let Err(e) = run_tool("gtunnel_restart_tunnel", None, &session, None).await else {
+            panic!("a restart without a name is refused");
+        };
+        assert_eq!(e.code, INVALID_PARAMS, "{}", e.message);
+        assert_eq!(e.message, "Missing 'name'");
     }
 
     #[test]
@@ -1660,6 +1681,37 @@ mod resume_auth_expired_tests {
         assert_eq!(
             text,
             "left demo.db stopped: key-invalid needs fixing first, a new login does not help"
+        );
+    }
+
+    // Either kind of tunnel left down makes the answer an error, and only those
+    #[test]
+    fn the_resume_is_an_error_when_a_start_failed_or_a_login_is_still_expired() {
+        use crate::commands::resume::Outcome;
+        let came_back = Outcome {
+            started: vec!["demo.db".into()],
+            ..Outcome::default()
+        };
+        assert_eq!(resume_answer(&came_back, "ok".into()).unwrap(), "ok");
+        let failed = Outcome {
+            failed: vec![("demo.db".into(), "port in use".into())],
+            ..Outcome::default()
+        };
+        assert_eq!(
+            resume_answer(&failed, "failed".into())
+                .unwrap_err()
+                .to_string(),
+            "failed"
+        );
+        let expired = Outcome {
+            still_expired: vec![("demo".into(), 1)],
+            ..Outcome::default()
+        };
+        assert_eq!(
+            resume_answer(&expired, "expired".into())
+                .unwrap_err()
+                .to_string(),
+            "expired"
         );
     }
 }
