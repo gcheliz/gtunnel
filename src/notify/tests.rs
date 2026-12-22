@@ -703,6 +703,12 @@ fn the_process_flush_waits_for_the_chains_it_has_been_handed() {
     assert!(!second.exists(), "the chain had not run yet");
     super::flush();
     assert!(second.exists(), "notify::flush returned before the chain");
+
+    // What a command that succeeded calls before the process ends
+    let third = hand_over("third");
+    assert!(!third.exists(), "the chain had not run yet");
+    crate::dispatch::finish();
+    assert!(third.exists(), "dispatch::finish returned before the chain");
 }
 
 #[test]
