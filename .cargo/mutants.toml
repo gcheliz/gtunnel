@@ -114,4 +114,56 @@ exclude_re = [
     # install, the kernel's socket table. The refresh logic is tested through
     # a fake host
     'replace <impl ServiceHost for Live>::(watchdog_installed_text -> Option<String> with None|watchdog_install -> Result<\(\)> with Ok\(\(\)\)|connections -> u64 with 0)$',
+
+    # src/notify/backend.rs, macOS only: the AppleScript payloads and the
+    # osascript switch. Their tests run on macOS
+    'src/notify/backend\.rs:\d+:\d+: replace (applescript_quote|osascript_body|osascript_body_rich|with_osascript) -> ',
+    # src/notify/backend.rs, the `killed_by` for a platform that is not Unix:
+    # never compiled on Linux. The Unix one is tested
+    'src/notify/backend\.rs:94:5: replace killed_by -> ',
+    # src/notify/backend.rs: the id a banner replaces is read only by a real
+    # notification service on the session bus
+    'delete match arm \(Some\(dir\), Some\(group\)\) in send_on_bus$',
+    # src/notify/check.rs, macOS only: `on_path` and the osascript switch in
+    # `check`. The on_path test runs on macOS
+    'src/notify/check\.rs:\d+:\d+: (replace on_path -> bool with .*|.* in on_path)$',
+    'src/notify/check\.rs:13:12: delete ! in check$',
+    # src/notify/check.rs: runs `systemctl --user`, the real user manager. The
+    # decision it feeds, `bus_unseen_by_manager`, is tested
+    'replace watchdog_reaches_bus -> Result<\(\), String> with Ok\(\(\)\)$',
+    # src/notify/dispatch.rs, equivalent: `<=` against an Instant deadline
+    # differs only at the same instant, and both end the wait
+    '< with <= in Pending::flush_within$',
+    # src/notify/identity.rs: writes into the real data directory. The icon
+    # logic, `ensure_icon_in`, is tested on a temporary one
+    'replace ensure_icon -> Result<PathBuf> with Ok\(Default::default\(\)\)$',
+    # src/notify/mod.rs: wrappers over the real settings, environment and
+    # notifiers. Delivering the stale spool shows a real notification; the
+    # handoff and the tick are tested as `handoff_wanted` and `tick_in`
+    'replace deliver_stale_spool with \(\)$',
+    'replace terminal_handoff_wanted -> bool with ',
+    'replace terminal_tick with \(\)$',
+
+    # src/expose/relay.rs: progress lines on stdout, read by a person
+    'replace (step_note|step_reconciled) with \(\)$',
+    # src/expose/relay.rs: re-running the startup script is an ssh to a real
+    # VM, and waiting for it only prints. `wait_relay_ready` is tested
+    'src/expose/relay\.rs:\d+:\d+: (replace rerun_startup_script -> .*|.* in rerun_startup_script)$',
+    'replace await_relay_ready with \(\)$',
+    # src/commands/expose.rs: `public` is set only after `daemon::install`,
+    # which installs a real service; the certificate note is stdout only
+    'delete ! in expose_tunnel_with$',
+    '!= with == in cmd_expose$',
+
+    # src/mcp/protocol.rs, equivalent: the shifted bytes share no bit, so `^`
+    # and `|` give the same word
+    '\| with \^ in base64$',
+    # src/mcp/run.rs: the wait for a real run process to sweep its group and
+    # remove its record. The answer does not depend on it
+    'src/mcp/run\.rs:(306|307):\d+: replace .* in stop_run$',
+    # src/mcp/tools.rs: the probe and the stopped reason hang on the real
+    # service manager's status for the tunnel, which no test may change.
+    # `declared_health`, which they feed, is tested
+    'src/mcp/tools\.rs:1198:38: replace == with != in health_snapshot$',
+    'src/mcp/tools\.rs:1210:17: replace != with == in health_snapshot$',
 ]

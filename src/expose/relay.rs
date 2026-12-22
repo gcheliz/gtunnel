@@ -1091,6 +1091,19 @@ mod tests {
         assert_eq!(requests(&server, "GET", "/serialPort").await, 2);
     }
 
+    // The wait after a rewrite reads only what the console prints from here on
+    #[tokio::test]
+    async fn the_serial_offset_is_where_the_console_has_got_to_and_none_when_unreadable() {
+        let server = serial_server(vec![
+            serde_json::json!({"contents": "an earlier boot\n", "next": 4242}),
+        ])
+        .await;
+        let client = GcpClient::for_mock(&server);
+        assert_eq!(serial_offset(&client, "p", "z", "vm").await, Some(4242));
+        // The one answer is spent: the console cannot be read any more
+        assert_eq!(serial_offset(&client, "p", "z", "vm").await, None);
+    }
+
     #[tokio::test]
     async fn a_marker_from_an_earlier_boot_does_not_count() {
         let server = MockServer::start().await;

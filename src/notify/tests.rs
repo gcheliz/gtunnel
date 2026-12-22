@@ -777,3 +777,23 @@ fn nothing_is_reported_as_sent_or_ready_when_there_is_no_session_bus() {
     assert!(plain.is_err());
     assert!(rich.is_err());
 }
+
+/// What a TUI left untaken goes down the chain at exit only when the terminal
+/// is the backend and notifications are on: otherwise nothing was spooled for
+/// a TUI, and what is there is not this process's to send.
+#[test]
+fn the_stale_spool_is_left_alone_unless_the_terminal_backend_is_on() {
+    for config in [
+        "[notifications]\nenabled = true\nbackend = \"auto\"\n",
+        "[notifications]\nenabled = false\nbackend = \"terminal\"\n",
+    ] {
+        let _dir = crate::config::testing::TempConfigDir::new();
+        let root = crate::config::config_dir().unwrap();
+        std::fs::write(root.join("config.toml"), config).unwrap();
+        let n = super::Notification::new(super::Severity::Failure, "demo/db stopped");
+        // Written at the epoch, so it is long stale
+        super::spool::write(&root, &n, 0).unwrap();
+        super::deliver_stale_spool();
+        assert_eq!(super::spool::take_all(&root).len(), 1, "{config}");
+    }
+}
