@@ -645,6 +645,19 @@ mod tests {
         );
     }
 
+    // Only the tunnel being moved is left out of the holders: another tunnel
+    // of the source account that holds the joined name is still a clash
+    #[test]
+    fn a_move_onto_the_joined_name_of_a_sibling_in_the_source_account_is_refused() {
+        // `x-db` on dev already holds dev-x-db
+        let state = state_of(vec![access("db", "dev"), access("x-db", "dev")]);
+        let err = check_relocate(&state, "dev", "dev-x", "db", "db").unwrap_err();
+        assert!(
+            err.to_string().contains("tunnel 'x-db' on account 'dev'"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn a_move_that_keeps_its_own_joined_name_is_allowed() {
         // the only holder of prod-eu-api is the tunnel being moved

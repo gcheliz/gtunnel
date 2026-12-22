@@ -166,4 +166,51 @@ exclude_re = [
     # `declared_health`, which they feed, is tested
     'src/mcp/tools\.rs:1198:38: replace == with != in health_snapshot$',
     'src/mcp/tools\.rs:1210:17: replace != with == in health_snapshot$',
+
+    # src/doctor.rs, macOS only: the LaunchAgents path, the plist label and
+    # the plist check of `service_installed`. Their tests run on macOS
+    'src/doctor\.rs:684:5: replace watchdog_definition_path -> ',
+    'src/doctor\.rs:736:5: replace label_of_file -> Option<String> with ',
+    'src/doctor\.rs:1447:5: replace service_installed -> bool with ',
+    # src/doctor.rs: on Linux the machine's watchdog is read from the real
+    # home's systemd directory, which no test may touch; the dir check it
+    # feeds, `watchdog_dir_finding`, is tested
+    'replace machine_watchdog_text -> Option<String> with None$',
+    'src/doctor\.rs:1130:8: delete ! in run_doctor$',
+    # src/doctor.rs: finds the real gcloud. The check, `numpy_check_at`, is
+    # tested on a fake one
+    'replace numpy_check -> Option<NumpyCheck> with None$',
+    # src/doctor.rs, equivalent: the guard only saves an lsof listing, and a
+    # finding needs the log line it skips on as well
+    'src/doctor\.rs:1319:12: delete ! in account_findings$',
+
+    # src/update.rs: the GitHub API, release downloads and the network. The
+    # parsing, the digest check, the caps and the swap are tested; the
+    # Homebrew report is stderr only and `notice_for` decides it
+    'src/update\.rs:\d+:\d+: replace (fetch_tap_version|get|perform_update) -> ',
+    'src/update\.rs:\d+:\d+: (replace report_homebrew with \(\)|replace match guard .* in report_homebrew)$',
+    'src/update\.rs:\d+:\d+: (replace != with == in fetch_tap_version|delete ! in perform_update)$',
+    'src/update\.rs:313:8: delete ! in cmd_update$',
+
+    # src/commands/access.rs: the real service manager's status after an
+    # expose starts
+    'src/commands/access\.rs:676:50: replace == with != in start_inner$',
+    # src/commands/mod.rs: whether a real terminal can answer the zone prompt
+    'replace match guard can_ask with (true|false) in resolve_instance_zone_or_ask$',
+    # src/commands/relocate.rs: `LiveOps`, the real host, hands these to the
+    # relay and the service manager. The rename logic is tested through a
+    # fake host
+    'replace <impl RenameOps for LiveOps>::(remove_route -> Result<\(\)> with Ok\(\(\)\)|stop with \(\)|ensure_route -> Result<\(\)> with Ok\(\(\)\))$',
+    # src/commands/resume.rs and src/commands/watch.rs: the real hosts' pause
+    # between restarts only spreads them out in time
+    'replace <impl Resumer for Live>::settle with \(\)$',
+    'replace <impl Manager for Live<.*>>::settle with \(\)$',
+    # src/commands/watch.rs: the difference is a real desktop notification
+    'src/commands/watch\.rs:(170:24|177:74): replace && with \|\| in announce_partial_outage$',
+    # src/commands/watch.rs, equivalent: announcing no expired login sends
+    # nothing
+    'src/commands/watch\.rs:541:8: delete ! in one_pass$',
+    # src/config.rs, equivalent: starting one line early only adds the
+    # `[notifications]` header, which never reads as `enabled =`
+    'src/config\.rs:944:33: replace \+ with \* in with_notifications_enabled$',
 ]
