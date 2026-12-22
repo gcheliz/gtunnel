@@ -74,4 +74,26 @@ exclude_re = [
     # src/gcp/client.rs, equivalent: `elapsed > timeout` and `>=` differ only
     # at the exact instant, measured against the wall of a real poll loop
     'src/gcp/client\.rs:\d+:\d+: replace > with >= in GcpClient::poll_operation$',
+
+    # src/netwatch.rs, equivalent: each `|` joins flags or groups that share
+    # no bit, so `^` builds the same mask
+    'src/netwatch\.rs:\d+:\d+: replace \| with \^ in (darwin_relevant|open_route_socket)$',
+    # src/netwatch.rs, macOS only: `relevant`, the PF_ROUTE `open_route_socket`
+    # and its `fcntl`. The macOS test job runs them but not cargo-mutants
+    'src/netwatch\.rs:316:5: replace relevant -> bool with ',
+    'src/netwatch\.rs:(334|335|341):\d+: replace .* in open_route_socket$',
+    'src/netwatch\.rs:334:5: replace open_route_socket -> ',
+    'src/netwatch\.rs:\d+:\d+: replace .* in fcntl$',
+    'replace fcntl -> io::Result<libc::c_int> with ',
+    # src/netwatch.rs, the fallbacks for a platform that is neither macOS nor
+    # Linux: never compiled on Linux
+    'src/netwatch\.rs:326:5: replace relevant -> bool with true$',
+    'src/netwatch\.rs:398:5: replace open_route_socket -> ',
+    # src/netwatch.rs, the netlink `bind` failing: binding a fresh socket to
+    # the route groups does not fail outside a sandbox that forbids netlink
+    'src/netwatch\.rs:390:11: replace < with > in open_route_socket$',
+
+    # src/probe.rs, equivalent: at one sample `get(1)` is None, so `len() >= 1`
+    # leaves the loop where `len() > 1` does
+    'src/probe\.rs:197:34: replace > with >= in RestartWatch::observe$',
 ]
