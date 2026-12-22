@@ -1583,6 +1583,25 @@ mod tests {
         }
     }
 
+    // The restart in flight is written before the stop, so a pass that dies
+    // between the two leaves the next pass a row to read
+    #[test]
+    fn the_real_host_writes_the_row_it_is_asked_to_remember() {
+        let _dir = crate::config::testing::TempConfigDir::new();
+        let tunnel = access("db");
+        let live = Live {
+            tunnel: &tunnel,
+            label: "dev-db",
+        };
+        let row = Row {
+            log_len: 42,
+            ..Row::default()
+        };
+        live.remember(&row).expect("remembered");
+        let saved = crate::breaker::persist::load().expect("load");
+        assert_eq!(saved.get("dev.db"), Some(&row), "{saved:?}");
+    }
+
     fn expose(name: &str) -> crate::state::PersistentTunnel {
         crate::state::PersistentTunnel {
             name: name.to_string(),

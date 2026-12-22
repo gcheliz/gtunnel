@@ -1022,8 +1022,8 @@ impl ListRowJson {
     }
 
     fn from_run(run: &crate::ephemeral::EphemeralRecord) -> Self {
+        // `auto_start` is the declared row's: a run's tunnel is never auto-start
         Self {
-            auto_start: false,
             run: true,
             expires_at: run.expires_at(),
             ..Self::declared(&run.as_tunnel(), TunnelStatus::Running)
@@ -1600,6 +1600,9 @@ mod tests {
     fn a_run_row_is_never_stopped() {
         let row = ListRowJson::from_run(&live_run("scratch", "dev", 15999));
         assert_eq!(row.health, "unknown");
+        // A run ends with its ttl, so nothing starts it at login
+        assert!(!row.auto_start);
+        assert!(row.run);
     }
 
     #[tokio::test]
@@ -1633,6 +1636,68 @@ mod tests {
         )
         .await;
         assert_eq!(got, Readiness::TimedOut);
+    }
+
+    // The TUI and `cmd_expose` read a failed start through `Printed`, so it
+    // says what the start said
+    #[test]
+    fn a_printed_failure_reads_as_the_failure_itself() {
+        let failed = || StartFailed {
+            name: "db".to_string(),
+            hint: Some("port 15432 is in use".to_string()),
+            kind: ErrorKind::Internal,
+        };
+        assert_eq!(Printed(failed()).to_string(), failed().to_string());
+        assert!(Printed(failed()).to_string().contains("db failed to start"));
+    }
+
+    #[test]
+    fn the_start_deadline_is_the_one_in_config_toml() {
+        let _dir = crate::config::testing::TempConfigDir::new();
+        let root = crate::config::config_dir().unwrap();
+        std::fs::write(root.join("config.toml"), "start_deadline = \"45s\"\n").unwrap();
+        assert_eq!(
+            start_deadline(),
+            crate::settings::current().start_deadline,
+            "read through the settings"
+        );
+        assert_ne!(start_deadline(), Duration::ZERO);
+    }
+
+    // A tunnel with no fixed port has nothing to listen for, so an already
+    // running one is ready at once instead of waiting out the deadline
+    #[tokio::test]
+    async fn a_running_tunnel_with_no_fixed_port_is_ready_at_once() {
+        let mut tunnel = access_tunnel();
+        if let TunnelSpec::Access { local_port, .. } = &mut tunnel.spec {
+            *local_port = 0;
+        }
+        let began = std::time::Instant::now();
+        let readiness = wait_running(
+            "com.gtunnel.test.no-such-job",
+            &tunnel,
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(readiness, Readiness::Ready);
+        assert!(
+            began.elapsed() < Duration::from_millis(300),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    // A stopped tunnel says why it stopped: the supervisor's marker is read
+    #[test]
+    fn a_stopped_row_names_the_login_its_supervisor_stopped_on() {
+        let _dir = crate::config::testing::TempConfigDir::new();
+        let tunnel = access_tunnel();
+        let label = daemon::platform_label(&tunnel.account_name, &tunnel.name);
+        let marker = daemon::auth_marker_path(&label).unwrap();
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, Failure::LoginExpired.slug()).unwrap();
+        let row = ListRowJson::declared(&tunnel, TunnelStatus::Stopped);
+        assert_eq!(row.health, "auth_expired");
     }
 
     fn access_tunnel() -> PersistentTunnel {

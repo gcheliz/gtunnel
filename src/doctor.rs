@@ -1700,7 +1700,15 @@ pub async fn cmd_doctor(
         // Read per fix: each can await gcloud, and the file is only locked
         // for the one removal that writes it
         let state = TunnelState::load()?;
-        match apply_fix(&config, &state, &account_name, &finding).await {
+        match apply_fix(
+            &config,
+            &state,
+            &account_name,
+            &finding,
+            &GcpClient::for_account,
+        )
+        .await
+        {
             // Not every fix is a removal: auto-start drift is reconciled, not deleted
             Ok(()) => println!("  fixed: {}", finding.describe()),
             Err(e) => eprintln!("  failed: {} ({e:#})", finding.describe()),
@@ -1709,11 +1717,14 @@ pub async fn cmd_doctor(
     Ok(())
 }
 
+/// `client_for` is how a relay fix reaches GCP for an account:
+/// `GcpClient::for_account`, or a fake server under test.
 async fn apply_fix(
     config: &Config,
     state: &TunnelState,
     account_name: &str,
     finding: &Finding,
+    client_for: &(dyn Fn(&Account) -> GcpClient + Sync),
 ) -> Result<()> {
     let acct = config.get_account(Some(account_name)).ok();
     // Re-read both owners: `gtunnel expose` writes tunnels.toml and `gtunnel
@@ -1791,12 +1802,12 @@ async fn apply_fix(
         }
         Finding::OrphanDns { zone, fqdn } => {
             let acct = acct.ok_or_else(|| anyhow::anyhow!("Account '{account_name}' not found"))?;
-            let client = GcpClient::for_account(acct);
+            let client = client_for(acct);
             dns::delete_record_set(&client, &acct.project, zone, fqdn, "A").await
         }
         Finding::OrphanBackend { name } => {
             let acct = acct.ok_or_else(|| anyhow::anyhow!("Account '{account_name}' not found"))?;
-            let client = GcpClient::for_account(acct);
+            let client = client_for(acct);
             if let Some(op) = compute::delete_backend_service(&client, &acct.project, name).await? {
                 client.wait_operation(&op).await?;
             }
@@ -1804,7 +1815,7 @@ async fn apply_fix(
         }
         Finding::OrphanHostRule { host } => {
             let acct = acct.ok_or_else(|| anyhow::anyhow!("Account '{account_name}' not found"))?;
-            let client = GcpClient::for_account(acct);
+            let client = client_for(acct);
             let names = Names::new(&acct.name);
             routes::retry_on_precondition(routes::fingerprint_attempts(), || async {
                 let Some(map) =
@@ -1828,7 +1839,7 @@ async fn apply_fix(
                 .expose
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Account '{account_name}' has no relay"))?;
-            let client = GcpClient::for_account(acct);
+            let client = client_for(acct);
             let names = Names::new(&acct.name);
             routes::retry_on_precondition(routes::fingerprint_attempts(), || async {
                 let (ports, fingerprint) = compute::get_named_ports(
@@ -3600,6 +3611,236 @@ mod tests {
         let findings = relay_drift(&drift_client(&server), &account(), &expose_config()).await;
 
         assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    /// A relay whose URL map and instance group are `map` and `ports`, and
+    /// that accepts every change it is asked for.
+    async fn relay_fix_server(
+        map: serde_json::Value,
+        ports: serde_json::Value,
+    ) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/urlMaps/[^/]+$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(map))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r".*/instanceGroups/[^/]+$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"namedPorts": ports, "fingerprint": "fp"})),
+            )
+            .mount(&server)
+            .await;
+        for verb in ["DELETE", "PUT", "POST"] {
+            Mock::given(method(verb))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"name": "op-1", "status": "DONE"})),
+                )
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    /// `doctor --fix` for one finding of the `dev` account, against `server`,
+    /// with no tunnel or run to claim anything. The changes it sent, by verb
+    /// and path.
+    async fn fix_against(server: &wiremock::MockServer, finding: Finding) -> Vec<String> {
+        let _dir = crate::config::testing::TempConfigDir::new();
+        let mut config = Config::default();
+        config
+            .add_account(Account {
+                expose: Some(expose_config()),
+                ..account()
+            })
+            .expect("add account");
+        apply_fix(&config, &TunnelState::default(), "dev", &finding, &|_| {
+            drift_client(server)
+        })
+        .await
+        .expect("fixed");
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.method != wiremock::http::Method::GET)
+            .map(|r| format!("{} {}", r.method, r.url.path()))
+            .collect()
+    }
+
+    // The reservation is judged again under the lock, and only the one this
+    // account holds for this tunnel, still stale, is released
+    #[tokio::test]
+    async fn a_stale_reservation_is_released_only_if_it_is_still_this_tunnels_and_stale() {
+        let now = now_secs();
+        let cases = [
+            (("prod", "api", 0), false),
+            (("dev", "other", 0), false),
+            (("dev", "api", now), false),
+            (("dev", "api", 0), true),
+        ];
+        for ((account, name, reserved_at), released) in cases {
+            let _dir = crate::config::testing::TempConfigDir::new();
+            let mut state = TunnelState::default();
+            state.reservations.push(crate::state::Reservation {
+                reserved_at,
+                tunnel: saved_expose(account, name, 30001),
+            });
+            state.save().expect("save");
+            let fixed = apply_fix(
+                &Config::default(),
+                &TunnelState::default(),
+                "dev",
+                &Finding::StaleReservation {
+                    tunnel: "api".to_string(),
+                },
+                &|_| unreachable!("a reservation is local"),
+            )
+            .await;
+            let left = TunnelState::load().expect("load").reservations.len();
+            let case = format!("{account}/{name} at {reserved_at}");
+            assert_eq!(fixed.is_ok(), released, "{case}: {fixed:?}");
+            assert_eq!(left, usize::from(!released), "{case}");
+        }
+    }
+
+    // Each relay leftover is removed by the request that removes it, never
+    // by nothing at all
+    #[tokio::test]
+    async fn fixing_an_orphan_record_or_backend_deletes_it() {
+        let server = relay_fix_server(serde_json::json!({}), serde_json::json!([])).await;
+        let sent = fix_against(
+            &server,
+            Finding::OrphanDns {
+                zone: "example".to_string(),
+                fqdn: "gone.dev.example.com.".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("DELETE "), "{sent:?}");
+        assert!(sent[0].contains("/managedZones/example/"), "{sent:?}");
+
+        let server = relay_fix_server(serde_json::json!({}), serde_json::json!([])).await;
+        let sent = fix_against(
+            &server,
+            Finding::OrphanBackend {
+                name: "gt-dev-gone".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("DELETE "), "{sent:?}");
+        assert!(
+            sent[0].ends_with("/backendServices/gt-dev-gone"),
+            "{sent:?}"
+        );
+    }
+
+    // The URL map is rewritten only when the host is still in it: a second
+    // `--fix` after the first worked sends nothing
+    #[tokio::test]
+    async fn fixing_an_orphan_host_rule_rewrites_the_map_only_while_the_host_is_there() {
+        let host = "gone.dev.example.com";
+        let with_host = serde_json::json!({
+            "name": "gt-dev-urlmap",
+            "hostRules": [{"hosts": [host], "pathMatcher": "other"}]
+        });
+        let server = relay_fix_server(with_host, serde_json::json!([])).await;
+        let sent = fix_against(
+            &server,
+            Finding::OrphanHostRule {
+                host: host.to_string(),
+            },
+        )
+        .await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("PUT "), "{sent:?}");
+
+        let without = serde_json::json!({"name": "gt-dev-urlmap", "hostRules": []});
+        let server = relay_fix_server(without, serde_json::json!([])).await;
+        let sent = fix_against(
+            &server,
+            Finding::OrphanHostRule {
+                host: host.to_string(),
+            },
+        )
+        .await;
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    // Likewise the named ports are set again only when the one to drop is there
+    #[tokio::test]
+    async fn fixing_an_orphan_named_port_sets_the_ports_only_while_it_is_there() {
+        let gone = Names::new("dev").named_port("gone");
+        let server = relay_fix_server(
+            serde_json::json!({}),
+            serde_json::json!([{"name": gone, "port": 30001}, {"name": "kept", "port": 30002}]),
+        )
+        .await;
+        let sent = fix_against(&server, Finding::OrphanNamedPort { name: gone.clone() }).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("POST "), "{sent:?}");
+        assert!(sent[0].ends_with("/setNamedPorts"), "{sent:?}");
+
+        let server = relay_fix_server(
+            serde_json::json!({}),
+            serde_json::json!([{"name": "kept", "port": 30002}]),
+        )
+        .await;
+        let sent = fix_against(&server, Finding::OrphanNamedPort { name: gone }).await;
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    // A certificate still provisioning is why HTTPS fails on a fresh domain, so
+    // doctor names it; an active one is not news
+    #[tokio::test]
+    async fn a_certificate_that_is_not_active_is_reported_and_an_active_one_is_not() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, ResponseTemplate};
+        let server = drift_server(crate::gcp::compute::RELAY_STARTUP_SCRIPT, 5).await;
+        let names = Names::new(&account().name);
+        for (domain, state) in [
+            ("a.example.com", "PROVISIONING"),
+            ("b.example.com", "ACTIVE"),
+        ] {
+            Mock::given(method("GET"))
+                .and(path_regex(format!(
+                    r".*/certificates/{}$",
+                    names.certificate(domain)
+                )))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"managed": {"state": state}})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let mut expose = expose_config();
+        expose.domains = ["a.example.com", "b.example.com"]
+            .into_iter()
+            .map(|d| crate::config::DomainConfig {
+                domain: d.to_string(),
+                managed_zone: "example".to_string(),
+            })
+            .collect();
+
+        let findings = relay_findings(&drift_client(&server), &account(), &expose, &[]).await;
+
+        let certs: Vec<String> = findings
+            .iter()
+            .filter(|f| matches!(f, Finding::CertNotActive { .. }))
+            .map(|f| f.describe())
+            .collect();
+        assert_eq!(certs.len(), 1, "{findings:?}");
+        assert!(certs[0].contains("a.example.com"), "{certs:?}");
+        assert!(certs[0].contains("PROVISIONING"), "{certs:?}");
     }
 
     // A rule on page two decides whether the tunnel is reachable, so the check
