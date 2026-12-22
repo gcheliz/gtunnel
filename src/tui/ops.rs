@@ -1636,4 +1636,61 @@ zone = "europe-west1-b"
             .block_on(collect(&target, false, None));
         assert!(got.is_none());
     }
+
+    #[test]
+    fn an_initialised_gtunnel_measures_the_row() {
+        let _dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let target = MetricTarget {
+            tunnel: PersistentTunnel {
+                account_name: "demo".to_string(),
+                ..access("db", 15432)
+            },
+            pid: None,
+            probe: false,
+        };
+        let got = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(collect(&target, false, None));
+        assert!(got.is_some());
+    }
+
+    /// The `db` row of the scratch `demo` account, which no service manager
+    /// runs, once `marker` has been written for it under `run/`.
+    fn stopped_row_with(marker: impl Fn(&std::path::Path, &str)) -> TunnelEntry {
+        let dir = scratch(SCRATCH_CONFIG, Some(SCRATCH_TUNNELS));
+        let label = daemon::platform_label("demo", "db");
+        std::fs::create_dir_all(dir.path().join("run")).unwrap();
+        marker(dir.path(), &label);
+        let mut rows = load("demo");
+        assert_eq!(rows.len(), 1, "the one declared tunnel");
+        let row = rows.remove(0);
+        assert_ne!(row.status, TunnelStatus::Running);
+        row
+    }
+
+    #[test]
+    fn a_stopped_row_reads_as_the_login_its_supervisor_stopped_on() {
+        let row = stopped_row_with(|dir, label| {
+            let marker = daemon::auth_marker_in(dir, label);
+            std::fs::write(marker, crate::failure::Failure::LoginExpired.slug()).unwrap();
+        });
+        assert_eq!(row.health, HealthStatus::AuthExpired);
+    }
+
+    #[test]
+    fn a_stopped_row_whose_restart_budget_ran_out_reads_as_crash_looping() {
+        let row = stopped_row_with(|dir, label| {
+            std::fs::write(daemon::crash_marker_in(dir, label), "exit 255").unwrap();
+        });
+        assert_eq!(row.health, HealthStatus::CrashLooping);
+    }
+
+    #[test]
+    fn a_stopped_row_with_no_marker_reads_as_neither() {
+        let row = stopped_row_with(|_, _| {});
+        assert_ne!(row.health, HealthStatus::AuthExpired);
+        assert_ne!(row.health, HealthStatus::CrashLooping);
+    }
 }
