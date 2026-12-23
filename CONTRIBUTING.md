@@ -269,6 +269,10 @@ Every GitHub API call in the train goes through [`gh-retry.sh`](.github/scripts/
 reruns it up to three times, after 5s and 15s, only on an HTTP 5xx, a reset connection or a
 timeout; a 4xx fails at once.
 
+GitHub cancels a job that waits 15 minutes for a macOS runner. When that is all that failed,
+[`release-rerun.yml`](.github/workflows/release-rerun.yml) reruns the job, up to eight attempts in
+all; after that, run `gh run rerun <run-id> --failed`.
+
 Below 1.0 every bump is one step smaller than semver after 1.0:
 
 | Prefix | Version | Changelog |

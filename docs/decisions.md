@@ -169,7 +169,7 @@ branch.
 |---|---|
 | `cargo fmt --check` | a formatting-only diff must never ride along with a logic change |
 | `cargo clippy --all-targets -- -D warnings` | carries the lint policy declared in `Cargo.toml` |
-| `cargo nextest run --profile ci` and `cargo test --doc` | on ubuntu and macos, because the service back ends differ |
+| `cargo nextest run --profile ci` and `cargo test --doc` | on ubuntu and macos, because the service back ends differ; only the ubuntu run is required to merge |
 | `cargo deny --locked check` and `cargo shear` | a vulnerable or unlicensed crate reaches users as a binary they trust, or a dependency declared in `Cargo.toml` that nothing uses |
 | `cargo check --locked` on 1.89 | a declared `rust-version` that nothing checks rots on the next bump |
 | `zizmor --offline` | the workflows hold a release token, so an injection there is the most expensive mistake available |
@@ -177,6 +177,10 @@ branch.
 Every action is pinned to a commit SHA with `persist-credentials: false`, the workflow
 token is read-only, and only the release job is granted `contents: write`. The release
 build uses no cache, so a pull request run cannot decide what a release is built from.
+
+The macOS run gates a release, not a merge. GitHub often has no free macOS runner and cancels
+the job after 15 minutes, which blocked pull requests that had passed everything else. It still
+runs on every pull request and every push to `main`, so a macOS-only break shows there.
 
 Coverage is reported but not required. The `coverage` job lives in its own workflow, not in
 `ci.yml`, because `release.yml` calls `ci.yml` as its gate and a coverage dip must not hold a
@@ -207,7 +211,7 @@ The published history is what a reader of a public repository sees, and a branch
 commits are not that.
 
 The `main` ruleset requires a pull request, allows squash as the only merge method, and
-requires six checks: `test` on macOS and Ubuntu, `audit`,
+requires five checks: `test` on Ubuntu, `audit`,
 `msrv`, `zizmor` (the gate of [decision 10](#10-the-ci-gate-is-six-checks-and-each-one-exists-for-a-reason))
 and `pr-title`. A squash takes the pull request title as its commit message and the release train reads that
 message, so the title is checked too. Deletion and non-fast-forward pushes are blocked.
@@ -258,6 +262,9 @@ The train:
 | tag | commits the bump as `chore(release): vX.Y.Z` and pushes it with the annotated tag in one atomic push |
 | verify | runs on the tag: it must point at a commit on `main` and name the version that commit declares |
 | build, publish | four targets, a `.sha256` each, an attestation each, then the draft is published as latest |
+
+A run that fails only because GitHub had no macOS runner is rerun by `release-rerun.yml`, up to
+eight attempts in all. A macOS test that fails is not rerun, and still stops the release.
 
 A train whose commits include one that changes the binary, `feat`, `fix`, `perf` or
 `refactor`, cuts a release (`release_commits` in `release-plz.toml`). A `docs` merge writes a changelog line but ships
