@@ -50,7 +50,8 @@ jobs:
             cache-targets: true
           # Pinned: macos-latest jobs were often cancelled after 15 minutes without
           # a runner, and macos-15 is cancelled too, so this check does not gate a
-          # merge. Read it on main: a macOS-only break shows there.
+          # merge. Read it on main: a macOS-only break shows there. macos-rerun.yml
+          # reruns a run that failed only for lack of a runner.
           # TODO: bump when GitHub retires the macos-15 image
           - name: test (macos-latest)
             check: test
