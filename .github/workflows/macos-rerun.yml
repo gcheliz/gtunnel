@@ -1,0 +1,88 @@
+name: macOS rerun
+
+# GitHub cancels a job that waits 15 minutes for a macOS runner, with no step
+# run. In release.yml that skips the tag, or leaves a pushed tag unpublished; in
+# ci.yml it leaves a red run that says nothing about the code. This reruns such a
+# run until the job gets a runner, so nobody has to do it by hand.
+#
+# It reruns only when a missing macOS runner is all that is wrong: a test that
+# failed, or a job stopped after it started, is left for a person to read.
+on:
+  # zizmor flags this trigger because it runs with this repository's token after a
+  # run that may hold a stranger's code, and CI does run for pull requests. This
+  # file checks out nothing, downloads no artifact and reads only results. The
+  # branch name is a stranger's text too, so it reaches the script as an
+  # environment variable and never as part of the script.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    # A run cancelled by hand, or by a newer push, concludes `cancelled`; one that
+    # lost a job for lack of a runner concludes `failure`. One job follows the run
+    # through every attempt, so only the first attempt starts it.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-24.04
+    # Eight attempts of 15 minutes, and room for the last one to test and build
+    timeout-minutes: 240
+    permissions:
+      actions: write # rerun the jobs of a CI or Release run
+      contents: read # read the head of main
+      pull-requests: read # read the head of the pull request
+    steps:
+      - name: Rerun until the macOS job gets a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: repos/${{ github.repository }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.event.workflow_run.id }}
+          SOURCE: ${{ github.event.workflow_run.name }}/${{ github.event.workflow_run.event }}
+          HEAD: ${{ github.event.workflow_run.head_repository.owner.login }}:${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          MAX_ATTEMPTS: 8
+          POLL_SECONDS: 60
+        run: |
+          set -euo pipefail
+          attempt=1
+          while :; do
+            conclusion=$(gh api "${RUN}/attempts/${attempt}" -q .conclusion)
+            case "${conclusion}" in
+              success) echo "Attempt ${attempt} passed."; exit 0 ;;
+              failure) ;;
+              *) echo "::notice::attempt ${attempt} ended as ${conclusion}; not rerunning"; exit 0 ;;
+            esac
+            # True when every job that did not pass is a macOS job cancelled
+            # before its first step
+            no_runner=$(gh api "${RUN}/attempts/${attempt}/jobs?per_page=100" -q '
+              [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
+              | length > 0 and all(.[]; .conclusion == "cancelled" and (.steps | length) == 0 and (.name | test("macos")))')
+            if [ "${no_runner}" != true ]; then
+              echo "::notice::attempt ${attempt} did not fail for lack of a macOS runner alone; not rerunning"
+              exit 0
+            fi
+            if [ "${attempt}" -ge "${MAX_ATTEMPTS}" ]; then
+              echo "::error::no macOS runner in ${attempt} attempts; rerun the run by hand"
+              exit 1
+            fi
+            # CI runs of one branch share a concurrency group, so rerunning an old
+            # commit would cancel the run of a newer one. A merged or closed pull
+            # request needs no rerun either: main has a run of its own.
+            case "${SOURCE}" in
+              CI/pull_request) heads=$(gh api -X GET "${REPO}/pulls" -f state=open -f head="${HEAD}" -q '.[].head.sha') ;;
+              CI/*) heads=$(gh api "${REPO}/commits/main" -q .sha) ;;
+              *) heads=${SHA} ;;
+            esac
+            if ! grep -qxF "${SHA}" <<< "${heads}"; then
+              echo "::notice::${SHA} is no longer the head of an open pull request or of main; not rerunning"
+              exit 0
+            fi
+            echo "Attempt ${attempt}: no macOS runner; rerunning"
+            gh api -X POST "${RUN}/rerun-failed-jobs" --silent
+            attempt=$((attempt + 1))
+            # An API error here is one missed poll, not a verdict
+            until [ "$(gh api "${RUN}" -q '"\(.run_attempt) \(.status)"' || true)" = "${attempt} completed" ]; do
+              sleep "${POLL_SECONDS}"
+            done
+          done

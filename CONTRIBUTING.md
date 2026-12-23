@@ -270,8 +270,9 @@ reruns it up to three times, after 5s and 15s, only on an HTTP 5xx, a reset conn
 timeout; a 4xx fails at once.
 
 GitHub cancels a job that waits 15 minutes for a macOS runner. When that is all that failed,
-[`release-rerun.yml`](.github/workflows/release-rerun.yml) reruns the job, up to eight attempts in
-all; after that, run `gh run rerun <run-id> --failed`.
+[`macos-rerun.yml`](.github/workflows/macos-rerun.yml) reruns the job, up to eight attempts in
+all; after that, run `gh run rerun <run-id> --failed`. It does the same for CI, while the commit is
+still the head of an open pull request or of `main`.
 
 Below 1.0 every bump is one step smaller than semver after 1.0:
 

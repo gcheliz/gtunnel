@@ -181,6 +181,9 @@ build uses no cache, so a pull request run cannot decide what a release is built
 The macOS run gates a release, not a merge. GitHub often has no free macOS runner and cancels
 the job after 15 minutes, which blocked pull requests that had passed everything else. It still
 runs on every pull request and every push to `main`, so a macOS-only break shows there.
+`macos-rerun.yml` reruns a CI run that failed only for lack of a runner, up to eight attempts in
+all, while its commit is still the head of an open pull request or of `main`. Intel runners are no
+way out: they are cancelled for the same reason, take longer, and do not test arm64.
 
 Coverage is reported but not required. The `coverage` job lives in its own workflow, not in
 `ci.yml`, because `release.yml` calls `ci.yml` as its gate and a coverage dip must not hold a
@@ -263,7 +266,7 @@ The train:
 | verify | runs on the tag: it must point at a commit on `main` and name the version that commit declares |
 | build, publish | four targets, a `.sha256` each, an attestation each, then the draft is published as latest |
 
-A run that fails only because GitHub had no macOS runner is rerun by `release-rerun.yml`, up to
+A run that fails only because GitHub had no macOS runner is rerun by `macos-rerun.yml`, up to
 eight attempts in all. A macOS test that fails is not rerun, and still stops the release.
 
 A train whose commits include one that changes the binary, `feat`, `fix`, `perf` or
