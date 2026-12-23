@@ -33,9 +33,9 @@ env:
   CARGO_NET_RETRY: 10
 
 jobs:
-  # One job, five checks. Each matrix entry is one required status check, and its
-  # `name` is the context the main ruleset requires, so the list below and the
-  # ruleset's list must change together.
+  # One job, five checks. Each entry's `name` is a status check context. The main
+  # ruleset requires all of them except the macOS one, so a renamed entry must be
+  # renamed there too.
   check:
     name: ${{ matrix.name }}
     strategy:
@@ -49,7 +49,8 @@ jobs:
             cache: test
             cache-targets: true
           # Pinned: macos-latest jobs were often cancelled after 15 minutes without
-          # a runner. The name is the context the ruleset requires, not the image.
+          # a runner, and macos-15 is cancelled too, so this check does not gate a
+          # merge. Read it on main: a macOS-only break shows there.
           # TODO: bump when GitHub retires the macos-15 image
           - name: test (macos-latest)
             check: test
