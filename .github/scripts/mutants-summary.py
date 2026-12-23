@@ -18,8 +18,9 @@ if outcomes.exists():
     data = json.loads(outcomes.read_text())
     for key in ("caught", "missed", "timeout", "unviable"):
         print(f"- {key}: {data.get(key, 0)}")
-    missed = out / "missed.txt"
-    if missed.exists() and missed.read_text().strip():
-        print("\nMissed:\n\n```text")
-        print(missed.read_text().rstrip())
-        print("```")
+    for title, name in (("Missed", "missed.txt"), ("Timed out", "timeout.txt")):
+        listed = out / name
+        if listed.exists() and listed.read_text().strip():
+            print(f"\n{title}:\n\n```text")
+            print(listed.read_text().rstrip())
+            print("```")

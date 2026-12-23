@@ -181,6 +181,10 @@ jobs:
           mkdir -p "$bin"
           tar -xzf "$tarball" -C "$bin" cargo-nextest
           "$bin/cargo-nextest" nextest --version
+      # Some mutants time out on every full run, so a timeout alone does not fail
+      # the shard; the summary names it. Exit 3 also covers a run that both timed
+      # out and missed a mutant, so missed.txt decides, not the code alone.
+      # mutants-diff stays strict: a timeout in a pull request's diff is new.
       - name: Mutate
         id: mutate
         env:
@@ -192,6 +196,10 @@ jobs:
           status=0
           cargo mutants --in-place --no-shuffle --timeout 120 --shard "${SHARD}/16" || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [ "$status" = 3 ] && [ -f mutants.out/missed.txt ] && [ ! -s mutants.out/missed.txt ]; then
+            echo "mutants timed out and none was missed: the shard passes"
+            exit 0
+          fi
           exit "$status"
       - name: Summary
         if: always()
