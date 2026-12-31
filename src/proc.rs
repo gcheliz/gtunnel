@@ -287,6 +287,12 @@ pub enum Presence {
     Unknown,
 }
 
+/// A pid no process can have: above every kernel's ceiling (Linux 2^22, macOS
+/// 99999) yet still a positive i32, so kill answers ESRCH for whoever runs the
+/// tests. A smaller number is some live process on a machine up long enough.
+#[cfg(test)]
+pub(crate) const NO_SUCH_PID: u32 = i32::MAX as u32;
+
 pub fn presence(pid: u32) -> Presence {
     match i32::try_from(pid).ok().filter(|p| *p > 0) {
         Some(pid) => presence_of(pid),
@@ -513,7 +519,7 @@ mod tests {
 
     #[test]
     fn a_missing_pid_is_gone_and_a_live_one_is_alive() {
-        assert_eq!(presence(999_999), Presence::Gone);
+        assert_eq!(presence(NO_SUCH_PID), Presence::Gone);
         assert_eq!(presence(0), Presence::Gone);
         assert_eq!(presence(u32::MAX), Presence::Gone);
         assert!(matches!(presence(std::process::id()), Presence::Alive(_)));
@@ -538,7 +544,7 @@ mod tests {
 
     #[test]
     fn a_missing_or_group_pid_has_no_start_token() {
-        assert_eq!(start_token(999_999), None);
+        assert_eq!(start_token(NO_SUCH_PID), None);
         assert_eq!(start_token(0), None);
         assert_eq!(start_token(u32::MAX), None);
     }

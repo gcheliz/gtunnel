@@ -37,6 +37,9 @@ if [ -n "$STUB_EXIT_AFTER" ]; then sleep "$STUB_EXIT_AFTER"; exit "${STUB_EXIT_C
 wait
 "#;
 
+// Named on every run, so none looks the instance up before it starts gcloud
+const ZONE: &str = "europe-west1-b";
+
 const CONFIG: &str = r#"selected_account = "dev"
 
 [[accounts]]
@@ -120,7 +123,10 @@ impl Harness {
 #[test]
 fn a_run_stopped_by_its_ttl_leaves_neither_gcloud_nor_its_child() {
     let h = Harness::new();
-    let n = h.spawn(&["run", "--ttl", "2s", "db", "my-vm:5432"], &[]);
+    let n = h.spawn(
+        &["run", "--zone", ZONE, "--ttl", "2s", "db", "my-vm:5432"],
+        &[],
+    );
     let status = h.wait_exit(n, BOUND).expect("the run ended by itself");
     assert_eq!(status.code(), Some(0), "stdout: {}", h.stdout(n));
     assert!(
@@ -134,7 +140,7 @@ fn a_run_stopped_by_its_ttl_leaves_neither_gcloud_nor_its_child() {
 #[test]
 fn a_run_given_only_a_target_names_itself() {
     let h = Harness::new();
-    let n = h.spawn(&["run", "--ttl", "2s", "my-vm:5432"], &[]);
+    let n = h.spawn(&["run", "--zone", ZONE, "--ttl", "2s", "my-vm:5432"], &[]);
     // The record is written once gcloud is up, and read before the ttl ends it
     assert!(h.wait_for_records(1), "no record for a run with no name");
     let records = h.records();
@@ -158,7 +164,7 @@ fn a_run_given_only_a_target_names_itself() {
 #[test]
 fn a_run_stopped_by_sigterm_leaves_neither_gcloud_nor_its_child() {
     let h = Harness::new();
-    let n = h.spawn(&["run", "db", "my-vm:5432"], &[]);
+    let n = h.spawn(&["run", "--zone", ZONE, "db", "my-vm:5432"], &[]);
     assert!(h.wait_for_records(1), "the run never published a record");
     // The record is saved at spawn, before the stub has started its child
     assert!(
@@ -176,7 +182,7 @@ fn a_child_that_ignores_sigterm_is_gone_after_the_grace() {
     let n = h.spawn(
         // Not 1s: the TTL counts whole wall-clock seconds from the record, so
         // a 1 s TTL can fire before the stub has written its pids
-        &["run", "--ttl", "2s", "db", "my-vm:5432"],
+        &["run", "--zone", ZONE, "--ttl", "2s", "db", "my-vm:5432"],
         &[("STUB_STUBBORN", "1")],
     );
     assert!(h.wait_exit(n, BOUND).is_some(), "the run never ended");
@@ -187,7 +193,7 @@ fn a_child_that_ignores_sigterm_is_gone_after_the_grace() {
 fn a_gcloud_that_exits_by_itself_leaves_no_child() {
     let h = Harness::new();
     let n = h.spawn(
-        &["run", "db", "my-vm:5432"],
+        &["run", "--zone", ZONE, "db", "my-vm:5432"],
         &[("STUB_STUBBORN", "1"), ("STUB_EXIT_AFTER", "1")],
     );
     assert!(h.wait_exit(n, BOUND).is_some(), "the run never ended");
@@ -202,7 +208,7 @@ fn a_gcloud_that_exits_by_itself_leaves_no_child() {
 #[test]
 fn a_second_run_with_a_live_name_is_refused_and_the_first_record_is_untouched() {
     let h = Harness::new();
-    let first = h.spawn(&["run", "db", "my-vm:5432"], &[]);
+    let first = h.spawn(&["run", "--zone", ZONE, "db", "my-vm:5432"], &[]);
     assert!(
         h.wait_for_records(1),
         "the first run never published a record"
@@ -213,7 +219,7 @@ fn a_second_run_with_a_live_name_is_refused_and_the_first_record_is_untouched() 
     );
     let before = h.records();
 
-    let (code, err) = h.run_bounded(&["run", "db", "my-vm:5432"]);
+    let (code, err) = h.run_bounded(&["run", "--zone", ZONE, "db", "my-vm:5432"]);
     assert_eq!(code, Some(2), "stderr: {err}");
     assert!(
         err.contains("A run named 'db' is already live for account 'dev'"),
@@ -233,7 +239,15 @@ fn a_second_run_with_a_live_name_is_refused_and_the_first_record_is_untouched() 
 #[test]
 fn run_refuses_local_port_zero() {
     let h = Harness::new();
-    let (code, err) = h.run_bounded(&["run", "--local-port", "0", "db", "my-vm:5432"]);
+    let (code, err) = h.run_bounded(&[
+        "run",
+        "--zone",
+        ZONE,
+        "--local-port",
+        "0",
+        "db",
+        "my-vm:5432",
+    ]);
     assert_eq!(code, Some(2), "stderr: {err}");
     assert!(
         err.contains("Local port must be between 1 and 65535"),
@@ -288,7 +302,7 @@ impl Harness {
 #[test]
 fn a_run_whose_output_reader_has_gone_keeps_the_tunnel_until_its_ttl() {
     let h = Harness::new();
-    let n = h.spawn_with_closed_stdout(&["run", "--ttl", "3s", "db", "my-vm:5432"]);
+    let n = h.spawn_with_closed_stdout(&["run", "--zone", ZONE, "--ttl", "3s", "db", "my-vm:5432"]);
     h.wait_for_stub();
     // The stub's first line has been (or is being) written to a closed pipe: a
     // run that panicked on it would be gone by now, taking its TTL with it. A
@@ -308,7 +322,7 @@ fn a_run_whose_output_reader_has_gone_keeps_the_tunnel_until_its_ttl() {
 #[test]
 fn a_run_whose_output_reader_has_gone_still_stops_on_sigterm() {
     let h = Harness::new();
-    let n = h.spawn_with_closed_stdout(&["run", "db", "my-vm:5432"]);
+    let n = h.spawn_with_closed_stdout(&["run", "--zone", ZONE, "db", "my-vm:5432"]);
     h.wait_for_stub();
     assert!(h.wait_exit(n, Duration::from_millis(1000)).is_none());
     h.terminate(n);
@@ -319,7 +333,7 @@ fn a_run_whose_output_reader_has_gone_still_stops_on_sigterm() {
 #[test]
 fn a_run_killed_outright_is_stopped_and_forgotten_by_the_next_list() {
     let h = Harness::new();
-    let n = h.spawn(&["run", "db", "my-vm:5432"], &[]);
+    let n = h.spawn(&["run", "--zone", ZONE, "db", "my-vm:5432"], &[]);
     h.wait_for_stub();
     let record = h.records().remove(0);
     assert_eq!(record["owner_pid"], h.pid(n), "the record names its owner");
@@ -339,7 +353,7 @@ fn a_run_killed_outright_is_stopped_and_forgotten_by_the_next_list() {
 #[test]
 fn a_run_past_its_ttl_with_no_owner_on_record_is_stopped_by_the_next_list() {
     let h = Harness::new();
-    let n = h.spawn(&["run", "db", "my-vm:5432"], &[]);
+    let n = h.spawn(&["run", "--zone", ZONE, "db", "my-vm:5432"], &[]);
     h.wait_for_stub();
     h.kill_hard(n);
     // As a record from before the owner fields would look, a day old
@@ -362,7 +376,10 @@ fn a_run_past_its_ttl_with_no_owner_on_record_is_stopped_by_the_next_list() {
 #[test]
 fn a_non_utf8_byte_and_a_closed_stdout_do_not_end_a_run() {
     let h = Harness::new();
-    let n = h.spawn(&["run", "db", "my-vm:5432"], &[("STUB_CLOSE_STDOUT", "1")]);
+    let n = h.spawn(
+        &["run", "--zone", ZONE, "db", "my-vm:5432"],
+        &[("STUB_CLOSE_STDOUT", "1")],
+    );
     h.wait_for_stub();
     // The stub has written its bad byte and closed stdout by now: a pump that
     // ended the run on either would have taken gcloud down with it
@@ -386,7 +403,7 @@ fn a_non_utf8_byte_and_a_closed_stdout_do_not_end_a_run() {
 fn a_gcloud_that_exits_at_once_makes_the_run_fail_with_its_code_and_tear_down() {
     let h = Harness::new();
     let n = h.spawn(
-        &["run", "db", "my-vm:5432"],
+        &["run", "--zone", ZONE, "db", "my-vm:5432"],
         &[("STUB_EXIT_AFTER", "0"), ("STUB_EXIT_CODE", "7")],
     );
     let status = h.wait_exit(n, BOUND).expect("the run never ended");
@@ -402,7 +419,10 @@ fn a_gcloud_that_exits_at_once_makes_the_run_fail_with_its_code_and_tear_down() 
 #[test]
 fn a_gcloud_that_exits_1_makes_the_run_exit_1() {
     let h = Harness::new();
-    let n = h.spawn(&["run", "db", "my-vm:5432"], &[("STUB_EXIT_AFTER", "0")]);
+    let n = h.spawn(
+        &["run", "--zone", ZONE, "db", "my-vm:5432"],
+        &[("STUB_EXIT_AFTER", "0")],
+    );
     let status = h.wait_exit(n, BOUND).expect("the run never ended");
     assert_eq!(status.code(), Some(1), "stdout: {}", h.stdout(n));
     h.assert_nothing_left();
@@ -411,7 +431,7 @@ fn a_gcloud_that_exits_1_makes_the_run_exit_1() {
 #[test]
 fn reset_stops_a_live_run_before_removing_the_config() {
     let h = Harness::new();
-    let n = h.spawn(&["run", "db", "my-vm:5432"], &[]);
+    let n = h.spawn(&["run", "--zone", ZONE, "db", "my-vm:5432"], &[]);
     assert!(h.wait_for_records(1), "the run never published a record");
     assert!(
         poll(BOUND, || !h.pids().is_empty()),

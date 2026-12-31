@@ -94,6 +94,7 @@ impl Harness {
             .env("GTUNNEL_CONFIG_DIR", root.join("config"))
             .env("GTUNNEL_NO_NOTIFY", "1")
             .env("GTUNNEL_NO_DISCOVERY", "1")
+            .env("GTUNNEL_TEST_GCP_ENDPOINT", common::NO_GCP)
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .output()
@@ -224,7 +225,7 @@ fn a_run_without_a_ttl_has_no_expires_at() {
 #[test]
 fn a_dead_run_record_is_not_listed() {
     let h = Harness::new();
-    write_run_record(&h, "scratch", 999_999, Some(120));
+    write_run_record(&h, "scratch", common::NO_SUCH_PID, Some(120));
     let out = h.run(&["list", "--json"]);
     let val: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("json");
     assert_eq!(val.as_array().unwrap().len(), 1, "{val:?}");

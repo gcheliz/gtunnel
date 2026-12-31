@@ -1544,7 +1544,7 @@ mod tests {
         let _temp = crate::config::testing::TempConfigDir::new();
         let port = first_choice("db");
         let mut dead = live_run("gone", "dev", port);
-        dead.pid = 999_999;
+        dead.pid = crate::proc::NO_SUCH_PID;
         dead.save().unwrap();
         assert_eq!(
             pick_local_port(&TunnelState::default(), "db", Some(port)).unwrap(),
