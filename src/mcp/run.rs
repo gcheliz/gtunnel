@@ -12,9 +12,26 @@ use crate::error::{ErrorKind, GtunnelError};
 pub const MAX_TTL_MINUTES: u64 = 480;
 
 /// How long a launch waits for the run to publish its record before it calls
-/// the start failed. gcloud is spawned before the record is written, so this
-/// covers a process start, not a login.
-const LAUNCH_BUDGET: Duration = Duration::from_secs(5);
+/// the start failed. The run checks the login and may look up the zone first,
+/// so this is above `GCLOUD_BOUND`: a stuck login check ends with its own error.
+/// It stays under 60 s, the MCP TypeScript SDK's default request timeout: a
+/// client that gives up first never learns of a tunnel that then opens. A zone
+/// lookup with every retry can outlast it; the run's log then names that step.
+const LAUNCH_BUDGET: Duration = Duration::from_secs(50);
+
+/// `LAUNCH_BUDGET`, which a debug build lets `GTUNNEL_TEST_LAUNCH_MS` shorten,
+/// because a test of the real binary cannot wait it out. A release build has no
+/// such name in it.
+fn launch_budget() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("GTUNNEL_TEST_LAUNCH_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    LAUNCH_BUDGET
+}
 
 /// A validated `gtunnel_run_tunnel` call. Access mode only: publishing a
 /// hostname is something a person asks for, never an agent on its own.
@@ -223,7 +240,8 @@ pub async fn launch(
         .map_err(|e| anyhow!("Failed to start gtunnel run: {e}"))?;
     step("spawned");
 
-    let deadline = std::time::Instant::now() + LAUNCH_BUDGET;
+    let budget = launch_budget();
+    let deadline = std::time::Instant::now() + budget;
     loop {
         if let Some((record, true)) = find_record(account, &req.name) {
             step("published");
@@ -255,7 +273,7 @@ pub async fn launch(
                 ErrorKind::Internal,
                 format!(
                     "The tunnel did not come up within {}s. Log {}:\n{}",
-                    LAUNCH_BUDGET.as_secs(),
+                    budget.as_secs(),
                     log_path.display(),
                     log_tail(&log_path)
                 ),

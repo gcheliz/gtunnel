@@ -76,6 +76,23 @@ pub async fn output_within(
     }
 }
 
+/// How long a step runs before it says what it is waiting for: a normal gcloud
+/// or API call is over by then and prints nothing.
+const SLOW_NOTE: Duration = Duration::from_secs(2);
+
+/// Await `step`, with one line on stderr if it is slow. A launch from MCP that
+/// gives up shows its run's log, and this line is what names the step there.
+pub async fn say_if_slow<T>(what: &str, step: impl Future<Output = T>) -> T {
+    use std::io::Write;
+    let mut step = std::pin::pin!(step);
+    if let Ok(done) = tokio::time::timeout(SLOW_NOTE, &mut step).await {
+        return done;
+    }
+    // A closed stderr is no reason to end the step
+    let _ = writeln!(std::io::stderr(), "Still {what}...");
+    step.await
+}
+
 /// Run `cmd` to completion on the calling thread, or fail after `bound`.
 ///
 /// The sibling of `output_within` for the callers that are not async: the key

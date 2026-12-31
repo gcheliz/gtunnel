@@ -311,7 +311,11 @@ where
     // A relative path is a usage error, not a credential failure: the probe
     // below folds every error into an auth exit and would hide that
     acct.credential_file_for_use()?;
-    let probe = print_access_token(acct).await;
+    let probe = crate::proc::say_if_slow(
+        &format!("checking the gcloud login for '{}'", acct.name),
+        print_access_token(acct),
+    )
+    .await;
     let probe_ok = probe.is_ok();
     let failure = probe.as_ref().err().and_then(Failure::of);
     // A login mends an expired one and the failures nobody recognised; for

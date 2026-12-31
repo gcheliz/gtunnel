@@ -31,6 +31,6 @@ edges:
 - from: table, to: run, label: "run_tunnel"
 - from: run, to: rec
 - from: run, to: log
-- from: server, to: rec, label: "waits up to 5s", style: dashed
+- from: server, to: rec, label: "waits up to 50s", style: dashed
 - from: run, to: iap, style: dashed
 :::
