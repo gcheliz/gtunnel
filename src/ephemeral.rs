@@ -983,11 +983,14 @@ pub async fn cmd_run(
     } else {
         let (host, remote_port) = crate::commands::access::parse_access_target(&target)?;
         crate::state::validate_instance_name(&host)?;
-        let found = crate::commands::resolve_instance_zone_or_ask(
-            &GcpClient::for_account(&acct),
-            &acct,
-            zone,
-            &host,
+        let found = crate::proc::say_if_slow(
+            &format!("looking up the zone of '{host}'"),
+            crate::commands::resolve_instance_zone_or_ask(
+                &GcpClient::for_account(&acct),
+                &acct,
+                zone,
+                &host,
+            ),
         )
         .await?;
         if let Some(w) = &found.warning {

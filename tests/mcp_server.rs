@@ -1105,12 +1105,96 @@ exit 1
 fn a_failed_run_carries_the_childs_kind() {
     let h = Harness::stubbed(LOGGED_OUT_STUB);
     let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gtunnel_run_tunnel","arguments":{"name":"r1","target":"my-vm:5432","zone":"europe-west1-b","ttl_minutes":1}}}"#;
+    let asked = Instant::now();
     let (stdout, _, _) = h.run_mcp_pipe(&format!("{req}\n"));
+    // An exit is noticed when it happens, never at the end of the launch limit
+    assert!(asked.elapsed() < SOON, "took {:?}", asked.elapsed());
     let f = &frames(&stdout)[0];
     assert_eq!(f["result"]["isError"], true, "{f}");
     assert_eq!(
         f["result"]["structuredContent"]["error"]["kind"], "auth",
         "{f}"
+    );
+}
+
+/// `RUN_STUB` with a login check that takes `secs`.
+fn slow_login_stub(secs: u32) -> String {
+    RUN_STUB.replace(
+        "echo stub-token",
+        &format!("/bin/sleep {secs}; echo stub-token"),
+    )
+}
+
+/// A Compute API that finds `my-vm` in one zone, after `delay`.
+async fn slow_compute(delay: Duration) -> MockServer {
+    use wiremock::matchers::{method, path};
+    let gcp = MockServer::start().await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/projects/example-dev-1a2b/aggregated/instances"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(delay)
+                .set_body_json(serde_json::json!({"items": {"zones/europe-west1-c": {
+                    "instances": [{"name": "my-vm", "zone": "zones/europe-west1-c"}],
+                }}})),
+        )
+        .mount(&gcp)
+        .await;
+    gcp
+}
+
+const NO_ZONE_RUN: &str = r#"{"name":"slow","target":"my-vm:5432","ttl_minutes":1}"#;
+
+fn error_text(result: &serde_json::Value) -> &str {
+    assert_eq!(result["isError"], true, "{result}");
+    result["content"][0]["text"].as_str().expect("text")
+}
+
+#[test]
+fn a_run_whose_login_check_takes_six_seconds_still_launches() {
+    let h = Harness::stubbed(&slow_login_stub(6));
+    launch_run(&h, "slow");
+    let (_, stderr, ok) = h.run_text(&["stop", "slow"]);
+    assert!(ok, "stderr: {stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_whose_zone_lookup_takes_six_seconds_still_launches() {
+    let gcp = slow_compute(Duration::from_secs(6)).await;
+    let h = Harness::stubbed(RUN_STUB).with_gcp(&gcp);
+    let result = call(&h, "gtunnel_run_tunnel", NO_ZONE_RUN);
+    assert_ne!(result["isError"], true, "{result}");
+    let target = json_text(&result)["target"].to_string();
+    let (_, stderr, ok) = h.run_text(&["stop", "slow"]);
+    assert!(ok, "stderr: {stderr}");
+    // The looked-up zone, not the account's default
+    assert!(target.contains("europe-west1-c"), "{target}");
+}
+
+#[test]
+fn a_launch_that_times_out_on_the_login_says_so() {
+    let h = Harness::stubbed(&slow_login_stub(20)).with_env("GTUNNEL_TEST_LAUNCH_MS", "4000");
+    let result = call(&h, "gtunnel_run_tunnel", NO_ZONE_RUN);
+    let text = error_text(&result);
+    assert!(text.contains("did not come up within 4s"), "{text}");
+    assert!(
+        text.contains("Still checking the gcloud login for 'demo'"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_that_times_out_on_the_zone_lookup_says_so() {
+    let gcp = slow_compute(Duration::from_secs(20)).await;
+    let h = Harness::stubbed(RUN_STUB)
+        .with_gcp(&gcp)
+        .with_env("GTUNNEL_TEST_LAUNCH_MS", "4000");
+    let result = call(&h, "gtunnel_run_tunnel", NO_ZONE_RUN);
+    let text = error_text(&result);
+    assert!(text.contains("did not come up within 4s"), "{text}");
+    assert!(
+        text.contains("Still looking up the zone of 'my-vm'"),
+        "{text}"
     );
 }
 

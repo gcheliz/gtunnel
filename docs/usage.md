@@ -753,6 +753,7 @@ server and its only owner is the TTL, and it answers once the run has published 
 | `name` is optional | A `gt-xxxxxx` name is generated, as for `gtunnel run` without one |
 | A `name` already live, or held by a managed tunnel in the account, is refused | The run would replace the live run's record and leave it running with nothing able to stop it |
 | Output goes to `logs/run-<account>-<name>.log` | A start that fails returns that log's tail as the tool error |
+| A launch has 50 seconds to come up | It checks the gcloud login first and, without `zone`, looks the instance up. A step slower than 2 seconds writes a line such as `Still looking up the zone of 'bastion'...` to the log, so a launch that times out says what it was waiting for. Naming the `zone` skips the lookup |
 | `gtunnel_stop_tunnel` closes it early | A persistent tunnel of the same name wins; without one, the name means the live run. `gtunnel stop`, `gtunnel logs`, `gtunnel_get_status` and `gtunnel_get_logs` look in the same order |
 
 Prefer `gtunnel_run_tunnel` for access that lasts an afternoon; use `gtunnel_add_tunnel` for

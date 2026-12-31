@@ -406,7 +406,7 @@ protocol gtunnel would own.
 
 An agent drives gtunnel through the same binary a person uses: `gtunnel mcp` speaks JSON-RPC 2.0 on stdin and stdout, so there is no runtime to install and no daemon to keep. The tools are listed in [usage.md](usage.md#the-native-mcp-server); this section is how they are built.
 
-![MCP server: an MCP client on the laptop talks JSON-RPC 2.0 over stdio to gtunnel mcp, whose tool table in src/mcp/tools.rs makes locked writes to tunnels.toml and config.toml, starts and stops the per-tunnel launchd or systemd service, and for run_tunnel spawns gtunnel run in its own process group with a TTL; gtunnel run writes the run record run/ACCT-NAME.json and the run log logs/run-ACCT-NAME.log and opens an IAP tunnel in GCP example-dev-1a2b, while the server waits up to 5s for the run record](images/architecture/gtunnel-mcp.png)
+![MCP server: an MCP client on the laptop talks JSON-RPC 2.0 over stdio to gtunnel mcp, whose tool table in src/mcp/tools.rs makes locked writes to tunnels.toml and config.toml, starts and stops the per-tunnel launchd or systemd service, and for run_tunnel spawns gtunnel run in its own process group with a TTL; gtunnel run writes the run record run/ACCT-NAME.json and the run log logs/run-ACCT-NAME.log and opens an IAP tunnel in GCP example-dev-1a2b, while the server waits up to 50s for the run record](images/architecture/gtunnel-mcp.png)
 
 | Piece | Where | Decision |
 |---|---|---|
@@ -420,7 +420,7 @@ An agent drives gtunnel through the same binary a person uses: `gtunnel mcp` spe
 | Session | `src/mcp/session.rs` | The only writer to stdout: every response, notification and server request is a whole line on one channel that one task drains. Holds what `initialize` negotiated, routes a client's response to the request that asked by its `s-<n>` id, and runs the subscription watcher. End of input cancels every waiting request |
 | Confirmation | `src/mcp/confirm.rs` | The public-expose question and its judgement. Only `accept` with `confirm: true` is a yes. The URL is computed with no side effect, so a refusal leaves nothing to undo |
 | Progress | `src/mcp/progress.rs` | `notifications/progress` for a string or integer `progressToken`, climbing from 1 to the total and never past it, all sent before the result |
-| Run launcher | `src/mcp/run.rs`: `launch` | Spawns `gtunnel run <name> <target> --ttl <n>m` in its own process group, so the tunnel outlives the server and the TTL is its only owner. Waits `LAUNCH_BUDGET` (5s) for the run record, and on failure returns the log's tail as the tool error |
+| Run launcher | `src/mcp/run.rs`: `launch` | Spawns `gtunnel run <name> <target> --ttl <n>m` in its own process group, so the tunnel outlives the server and the TTL is its only owner. Waits `LAUNCH_BUDGET` (50s) for the run record: longer than the 30 s a gcloud login check may take, shorter than the 60 s default request timeout of the MCP TypeScript SDK. On failure returns the log's tail as the tool error |
 | Run lookup | `find_live_run`, `live_run_log` | `stop`, `status` and `logs` look for a saved tunnel first and a live run second, in the CLI and in the tools alike |
 
 ## Files
