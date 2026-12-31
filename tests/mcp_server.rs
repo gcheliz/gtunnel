@@ -920,12 +920,15 @@ exec /bin/sleep 60
 "#;
 
 /// Launch `name` with gtunnel_run_tunnel and return its record as JSON. The
-/// one-minute TTL is the backstop if a test dies before it stops the run.
+/// one-minute TTL is the backstop if a test dies before it stops the run. The
+/// zone is named so the run starts gcloud without looking the instance up first.
 fn launch_run(h: &Harness, name: &str) -> serde_json::Value {
     let result = call(
         h,
         "gtunnel_run_tunnel",
-        &format!(r#"{{"name":"{name}","target":"my-vm:5432","ttl_minutes":1}}"#),
+        &format!(
+            r#"{{"name":"{name}","target":"my-vm:5432","zone":"europe-west1-b","ttl_minutes":1}}"#
+        ),
     );
     assert_ne!(result["isError"], true, "{result}");
     let mut record = json_text(&result);
@@ -1101,7 +1104,7 @@ exit 1
 #[test]
 fn a_failed_run_carries_the_childs_kind() {
     let h = Harness::stubbed(LOGGED_OUT_STUB);
-    let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gtunnel_run_tunnel","arguments":{"name":"r1","target":"my-vm:5432","ttl_minutes":1}}}"#;
+    let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gtunnel_run_tunnel","arguments":{"name":"r1","target":"my-vm:5432","zone":"europe-west1-b","ttl_minutes":1}}}"#;
     let (stdout, _, _) = h.run_mcp_pipe(&format!("{req}\n"));
     let f = &frames(&stdout)[0];
     assert_eq!(f["result"]["isError"], true, "{f}");
@@ -1116,7 +1119,7 @@ fn a_run_name_that_is_already_live_is_a_usage_error() {
     let h = Harness::new();
     let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().expect("sleep");
     write_run_record(&h, "demo", "scratch", sleeper.id(), ACCESS_SPEC);
-    let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gtunnel_run_tunnel","arguments":{"name":"scratch","target":"my-vm:5432","ttl_minutes":1}}}"#;
+    let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gtunnel_run_tunnel","arguments":{"name":"scratch","target":"my-vm:5432","zone":"europe-west1-b","ttl_minutes":1}}}"#;
     let (stdout, _, _) = h.run_mcp_pipe(&format!("{req}\n"));
     let _ = sleeper.kill();
     let _ = sleeper.wait();
@@ -2616,7 +2619,7 @@ fn is_progress(frame: &serde_json::Value) -> bool {
 /// test leaves a process for its one-minute TTL.
 fn run_over_pipe(name: &str, meta: Option<serde_json::Value>) -> Vec<serde_json::Value> {
     let h = Harness::stubbed(RUN_STUB);
-    let args = serde_json::json!({"name": name, "target": "my-vm:5432", "ttl_minutes": 1});
+    let args = serde_json::json!({"name": name, "target": "my-vm:5432", "zone": "europe-west1-b", "ttl_minutes": 1});
     let line = tool_call_line(1, "gtunnel_run_tunnel", args, meta);
     let (stdout, stderr, ok) = h.run_mcp_pipe(&format!("{line}\n"));
     assert!(ok, "stderr: {stderr}");
@@ -2694,7 +2697,7 @@ fn a_modern_call_gets_progress_that_validates_in_its_revision() {
 fn a_2024_session_is_sent_progress_without_a_message() {
     let h = Harness::stubbed(RUN_STUB);
     let mut s = McpSession::start(&h, "2024-11-05", serde_json::json!({}), &[]);
-    let args = serde_json::json!({"name": "old", "target": "my-vm:5432", "ttl_minutes": 1});
+    let args = serde_json::json!({"name": "old", "target": "my-vm:5432", "zone": "europe-west1-b", "ttl_minutes": 1});
     s.send(
         serde_json::from_str(&tool_call_line(
             9,

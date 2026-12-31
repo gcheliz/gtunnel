@@ -961,9 +961,7 @@ mod tests {
             TunnelStatus::Running,
             TunnelKind::External,
         );
-        // above every kernel's pid ceiling, so kill answers ESRCH for whoever
-        // runs the test; pid 1 is init, a real process
-        const NO_SUCH_PID: u32 = i32::MAX as u32;
+        use crate::proc::NO_SUCH_PID;
         known.external = Some(ExternalTunnel {
             pid: NO_SUCH_PID,
             target: "bastion".to_string(),

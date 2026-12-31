@@ -1296,6 +1296,7 @@ async fn stop_leaderless_group(record: &EphemeralRecord) {
 mod tests {
     use super::*;
     use crate::config::testing::TempConfigDir;
+    use crate::proc::NO_SUCH_PID;
     use crate::state::AccessTarget;
     use std::time::Duration;
 
@@ -1435,11 +1436,6 @@ mod tests {
         // this test spawned and still holds, so it is not a recycled pid.
         unsafe { libc::kill(signalable(pid).expect("a real pid"), libc::SIGKILL) };
     }
-
-    // Above every kernel's pid ceiling (Linux 2^22, macOS 99999) yet still a
-    // positive i32, so kill answers ESRCH for whoever runs the tests; pid 1 is
-    // init, a real process, and its group 1 reaches the kill(-1) broadcast.
-    const NO_SUCH_PID: u32 = i32::MAX as u32;
 
     fn record(name: &str) -> EphemeralRecord {
         EphemeralRecord {
@@ -1835,7 +1831,7 @@ mod tests {
         );
         // A dead record does not block
         EphemeralRecord {
-            pid: 999_999,
+            pid: NO_SUCH_PID,
             ..record("old")
         }
         .save()
@@ -1869,7 +1865,7 @@ mod tests {
     fn a_dead_run_of_another_account_does_not_block_the_joined_name() {
         let _temp = TempConfigDir::new();
         EphemeralRecord {
-            pid: 999_999,
+            pid: NO_SUCH_PID,
             account_name: "prod-eu".to_string(),
             ..record("api")
         }
@@ -2058,7 +2054,7 @@ mod tests {
         let record = EphemeralRecord {
             name: "gt-dead01".to_string(),
             account_name: "dev".to_string(),
-            pid: 999_999,
+            pid: NO_SUCH_PID,
             spec: spec(),
             started_at: 1_700_000_000,
             ttl_secs: None,
@@ -2070,7 +2066,7 @@ mod tests {
 
         let found = list_ephemeral().expect("list");
         assert_eq!(found.len(), 1);
-        assert!(!found[0].1, "pid 999999 should not be running");
+        assert!(!found[0].1, "no process has this pid");
     }
 
     #[test]
@@ -2115,7 +2111,7 @@ mod tests {
             owner_start: None,
         };
         mk("alive", "dev", std::process::id()).save().unwrap();
-        mk("dead", "dev", 999_999).save().unwrap();
+        mk("dead", "dev", NO_SUCH_PID).save().unwrap();
         mk("other", "prod", std::process::id()).save().unwrap();
         let names: Vec<String> = live_runs("dev")
             .unwrap()
@@ -2184,7 +2180,7 @@ mod tests {
         let record = EphemeralRecord {
             name: "gt-dead02".to_string(),
             account_name: "dev".to_string(),
-            pid: 999_999,
+            pid: NO_SUCH_PID,
             spec: TunnelSpec::Expose {
                 local_target: "3000".to_string(),
                 domain: "dev.example.com".to_string(),

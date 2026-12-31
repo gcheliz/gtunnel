@@ -103,6 +103,16 @@ exit 0
 
 pub const BOUND: Duration = Duration::from_secs(15);
 
+/// A pid no process can have: above every kernel's ceiling (Linux 2^22, macOS
+/// 99999) and still a positive i32. A smaller number is some live process on a
+/// machine that has been up long enough.
+pub const NO_SUCH_PID: u32 = i32::MAX as u32;
+
+/// Where the GCP APIs are for a test that serves none: the discard port refuses
+/// the connection at once, so no test reaches Google or waits on the network.
+/// `with_gcp` replaces it.
+pub const NO_GCP: &str = "http://127.0.0.1:9";
+
 /// Calls `done` every 50 ms until it holds or `bound` passes. A sleep never
 /// stands in for a condition: a slow machine then costs time, not a flake.
 pub fn poll(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -267,6 +277,7 @@ impl Harness {
                 root.join("config").display().to_string(),
             ),
             ("GTUNNEL_NO_NOTIFY".to_string(), "1".to_string()),
+            ("GTUNNEL_TEST_GCP_ENDPOINT".to_string(), NO_GCP.to_string()),
             (
                 "STUB_DIR".to_string(),
                 root.join("stub").display().to_string(),
