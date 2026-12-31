@@ -3,6 +3,13 @@
 Notable changes per release. Dates are the release date; an unreleased section is
 what is on `main` and not yet tagged.
 
+## [0.3.57](https://github.com/gcheliz/gtunnel/compare/v0.3.56...v0.3.57) - 2026-12-31
+
+### Fixed
+
+- *(mcp)* give a run 50s to launch and name the step it waits for ([#640](https://github.com/gcheliz/gtunnel/pull/640))
+- *(deps)* update zbus to 6.11.1 for two D-Bus advisories ([#636](https://github.com/gcheliz/gtunnel/pull/636))
+
 ## [0.3.56](https://github.com/gcheliz/gtunnel/compare/v0.3.55...v0.3.56) - 2026-12-21
 
 ### Fixed
